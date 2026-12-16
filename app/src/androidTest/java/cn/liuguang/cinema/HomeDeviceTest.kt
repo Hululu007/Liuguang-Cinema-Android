@@ -216,13 +216,17 @@ class HomeDeviceTest {
         val found = counters()
         assertEquals(2,found.getInt("search") - before.getInt("search"))
         val searchMs = SystemClock.elapsedRealtime() - begin
-        ui.waitUntil(3500) {
-            ui.runOnUiThread {
-                val view=ui.activity.window.decorView
-                androidx.core.view.ViewCompat.getRootWindowInsets(view)
-                    ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == false
+        fun checkResultsFocus() {
+            ui.waitUntil(3500) {
+                ui.runOnUiThread {
+                    val view=ui.activity.window.decorView
+                    androidx.core.view.ViewCompat.getRootWindowInsets(view)
+                        ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == false
+                }
             }
+            ui.onNodeWithContentDescription("片名、演员或导演").assertIsNotFocused()
         }
+        checkResultsFocus()
         val direct = ui.onAllNodesWithTag("direct-sources").fetchSemanticsNodes().isNotEmpty()
         val target = if (direct) {
             ui.onNode(hasAnyAncestor(hasTestTag("direct-sources")) and hasText("星海片库")).assertIsDisplayed()
@@ -260,8 +264,9 @@ class HomeDeviceTest {
         ui.onNodeWithText("全部站点").performClick()
         ready { searchScope.isEmpty() && !search.loading && search.results.size==2 }
         assertEquals(found.getInt("search"),counters().getInt("search"))
-        ui.onNodeWithContentDescription("片名、演员或导演").performClick().performImeAction()
+        ui.onNodeWithContentDescription("片名、演员或导演").performClick().assertIsFocused().performImeAction()
         ready { !search.loading && search.results.size==2 }
+        checkResultsFocus()
         assertEquals(2,counters().getInt("search")-found.getInt("search"))
         report("All -> one site -> all reused cached responses, explicit submit refreshed 2 sites")
         ui.onNodeWithContentDescription("清空输入").performClick()

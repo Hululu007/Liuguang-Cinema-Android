@@ -98,13 +98,17 @@ import org.json.JSONArray
     val focus = remember { FocusRequester() }
     val recentFocus = remember { FocusRequester() }
     val editor = remember { FocusRequester() }
+    val submitButton = remember { FocusRequester() }
     var typing by remember { mutableStateOf(false) }
     var keyboardShown by remember { mutableStateOf(false) }
     val ime = WindowInsets.isImeVisible
     fun finishTyping() {
         typing=false
         keyboardShown=false
-        if (!layout.tv) focusManager.clearFocus()
+        // Some older phones immediately restore the first text field when
+        // the window loses its only focus target. Hand focus to the visible
+        // action before dismissing the IME. A tap can still reopen the field.
+        if (!layout.tv && (model.query.isBlank() || !submitButton.requestFocus())) focusManager.clearFocus()
         keyboard?.hide()
     }
     BackHandler(layout.tv && typing) { finishTyping() }
@@ -213,7 +217,10 @@ import org.json.JSONArray
                 edited=it.isNotBlank()
                 if (it.isBlank()) model.clearSearch() else model.query = it
             }
-            if(!layout.tv || term.isNotEmpty()) TextButton({ submit() },modifier=Modifier.focusRing(),enabled = term.isNotEmpty(),
+            if(!layout.tv || term.isNotEmpty()) TextButton({ submit() },modifier=Modifier
+                .then(if (layout.tv) Modifier else Modifier.focusRequester(submitButton)
+                    .focusProperties { canFocus = term.isNotEmpty() })
+                .focusRing(),enabled = term.isNotEmpty(),
                 contentPadding = PaddingValues(horizontal = 10.dp)) {
                 Text("搜索",style = typography.titleSmall,fontWeight = FontWeight.Bold)
             }
@@ -290,8 +297,7 @@ import org.json.JSONArray
     // submission, but allow reopening it without disturbing pagination.
     LaunchedEffect(state.started,layout.tv) {
         if (!layout.tv && model.screen==Screen.Search && state.started>0L && model.query.trim()==state.keyword) {
-            focusManager.clearFocus()
-            keyboard?.hide()
+            finishTyping()
         }
     }
     LaunchedEffect(typing,layout.tv) {

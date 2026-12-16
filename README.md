@@ -4,6 +4,8 @@
 
 [下载正式版](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest) · [Windows 版](https://github.com/binchen6/Liuguang-Cinema) · [三方许可与重建说明](THIRD_PARTY.md) · [用户协议](app/src/main/assets/legal/用户协议.md)
 
+官方 APK 的签名证书 SHA-256 为 `ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429`。证书用于识别签名人，每个安装包本身的摘要请看同名 `.sha256` 文件。
+
 ## 第一次打开
 
 - 在「媒体库」选择本地文件或目录。可以导入音乐、字幕与弹幕，连接自己的媒体服务器或打开支持的网盘。打开网盘客户端后仍需完成对应服务的授权。

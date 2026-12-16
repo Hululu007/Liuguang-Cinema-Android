@@ -3,10 +3,12 @@
 param(
     [Parameter(Mandatory)][string]$Apk,
     [switch]$Signed,
+    [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedCertificate,
     [string]$Tag = 'v3.0',
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )
 $ErrorActionPreference = 'Stop'
+if ($ExpectedCertificate -and !$Signed) { throw 'Use -Signed to check the signing identity' }
 $path = (Resolve-Path -LiteralPath $Apk).Path
 $tool = if ($IsWindows) { '.exe' } else { '' }
 if ($Tag -notmatch '^v([1-9]\d{0,5})\.(0|[1-9]\d?)(?:\.(0|[1-9]\d?))?$') { throw 'Stable tag required' }
@@ -89,7 +91,24 @@ if ($Signed) {
     if ($LASTEXITCODE -or !($report -match '^Verified using v2 .+: true$') -or
         !($report -match '^Verified using v3 .+: true$') -or !($report -match '^Number of signers: 1$') -or
         ($report -match 'CN=Android Debug')) { throw 'Release signature verification failed' }
-    $report | Where-Object { $_ -match '^Signer #1 certificate SHA-256 digest:' }
+    # Older apksigner versions use "Signer #1", build-tools 37 uses e.g.
+    # "V3.0 Signer:". A public-key digest is not the certificate fingerprint.
+    function Get-SigningDigest([string[]]$Lines) {
+        $pattern = '^(?:Signer #1|V[23](?:\.\d+)? Signer:) certificate SHA-256 digest: ([a-fA-F0-9]{64})$'
+        $digests = @($Lines | ForEach-Object {
+            if ($_.Trim() -cmatch $pattern) { $Matches[1].ToLowerInvariant() }
+        } | Sort-Object -Unique)
+        if ($digests.Count -ne 1) { throw 'Missing or ambiguous signing identity' }
+        return $digests[0]
+    }
+    $fingerprint = Get-SigningDigest $report
+    $legacy = & java -jar (Join-Path $BuildTools 'lib/apksigner.jar') verify --min-sdk-version 26 --max-sdk-version 27 --verbose --print-certs $path
+    if ($LASTEXITCODE -or !($legacy -match '^Verified using v2 .+: true$') -or
+        !($legacy -match '^Number of signers: 1$') -or (Get-SigningDigest $legacy) -ne $fingerprint) {
+        throw 'Android 8 and later versions must verify the same certificate'
+    }
+    if ($ExpectedCertificate -and $ExpectedCertificate -ne $fingerprint) { throw 'Unexpected release certificate' }
+    "Signer #1 certificate SHA-256 digest: $fingerprint"
 }
 "PASS $Tag ($code), API 26–37, TV and mobile launchers, 3 ABIs, IJK 15 checksums, ELF64/ZIP 16 KiB, signed check=$Signed"
 (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash

@@ -54,6 +54,77 @@ class HomeDeviceTest {
         ui.runOnIdle { model.importSource(live,"""{"name":"直播仓","lives":[{"name":"频道","url":"http://10.0.2.2:41792/live.m3u"}]}""") }
         ready { !busy && catalog.entries.value.any { it.origin == live } && !page.loading }
     }
+    // Explicit opt-in only. Never change the network of a phone or a shared test profile.
+    @Test fun disconnectedHomeWaitsForForegroundAndOnlyReplaysCurrentSiteOnce() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("reconnect") == "1")
+        val shell = InstrumentationRegistry.getInstrumentation().uiAutomation
+        fun command(value: String): String =
+            android.os.ParcelFileDescriptor.AutoCloseInputStream(shell.executeShellCommand(value))
+                .bufferedReader().use { it.readText().trim() }
+        check(android.os.Build.HARDWARE == "ranchu" && command("getprop ro.kernel.qemu") == "1")
+        val network = requireNotNull(ui.activity.getSystemService(android.net.ConnectivityManager::class.java))
+        val wifi = android.net.NetworkCapabilities.TRANSPORT_WIFI
+        fun onWifi() = network.getNetworkCapabilities(network.activeNetwork)?.hasTransport(wifi) == true
+        check(onWifi()) { "Use a disposable emulator connected only through its virtual Wi-Fi" }
+        fun disconnect() {
+            command("svc wifi disable")
+            ui.waitUntil(12000) { network.activeNetwork == null }
+        }
+        fun connect() {
+            command("svc wifi enable")
+            ui.waitUntil(20000) { onWifi() }
+        }
+        loadFilms()
+        val before = counters()
+        val second = model.catalog.sites().single { it.key == "local-1" }
+        try {
+            disconnect()
+            ui.runOnIdle { model.load() }
+            ready { !page.loading && page.problem.isNotEmpty() }
+            assertTrue(model.page.problem.contains("自动重试"))
+            ui.runOnIdle { model.go(Screen.Mine) }
+            connect()
+            Thread.sleep(1600)
+            assertEquals(before.getInt("browse"), counters().getInt("browse"))
+            ui.runOnIdle { model.go(Screen.Home) }
+            ready { !page.loading && page.problem.isEmpty() && page.current.films.isNotEmpty() }
+            assertEquals(before.getInt("browse")+1, counters().getInt("browse"))
+
+            disconnect()
+            ui.runOnIdle { model.load() }
+            ready { !page.loading && page.problem.contains("自动重试") }
+            ui.runOnIdle { model.select(second) }
+            ready { selected === second && !page.loading && page.problem.contains("自动重试") }
+            connect()
+            ready { !page.loading && page.problem.isEmpty() && page.current.films.isNotEmpty() }
+            Thread.sleep(1400)
+            assertTrue(model.page.current.films.all { it.site == second.hash })
+            val after = counters()
+            assertEquals(before.getInt("browse")+2, after.getInt("browse"))
+            for (key in listOf("repository", "search", "detail", "play"))
+                assertEquals(key, before.getInt(key), after.getInt(key))
+
+            disconnect()
+            ui.runOnIdle { model.load() }
+            ready { !page.loading && page.problem.contains("自动重试") }
+            ui.runOnIdle { model.catalog.share(second, false) }
+            ready { page.problem.contains("设置已更新") }
+            connect()
+            Thread.sleep(1400)
+            assertEquals(after.getInt("browse"), counters().getInt("browse"))
+            ui.runOnIdle { model.load() }
+            ready { !page.loading && page.problem.isEmpty() && page.current.films.isNotEmpty() }
+            assertEquals(after.getInt("browse")+1, counters().getInt("browse"))
+
+            ui.runOnIdle { model.select(model.catalog.sites().single { it.key == "local-4" }) }
+            ready { !page.loading && page.problem.contains("503") }
+            assertFalse(model.page.problem.contains("自动重试"))
+            report("Reconnect: one visible reload, no background lookup or stale site, changed config and HTTP 503 stay manual")
+        } finally {
+            if (!onWifi()) connect()
+        }
+    }
+
     @Test fun firstLaunchWithoutRepository() {
         ui.onNodeWithTag("vod-empty").assertIsDisplayed()
         ui.onNodeWithText("导入片源").assertHasClickAction()

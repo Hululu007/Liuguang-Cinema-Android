@@ -19,6 +19,7 @@ import org.junit.Test
 /** No forced layout, touch input or app shortcuts after importing the test repository. */
 class TelevisionDeviceTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    @get:Rule val settings = PlaybackTestSettings()
     private val model get() = ui.activity.model
     private val runner = InstrumentationRegistry.getInstrumentation()
     private fun report(s: String) = runner.sendStatus(0,Bundle().apply { putString("stream","\nQA $s\n") })
@@ -66,8 +67,7 @@ class TelevisionDeviceTest {
         ui.onNodeWithTag("tv-navigation").assertIsDisplayed()
         ui.onNodeWithTag("vod-empty").assertIsDisplayed()
         ui.runOnIdle {
-            model.store.put("decoder","soft")
-            model.store.put("private",true)
+            settings.set(model.store, "decoder" to "soft", "private" to true)
             model.importSource("http://10.0.2.2:41792/box.json")
         }
         val start = android.os.SystemClock.elapsedRealtime()
@@ -141,8 +141,7 @@ class TelevisionDeviceTest {
     @Test fun searchUsingRemote() {
         setup()
         ui.runOnIdle {
-            model.store.put("private",false)
-            model.store.put("searches",org.json.JSONArray().put("灯塔"))
+            settings.set(model.store, "private" to false, "searches" to org.json.JSONArray().put("灯塔"))
         }
         key(KEYCODE_BACK)
         focus("点播")

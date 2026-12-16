@@ -20,6 +20,7 @@ import kotlin.math.abs
  * calibration chart. Check the real view type, saved setting and decoded output. */
 class VideoMenuDeviceTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    @get:Rule val settings = PlaybackTestSettings()
     private val model get() = ui.activity.model
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val service get() = checkNotNull(PlaybackService.instance.value)
@@ -71,14 +72,9 @@ class VideoMenuDeviceTest {
             Line(label,List(3) { Episode("第${it+1}集","http://10.0.2.2:41791/normal/${id}m${line}x$it/cinema.mp4") })
         })
         ui.runOnIdle {
-            model.store.put("engine",kind)
-            model.store.put("decoder","soft")
-            model.store.put("render","surface")
-            model.store.put("speed",1.5f)
-            model.store.put("private",true)
-            model.store.put("backgroundMode","pause")
-            model.store.put("routes","manual")
-            model.store.put("color",if(hdr) "hdr" else "auto")
+            settings.set(model.store, "engine" to kind, "decoder" to "soft", "render" to "surface",
+                "speed" to 1.5f, "private" to true, "backgroundMode" to "pause",
+                "routes" to "manual", "color" to if (hdr) "hdr" else "auto")
             model.play(Playback(film,line=1,index=1,start=5200))
         }
         try {

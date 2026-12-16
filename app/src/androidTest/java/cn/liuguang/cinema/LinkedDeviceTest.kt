@@ -88,6 +88,7 @@ class LinkedDeviceTest {
         val store = CinemaData.vault
         val catalog = CinemaData.catalog
         check(Peer.read(store.json("link.peer")) == null) { "This test requires a disposable debug profile" }
+        check(!store.flag("private")) { "History sync requires a fresh non-private debug profile" }
         val capture = InstrumentationRegistry.getArguments().getString("captureLink") == "1"
         check(!capture || android.os.Build.HARDWARE == "ranchu")
         ActivityScenario.launch(MainActivity::class.java).use { activity ->
@@ -96,6 +97,7 @@ class LinkedDeviceTest {
                 val site = repo.sites.single()
                 val movie = catalog.query(site,CatalogRequest("detail","42")).films.single()
                 store.record(Playback(movie,line=1,index=1),41412,100000)
+                assertEquals(41412L,store.resume(movie).position)
                 if (store.bookmarked("favorites").none { it.identity == movie.identity }) store.toggleFavorite(movie)
                 store.put("next",false)
                 store.put("link.scopes",ALL)

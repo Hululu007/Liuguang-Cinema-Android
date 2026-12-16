@@ -18,6 +18,7 @@ import kotlin.math.abs
 /** Dedicated landscape emulator. Inject real key pairs so KeyUp and focus transitions are covered. */
 class RemoteDeviceTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    @get:Rule val settings = PlaybackTestSettings()
     private val runner = InstrumentationRegistry.getInstrumentation()
     private val model get() = ui.activity.model
     private val service get() = checkNotNull(PlaybackService.instance.value)
@@ -41,11 +42,8 @@ class RemoteDeviceTest {
                 assertEquals(LayoutMode.Auto,model.layoutMode)
                 assertTrue(ui.activity.packageManager.hasSystemFeature("android.software.leanback"))
             } else model.layoutMode = LayoutMode.Tv
-            model.store.put("engine","exo")
-            model.store.put("decoder","soft")
-            model.store.put("seek","5")
-            model.store.put("backgroundMode","pause")
-            model.store.put("private",true)
+            settings.set(model.store, "engine" to "exo", "decoder" to "soft", "seek" to "5",
+                "backgroundMode" to "pause", "private" to true)
         }
         ui.waitForIdle()
         focused(hasText("点播"))

@@ -46,7 +46,10 @@ class MainActivity : ComponentActivity() {
         }
         if (savedInstanceState == null) handle(intent)
         lifecycleScope.launch {
-            repeatOnLifecycle(Lifecycle.State.RESUMED) { model.refreshWhenIdle() }
+            repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                launch { model.refreshWhenIdle() }
+                model.recoverVisibleCatalog()
+            }
         }
         setContent {
             CinemaTheme(model) {

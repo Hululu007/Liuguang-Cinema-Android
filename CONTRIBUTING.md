@@ -33,7 +33,8 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 
 | 用例 | 开关 | 检查范围 |
 | --- | --- | --- |
-| `HomeDeviceTest` | `-e catalog 1` | 仓库、输入法提交与再次编辑、搜索复用、详情、T4 多档地址与暂停换档。公开片单默认跳过 |
+| `HomeDeviceTest` | `-e catalog 1` | 仓库、输入法提交与再次编辑、搜索复用、详情、T4 多档地址与暂停换档。公开片单和断网切换默认跳过 |
+| `HomeDeviceTest#disconnectedHomeWaitsForForegroundAndOnlyReplaysCurrentSiteOnce` | `-e catalog 1 -e reconnect 1` | 仅用于独立的 ranchu 模拟器。需要已连接的虚拟 Wi-Fi，且没有其他联网通道。测试会暂时断开虚拟 Wi-Fi，并在退出前重新连接 |
 | `HomeDeviceTest#popularMovieSearchIsOptInAndSuspendsWhilePrivate` | `-e catalog 1 -e discovery 1` | 另行测试公开片单，需能访问豆瓣。可显式加 `-e resolver ali` 试用备用解析，仅对本次测试生效 |
 | `ExternalMediaDeviceTest` | 无参数 | 核对外部授权视频的显示名称，媒体不存在时使用通用标题。API 29 以上还验证慢查询、取消和媒体库临时条目回收 |
 | `DiscDeviceTest` | `-e disc 1` | EXO、IJK 播放本地文档与 HTTP 分段镜像，跨区段定位。本地临时文档用例需要 API 29 及以上 |
@@ -42,7 +43,16 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `TelevisionDeviceTest` | `-e systemTv 1` | 每次用 `类名#方法名` 从空配置验证一条遥控路径 |
 | `StageReviewTest` | `-e review 1 -e palette all -e pages empty,liveOnly,catalog,detail,live,player,land` | 检查四套主题与横竖屏。输出放在模拟器调试包专用的 `files/review` |
 
+联动回归要在无痕关闭、未配对的空白调试配置中运行。可先运行 `VideoMenuDeviceTest`，保留同一配置再运行 `LinkedDeviceTest#windowsService`（由电脑端 `scripts/test-site-link-android.ps1` 提供临时邀请）。播放和遥控用例通过 `PlaybackTestSettings` 保存并恢复临时参数，包括无痕开关。联动测试会先确认本地已记录 41.412 秒。若前一用例遗留无痕，联动测试应直接报错，不得代替用户关闭隐私保护。
+
 提交前还要检查实际应用的导航、滚动、键盘输入、返回、横竖屏切换和系统权限拒绝。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 网络共享、HDR、振动、网盘登录等场景要有相应的设备或测试账号。
+
+## 断网后回到点播
+
+- 先启动本地目录服务，在模拟器中导入测试仓库。关闭应用，在模拟器上断开唯一的网络，再冷启动。首次读取应出现「网络已断开，恢复连接后自动重试」。重新连接，确认目录请求只增加一次，仓库、搜索、详情与播放计数不变。
+- 仅当直连站点读取首页或新分类遇到连接错误，且系统没有默认网络时，才登记本次失败。HTTP 403、503、证书、内容格式、授权错误以及追加分页保留手动重试。Android 3.0 的正式包在断网冷启动后仍需手动重试。
+- 只有点播页在前台时才监听[默认网络变化](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)。安卓 8 起用链路属性回调确认地址可用，等待 650 毫秒避开瞬时抖动。局域网目录可以在没有公网验证的网络上恢复。回调里不调用同步网络查询。网络恢复、手动刷新、切源和退出前台均撤销监听。
+- 恢复前核对当前页面、仓库版本、站点实例和授权。断开时先切到「我的」，恢复连接不应在后台取片单。回到点播页才补一次。再次断开并换站后只应出现新站结果。等待时更改共享设置，提示应立即切换为手动重载，恢复后不发旧请求。对照「失效目录」返回的 HTTP 503，不应进入自动重试。
 
 ## 发布正式版
 

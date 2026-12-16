@@ -3,6 +3,7 @@
 package cn.liuguang.cinema
 
 import android.app.Application
+import android.net.ConnectivityManager
 import android.net.Uri
 import androidx.compose.runtime.*
 import androidx.lifecycle.AndroidViewModel
@@ -11,6 +12,7 @@ import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
@@ -82,6 +84,9 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     internal var driveLookup by mutableStateOf<Pair<String,String>?>(null)
     var promptStream by mutableStateOf(false)
     private var listing: Job? = null
+    private class InterruptedPage(val site: Site, val revision: Long, val failed: PageState)
+    private var interruptedPage by mutableStateOf<InterruptedPage?>(null)
+    private val connectivity by lazy { app.getSystemService(ConnectivityManager::class.java) }
     private var searching: Job? = null
     // One result set for this screen, including already paged films. Filtered views
     // share the same Film objects and never populate the memo in private mode.
@@ -200,7 +205,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     }
 
     suspend fun refreshWhenIdle() {
-        val network = getApplication<Application>().getSystemService(android.net.ConnectivityManager::class.java) ?: return
+        val network = connectivity ?: return
         snapshotFlow {
             ready && !busy && !picker && playback == null && screen in Screen.primary && screen != Screen.Live
         }.collectLatest { idle ->
@@ -252,6 +257,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             store.put("recentSites",JSONArray(latest))
         }
         listing?.cancel()
+        interruptedPage = null
         selected = site
         store.put("active", site?.hash.orEmpty())
         page = PageState()
@@ -277,14 +283,41 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         val saved = shelves.remove(category)
         if (saved == null) load(category,emptyMap())
-        else { listing?.cancel(); page = saved }
+        else { listing?.cancel(); interruptedPage = null; page = saved }
     }
-    fun load(category: String = page.category, filters: Map<String, String> = page.filters, more: Boolean = false) {
+    // The Activity collects this only while resumed. Leaving Home cancels the network
+    // observation. Returning can resume it only if the exact failed page still exists.
+    internal suspend fun recoverVisibleCatalog() {
+        val network = connectivity ?: return
+        snapshotFlow { interruptedPage?.takeIf { ready && screen == Screen.Home && !busy && !picker } }
+            .combine(catalog.generation) { pending, generation -> pending to generation }
+            .collectLatest { (pending, generation) ->
+                if (pending == null) return@collectLatest
+                val online = pending.revision == generation && network.waitForCatalogNetwork()
+                currentCoroutineContext().ensureActive()
+                if (interruptedPage !== pending || screen != Screen.Home || busy || picker) return@collectLatest
+                interruptedPage = null
+                if (page !== pending.failed || selected !== pending.site) return@collectLatest
+                when {
+                    catalog.generation.value != pending.revision || catalog.find(pending.site.hash) !== pending.site ||
+                        !catalog.authorized(pending.site) -> page = page.copy(problem = "片源设置已更新，请重新加载")
+                    online -> loadPage(page.category, page.filters, more = false, automatic = true)
+                    else -> page = page.copy(problem = "请检查网络连接后重试")
+                }
+            }
+    }
+
+    fun load(category: String = page.category, filters: Map<String, String> = page.filters, more: Boolean = false) =
+        loadPage(category, filters, more, automatic = false)
+
+    private fun loadPage(category: String, filters: Map<String, String>, more: Boolean, automatic: Boolean) {
         val site = selected ?: return
+        val revision = catalog.generation.value
         val old = page
         if (!more && category == old.category && filters == old.filters) shelves.clear()
         if (more && (old.loading || !old.more)) return
         listing?.cancel()
+        interruptedPage = null
         val keep = old.category == category && old.filters == filters
         val number = if (more) old.current.page + 1 else 1
         page = old.copy(current = if (keep) old.current else CatalogPage(), category = category,
@@ -300,7 +333,15 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 page = PageState(result.copy(films = films, page = number), home, actual, filters,
                     more = result.pages > number && result.films.isNotEmpty() && (!more || films.size > old.current.films.size))
             } catch (ex: CancellationException) { throw ex }
-            catch (ex: Exception) { if (isActive) page = page.copy(loading = false, problem = ex.forUser()) }
+            catch (ex: Exception) {
+                if (!isActive || selected !== site) return@launch
+                val offline = !more && !automatic && site.directApi.isNotEmpty() && connectionFailure(ex) &&
+                    connectivity?.disconnected() == true && catalog.generation.value == revision
+                ensureActive()
+                if (selected !== site) return@launch
+                page = page.copy(loading = false, problem = if (offline) "网络已断开，恢复连接后自动重试" else ex.forUser())
+                if (offline) interruptedPage = InterruptedPage(site, revision, page)
+            }
         }
     }
     fun privacy(enabled:Boolean) {

@@ -3,6 +3,7 @@ package cn.liuguang.cinema.data
 import android.content.ContentResolver
 import android.content.Intent
 import android.net.Uri
+import android.os.CancellationSignal
 import androidx.core.net.toUri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -12,20 +13,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object LocalFiles {
-    private val videos = setOf("avi","mkv","m4v","mov","mp4","webm","ts","m2ts","3gp","flv","mpeg","mpg","wmv")
-    private val songs = setOf("aac","flac","ogg","opus","mp3","m4a","wav","amr","ape","oga")
     private val images = setOf("png","jpg","jpeg","webp")
     private val texts = setOf("srt","ass","ssa","vtt","lrc")
     private val projection = arrayOf(Document.COLUMN_DOCUMENT_ID, Document.COLUMN_DISPLAY_NAME, Document.COLUMN_MIME_TYPE)
     private data class Entry(val uri: String, val name: String, val mime: String) {
         val extension = name.substringAfterLast('.', "").lowercase()
         val base = name.substringBeforeLast('.').lowercase()
-        val kind get() = when {
-            extension=="iso" || mime in setOf("application/x-iso9660-image","application/x-iso-image") -> "光盘镜像"
-            extension in songs || mime.startsWith("audio/") -> "音乐"
-            extension in videos || mime.startsWith("video/") -> "视频"
-            else -> ""
-        }
+        val kind get() = ExternalTitle.kind(extension, mime)
     }
     fun remember(resolver: ContentResolver, uri: Uri): Boolean = runCatching {
         resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -33,12 +27,38 @@ object LocalFiles {
     fun forget(resolver: ContentResolver, uri: String) {
         runCatching { resolver.releasePersistableUriPermission(uri.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION) }
     }
-    private fun entry(resolver: ContentResolver, uri: Uri): Entry {
-        val name = runCatching {
-            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use {
-                if (it.moveToNext()) it.getString(0) else null
+    private fun displayName(resolver: ContentResolver, uri: Uri, signal: CancellationSignal? = null): String? =
+        try {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null, signal)?.use { cursor ->
+                val column = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (column >= 0 && cursor.moveToFirst()) cursor.getString(column) else null
             }
-        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "本地媒体"
+        } catch (e: CancellationException) { throw e }
+        catch (_: RuntimeException) { null }
+
+    // Providers may be remote or ignore cancellation. Limit concurrent lookups and never
+    // wait for their I/O on the main thread, even when the next file replaces this one.
+    private val nameQueries = Dispatchers.IO.limitedParallelism(2).asExecutor()
+    internal suspend fun external(resolver: ContentResolver, uri: Uri, mime: String?): Playback {
+        require(uri.scheme == "content")
+        val name = withTimeoutOrNull(800L) {
+            suspendCancellableCoroutine<String?> { reply ->
+                val signal = CancellationSignal()
+                reply.invokeOnCancellation { Dispatchers.IO.asExecutor().execute { signal.cancel() } }
+                nameQueries.execute {
+                    if (reply.isActive) {
+                        val value = runCatching { displayName(resolver, uri, signal) }
+                        reply.resumeWith(value)
+                    }
+                }
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        return ExternalTitle.playback(name, uri.lastPathSegment, uri.toString(), mime)
+    }
+
+    private fun entry(resolver: ContentResolver, uri: Uri): Entry {
+        val name = displayName(resolver, uri)?.takeIf { it.isNotBlank() } ?: "本地媒体"
         return Entry(uri.toString(), name, resolver.getType(uri).orEmpty())
     }
     suspend fun selected(resolver: ContentResolver, uris: List<Uri>): List<Film> = withContext(Dispatchers.IO) {

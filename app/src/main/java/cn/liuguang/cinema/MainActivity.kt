@@ -89,10 +89,7 @@ class MainActivity : ComponentActivity() {
     private fun handle(request: Intent?) {
         when (request?.action) {
             Intent.ACTION_VIEW -> request.data?.takeIf { it.scheme == "content" }?.let {
-                val film=singleFilm(it.lastPathSegment?.substringAfterLast('/') ?: "本地媒体", it.toString(), "local")
-                val disc=request.type in setOf("application/x-iso9660-image","application/x-iso-image")
-                model.play(Playback(if(disc) film.copy(remark="光盘镜像") else film,
-                    audio = request.type?.startsWith("audio/") == true))
+                model.playExternal(it, request.type)
             }
             Intent.ACTION_SEND -> request.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.length <= 8192 }?.let {
                 model.pendingShare = it

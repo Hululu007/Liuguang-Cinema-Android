@@ -566,9 +566,21 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun play(value: Playback?) { if (value != null) requestPlay(value) }
-    fun requestPlay(value: Playback, accept: () -> Boolean = { true }, onReady: (Playback) -> Unit = {}) {
+    internal fun playExternal(uri: Uri, mime: String?) {
+        if (uri.scheme != "content") return
+        resolvePlayback({ true }, {}) {
+            LocalFiles.external(getApplication<Application>().contentResolver, uri, mime)
+        }
+    }
+    fun requestPlay(value: Playback, accept: () -> Boolean = { true }, onReady: (Playback) -> Unit = {}) =
+        resolvePlayback(accept, onReady) { value }
+
+    // External metadata shares the resolver job so back, navigation and newer media cancel it.
+    private fun resolvePlayback(accept: () -> Boolean, onReady: (Playback) -> Unit, input: suspend () -> Playback) {
         resolving?.cancel()
         resolving = work {
+            val value = input()
+            currentCoroutineContext().ensureActive()
             if (CloudShare.parse(value.episode.url) != null && !value.live && value.cacheId.isEmpty()) {
                 if (accept()) shareInput = value.episode.url
                 return@work

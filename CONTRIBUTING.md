@@ -35,6 +35,7 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | --- | --- | --- |
 | `HomeDeviceTest` | `-e catalog 1` | 仓库、输入法提交与再次编辑、搜索复用、详情、T4 多档地址与暂停换档。公开片单默认跳过 |
 | `HomeDeviceTest#popularMovieSearchIsOptInAndSuspendsWhilePrivate` | `-e catalog 1 -e discovery 1` | 另行测试公开片单，需能访问豆瓣。可显式加 `-e resolver ali` 试用备用解析，仅对本次测试生效 |
+| `ExternalMediaDeviceTest` | 无参数 | 核对外部授权视频的显示名称，媒体不存在时使用通用标题。API 29 以上还验证慢查询、取消和媒体库临时条目回收 |
 | `DiscDeviceTest` | `-e disc 1` | EXO、IJK 播放本地文档与 HTTP 分段镜像，跨区段定位。本地临时文档用例需要 API 29 及以上 |
 | `PlayerDeviceTest` | `-e media 1` | 解码、切换、定位、倍速、断网、离线和关闭。长稳态和姿态输入另有独立开关 |
 | `VideoMenuDeviceTest` | `-e videoMenu 1` | 播放菜单按钮、暂停意图、实际渲染视图和测试色条 |

@@ -74,6 +74,18 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
     }
 }
 
+@Composable private fun PublicDnsPreference(model: CinemaModel) {
+    Section("公网备用解析")
+    val keys = listOf("system","ali","dnspod")
+    var value by remember { mutableStateOf(Net.lookup.provider) }
+    Tags(listOf("仅系统","阿里公共 DNS","DNSPod"),keys.indexOf(value)) { i ->
+        value = keys[i]
+        Net.lookup.configure(value)
+        model.store.put(PublicLookup.KEY,value)
+    }
+    Text("系统无法解析公开域名时，可将域名发给所选服务查询。适用于公开目录、弹幕等请求，不改变局域网、投屏或联动地址。", style = typography.bodySmall)
+}
+
 @Composable fun Preferences(model: CinemaModel) {
     val store = model.store
     fun percent(value: Float) = "%.2f".format(java.util.Locale.ROOT,value*100).trimEnd('0').trimEnd('.')
@@ -166,15 +178,7 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
         if (match("网络 局域网 权限 联动 电视 投屏"))
             localAccess("需要访问家庭服务器、投屏或连接电脑时，可以在此授权。")
         if (match("网络 备用解析 DNS DoH 阿里 腾讯")) {
-            Section("公网备用解析")
-            val keys = listOf("system","ali","dnspod")
-            var value by remember { mutableStateOf(Net.lookup.provider) }
-            Tags(listOf("仅系统","阿里公共 DNS","DNSPod"),keys.indexOf(value)) { i ->
-                value = keys[i]
-                Net.lookup.configure(value)
-                store.put(PublicLookup.KEY,value)
-            }
-            Text("系统无法解析公开域名时，可将域名发给所选服务查询。适用于公开目录、弹幕等请求，不改变局域网、投屏或联动地址。", style = typography.bodySmall)
+            PublicDnsPreference(model)
         }
         if (match("搜索 片名 建议 影片 豆瓣 热门 电影 推荐")) {
             Section("搜索发现")
@@ -209,6 +213,7 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
     var checking by remember { mutableStateOf(false) }
     var result by remember { mutableStateOf("") }
     var version by remember { mutableStateOf("") }
+    var lookupFailed by remember { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     var downloadCode by remember { mutableStateOf(false) }
     val tv = LocalLayout.current.tv
@@ -219,6 +224,7 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
                 modifier=if(tv) Modifier.focusRequester(initial) else Modifier) {
                 if (checking) return@Action
                 checking = true
+                lookupFailed = false
                 version = ""
                 result = ""
                 scope.launch {
@@ -229,6 +235,10 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
                         version = release.name.takeIf { release.code > BuildConfig.VERSION_CODE }.orEmpty()
                         result = if (version.isEmpty()) "已是最新正式版" else "有新版本 $version"
                     } catch (ex: CancellationException) { throw ex }
+                    catch (_: java.net.UnknownHostException) {
+                        lookupFailed = true
+                        result = "无法解析 GitHub 地址。请检查网络，或选择下方的备用解析后重新检查。"
+                    }
                     catch (ex: Exception) { result = ex.forUser() }
                     finally { checking = false }
                 }
@@ -240,6 +250,7 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
         }
         if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (result.isNotEmpty()) Text(result)
+        if (lookupFailed) PublicDnsPreference(model)
     }
     val documents = @Composable {
         Panel {

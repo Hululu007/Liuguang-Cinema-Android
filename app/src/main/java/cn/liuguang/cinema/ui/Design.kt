@@ -1,0 +1,315 @@
+package cn.liuguang.cinema.ui
+
+import android.app.UiModeManager
+import android.content.Context
+import android.content.res.Configuration
+import androidx.core.graphics.toColorInt
+import android.provider.Settings
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.*
+import cn.liuguang.cinema.*
+import cn.liuguang.cinema.R
+import cn.liuguang.cinema.data.*
+import coil3.compose.AsyncImage
+import org.json.JSONObject
+
+data class Layout(val width: Dp, val height: Dp, val mode: LayoutMode, val reduce: Boolean, val size: String) {
+    val tv get() = mode == LayoutMode.Tv
+    val tablet get() = mode == LayoutMode.Tablet
+    val small get() = mode == LayoutMode.Small
+    val rail get() = (tv || tablet) && width >= 550.dp && height >= 360.dp
+    val compactCatalog get() = !tv && (small || !rail && width >= 545.dp && height < 465.dp)
+    val wide get() = rail && width >= 840.dp
+    val twoPanes get() = tablet && width >= 840.dp && height >= 520.dp
+    val safeTv get() = if (tv && rail) (width * .045f).coerceIn(24.dp,64.dp) else 0.dp
+    val edge get() = when { small -> 12.dp; tv && rail -> 16.dp; wide -> 24.dp; rail -> 20.dp; else -> 16.dp }
+    val gap get() = if (wide) 16.dp else if (small) 8.dp else 12.dp
+    val minPoster get() = when (size) { "小" -> 104.dp; "大" -> 177.dp; else -> if (tv) 148.dp else 133.dp }
+    fun columns(space: Dp, horizontal: Boolean = false) = ((space + gap) / ((if (horizontal) minPoster * 1.75f else minPoster) + gap)).toInt().coerceIn(1, 12)
+}
+
+val LocalLayout = staticCompositionLocalOf { Layout(390.dp, 860.dp, LayoutMode.Phone, false, "中") }
+val LocalPositive = staticCompositionLocalOf { Color(0xff54e4b8) }
+val LocalCanvas = staticCompositionLocalOf { Brush.verticalGradient(listOf(Color.Black, Color.Black)) as Brush }
+val palette: ColorScheme @Composable get() = MaterialTheme.colorScheme
+val typography: Typography @Composable get() = MaterialTheme.typography
+val radius = RoundedCornerShape(14.dp)
+val largeRadius = RoundedCornerShape(20.dp)
+val controlRadius = RoundedCornerShape(12.dp)
+
+@Composable internal fun systemTelevision(): Boolean {
+    val context = LocalContext.current
+    val config = LocalConfiguration.current
+    return config.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION ||
+        remember(context,config.uiMode) {
+            (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
+        }
+}
+
+@Composable
+fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
+    val context = LocalContext.current
+    val system = isSystemInDarkTheme()
+    val theme = when (model.appearance) {
+        "classicLight", "classicDark", "summerNight", "summerLight" -> model.appearance
+        else -> if (system) "classicDark" else "classicLight"
+    }
+    val tokens = remember { context.assets.open("tokens.json").bufferedReader().use { JSONObject(it.readText()) } }
+    val source = tokens.getJSONObject("themes").getJSONObject(theme)
+    val sunlight = remember(theme) { Daylight(source,theme) }
+    val optics = remember { GlassTokens(tokens.getJSONObject("optics")) }
+    val economy = rememberEconomyMode()
+    val color = source.getJSONObject("colors")
+    fun c(key: String) = Color(color.getString(key).toColorInt())
+    val dark = theme in setOf("classicDark", "summerNight")
+    val highContrast = runCatching { Settings.Secure.getInt(context.contentResolver, "high_text_contrast_enabled", 0) == 1 }.getOrDefault(false)
+    val colors = (if (dark) darkColorScheme() else lightColorScheme()).copy(
+        primary = c("AccentFill"), onPrimary = c("AccentInk"), secondary = c("Link"), onSecondary = c("AppBackground"),
+        primaryContainer = c("LinkSoft"), onPrimaryContainer = c("Link"), secondaryContainer = c("SurfaceHover"),
+        onSecondaryContainer = c("PrimaryText"), background = c("AppBackground"), onBackground = c("PrimaryText"),
+        surface = c("Surface"), surfaceVariant = c("SurfaceAlt"), onSurface = c("PrimaryText"),
+        onSurfaceVariant = if (highContrast) c("PrimaryText") else c("SecondaryText"),
+        surfaceContainer = c("Card"), surfaceContainerHigh = c("SurfaceElevated"), surfaceContainerHighest = c("SurfaceHover"),
+        surfaceContainerLow = c("Surface"), surfaceContainerLowest = c("AppBackground"), surfaceTint = Color.Transparent,
+        outline = c("TertiaryText"), outlineVariant = c("Divider"), error = c("Danger"), tertiary = c("ActionRed")
+    )
+    val gradient = remember(theme) { Brush.verticalGradient(*source.objects("canvasGradient").map { it.getDouble("offset").toFloat() to Color(it.text("color").toColorInt()) }.toTypedArray()) }
+    val television = systemTelevision()
+    val tv = model.layoutMode == LayoutMode.Tv || model.layoutMode == LayoutMode.Auto && television
+    val density = LocalDensity.current
+    val font = remember(model.textScale, density) { Density(density.density, density.fontScale * model.textScale) }
+    val systemReduce = runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }.getOrDefault(false)
+    val fonts = rememberSceneFonts(model)
+    val isPlayer = model.screen == cn.liuguang.cinema.Screen.Player
+    val styles = remember(tv,fonts,isPlayer) {
+        fun style(n: Int, h: Int, weight: FontWeight = FontWeight.Normal) = TextStyle(
+            fontFamily = fonts.family(when { isPlayer -> "player"; n >= 20 -> "title"; else -> "body" }),
+            fontSize = (n + if (tv) 2 else 0).sp,
+            lineHeight = (h + if (tv) 2 else 0).sp, fontWeight = weight, letterSpacing = 0.sp)
+        Typography(displayLarge = style(48,56), displayMedium = style(40,48),displaySmall = style(34,42),
+            headlineLarge = style(30,40,FontWeight.Bold), headlineMedium = style(26,34,FontWeight.Bold),
+            headlineSmall = style(22,30,FontWeight.Bold), titleSmall = style(15,22,FontWeight.Medium), labelSmall = style(12,18),
+            titleLarge = style(20,28,FontWeight.Bold), titleMedium = style(16,24,FontWeight.SemiBold),
+            bodyLarge = style(16,24), bodyMedium = style(15,22), bodySmall = style(14,20),
+            labelLarge = style(16,24,FontWeight.SemiBold), labelMedium = style(14,20,FontWeight.Medium))
+    }
+    MaterialTheme(colorScheme = colors, typography = styles) {
+        BoxWithConstraints(Modifier.fillMaxSize().background(gradient)) {
+            val mode = model.layoutMode.resolve(maxWidth.value,maxHeight.value,television,font.fontScale)
+            val layout = Layout(maxWidth, maxHeight, mode, model.reduced || systemReduce, model.zoom)
+            val enabled = !highContrast && model.optics != "off"
+            val glass = GlassStyle(optics, !dark, c("Glass"), enabled, enabled && !layout.reduce && !economy && model.optics == "auto")
+            val movable = model.tilt && glass.dynamic && !layout.tv && !isPlayer && model.ready
+            val tilt = rememberTilt(movable)
+            CompositionLocalProvider(LocalLayout provides layout, LocalDensity provides font, LocalGlass provides glass,
+                LocalDaylight provides sunlight, LocalThemeTokens provides tokens.getJSONObject("themes"),
+                LocalTilt provides tilt, LocalFonts provides fonts,
+                LocalPositive provides c("Positive"), LocalCanvas provides gradient, LocalContentColor provides colors.onSurface) {
+                if (!isPlayer) DaylightCanvas(highContrast,movable)
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radius, profile: Optic = Optic.Control): Modifier {
+    var ownsFocus by remember { mutableStateOf(false) }
+    val layout = LocalLayout.current
+    // Read the input mode consistently. A conditional CompositionLocal read
+    // here can detach and restore the focus modifier on every keyboard frame.
+    val touch = LocalInputModeManager.current.inputMode == androidx.compose.ui.input.InputMode.Touch
+    val focused = ownsFocus && (layout.tv || !touch)
+    val kind = if (LocalCinema.current) Optic.Cinema else profile
+    val scale by animateFloatAsState(if (focused && layout.tv && !layout.reduce) 1.025f else 1f, tween(if (layout.reduce) 0 else 130, easing = glide), label = "焦点")
+    return this.onFocusChanged { ownsFocus = it.hasFocus }.graphicsLayer { scaleX = scale; scaleY = scale }
+        .then(if (focused) Modifier.border(2.dp, if (kind == Optic.Cinema) Color.White else palette.secondary, shape) else Modifier)
+        .opticalTouch(shape,kind,focused)
+}
+
+@Composable
+fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowScope.() -> Unit = {}) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = LocalLayout.current.edge, vertical = 8.dp).heightIn(min = 52.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+        if (onBack != null) Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
+        else if (title == "流光影院") Image(painterResource(R.drawable.app_icon), null, Modifier.size(38.dp))
+        Text(title, Modifier.weight(1f), style = typography.headlineMedium, overflow = TextOverflow.Ellipsis, maxLines = 1)
+        actions()
+    }
+}
+@Composable fun Tool(icon: ImageVector, label: String, action: () -> Unit) {
+    IconButton(action, Modifier.size(48.dp).focusRing(CircleShape)) { Icon(icon, label, Modifier.size(25.dp)) }
+}
+@Composable fun Action(title: String, icon: ImageVector? = null, primary: Boolean = false, enabled: Boolean = true,
+                       modifier: Modifier = Modifier, onClick: () -> Unit) {
+    val colors = if (primary) ButtonDefaults.buttonColors() else ButtonDefaults.buttonColors(
+        containerColor = Color.Transparent, contentColor = palette.onSurface)
+    Button(onClick, modifier.heightIn(min = 48.dp).focusRing(controlRadius).then(if (primary || !enabled) Modifier else Modifier.glass(controlRadius,Optic.Control,palette.surfaceVariant.copy(.80f))), enabled, shape = controlRadius,
+        colors = colors, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp)) {
+        if (icon != null) { Icon(icon, null, Modifier.size(20.dp)); Spacer(Modifier.width(7.dp)) }
+        Text(title, style = typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable fun Section(title: String, modifier: Modifier = Modifier, action: String = "", onClick: () -> Unit = {}) {
+    Row(modifier.fillMaxWidth().heightIn(min = 40.dp), verticalAlignment = Alignment.CenterVertically) {
+        Text(title, Modifier.weight(1f), style = typography.titleLarge)
+        if (action.isNotBlank()) TextButton(onClick, Modifier.focusRing()) { Text(action, color = palette.secondary) }
+    }
+}
+
+@Composable fun Entry(title: String, subtitle: String, icon: ImageVector, action: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).focusRing().clip(radius).clickable(role = Role.Button, onClick = action)
+        .padding(vertical = 10.dp, horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Box(Modifier.size(40.dp).clip(controlRadius).background(palette.primaryContainer), contentAlignment = Alignment.Center) {
+            Icon(icon, null, tint = palette.secondary)
+        }
+        Column(Modifier.weight(1f)) {
+            Text(title, style = typography.titleMedium)
+            if (subtitle.isNotEmpty()) Text(subtitle, style = typography.bodySmall, color = palette.onSurfaceVariant,
+                maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+        Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, tint = palette.onSurfaceVariant)
+    }
+}
+@Composable fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    Column(modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Standard).padding(4.dp), content = content)
+}
+
+@Composable fun Toggle(title: String, hint: String = "", checked: Boolean, onChange: (Boolean) -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).focusRing().clip(radius)
+        .clickable(role = Role.Switch) { onChange(!checked) }.padding(horizontal = 14.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(title, style = typography.titleMedium)
+            if (hint.isNotEmpty()) Text(hint, style = typography.bodySmall, color = palette.onSurfaceVariant)
+        }
+        Switch(checked, null)
+    }
+}
+@Composable fun Hint(text: String, action: String = "", onClick: () -> Unit = {}) {
+    Column(Modifier.fillMaxWidth().padding(vertical = 12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(text, color = palette.onSurfaceVariant, style = typography.bodyMedium)
+        if (action.isNotEmpty()) Action(action, onClick = onClick)
+    }
+}
+@Composable fun Tag(label: String, selected: Boolean, onClick: () -> Unit) {
+    Box(Modifier.heightIn(min = 48.dp).focusRing(RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp))
+        .semantics { this.selected = selected }.clickable(role = Role.Tab, onClick = onClick).padding(vertical = 5.dp), contentAlignment = Alignment.Center) {
+        Row(Modifier.glass(RoundedCornerShape(18.dp), Optic.Control, if (selected) LocalDaylight.current.choice else palette.surfaceContainerHigh.copy(.68f))
+            .padding(horizontal = 15.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (selected) { Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = LocalDaylight.current.onChoice); Spacer(Modifier.width(5.dp)) }
+            Text(label, style = typography.labelMedium, color = if (selected) LocalDaylight.current.onChoice else palette.onSurface, maxLines = 1)
+        }
+    }
+}
+@Composable fun Tags(labels: List<String>, index: Int, onClick: (Int) -> Unit) {
+    val state = androidx.compose.foundation.lazy.rememberLazyListState()
+    LaunchedEffect(index) { if (index >= 0 && index < labels.size && state.layoutInfo.visibleItemsInfo.none { it.index == index }) state.scrollToItem(index) }
+    LazyRow(Modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(labels.size) { i -> Tag(labels[i], i == index) { onClick(i) } }
+    }
+}
+@Composable fun Scene(name: String, modifier: Modifier = Modifier) {
+    AsyncImage("file:///android_asset/scenes/$name.svg", null, modifier, contentScale = ContentScale.Crop)
+}
+/** Keep Coil's generic URL loader away from linked or untrusted image redirects. */
+@Composable internal fun artworkModel(url: String,publicOnly: Boolean): Any? {
+    if (url.isBlank()) return null
+    if (!publicOnly) return url
+    if (!Net.isPublicWeb(url)) return null
+    return key(url) {
+        produceState<ByteArray?>(null) {
+            value = try { Net.read(url,limit = 4_194_304,publicOnly = true,timeoutSeconds = 10).bytes }
+            catch (ex: Exception) { if (ex is kotlinx.coroutines.CancellationException) throw ex else null }
+        }.value
+    }
+}
+
+@Composable fun Artwork(film: Film, wide: Boolean, modifier: Modifier = Modifier, edge: Boolean = false, alignment: Alignment = Alignment.Center) {
+    val picture = (if (wide) film.wide.ifBlank { film.picture } else film.picture.ifBlank { film.wide })
+    val fallback = listOf("coast", "grove", "lagoon", "metro", "orbit", "ridge")[Math.floorMod(film.name.hashCode(), 6)]
+    Box(modifier.then(if (edge) Modifier else Modifier.clip(radius)).background(palette.surfaceVariant)) {
+        val tile = if (film.site == "widget" && picture.startsWith("cinema:"))
+            picture.substringAfter(':').toIntOrNull()?.takeIf { it in 0..8 } else null
+        if (tile != null) CinemaArtwork(tile,wide,Modifier.fillMaxSize(),alignment)
+        else if (!picture.web() && !(film.site == "local" && picture.startsWith("content://"))) Scene(fallback, Modifier.fillMaxSize())
+        else {
+            val model = artworkModel(picture,film.publicOnly || film.site == "widget")
+            val sky = LocalDaylight.current
+            val light = remember(sky,fallback) { CoverLight(sky,fallback.hashCode()) }
+            // Avoid one SubcomposeLayout per grid cell. A linked cover is still fetched
+            // only by the public-address-checked loader above, never by Coil's URL path.
+            AsyncImage(model,null,Modifier.fillMaxSize(),contentScale = ContentScale.Crop,alignment = alignment,
+                placeholder = light, error = light, fallback = light)
+        }
+    }
+}
+@Composable fun Poster(film: Film, modifier: Modifier = Modifier, wide: Boolean = false, progress: Float = 0f,
+                       site: String = "", onClick: () -> Unit) {
+    Column(modifier.focusRing(radius,Optic.Card).clip(radius).clickable(role = Role.Button, onClick = onClick)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16f / 9f else 2f / 3f).clip(radius)) {
+            Artwork(film, wide, Modifier.fillMaxSize())
+            if (film.remark.isNotEmpty()) Text(film.remark, Modifier.align(Alignment.BottomEnd).padding(7.dp)
+                .background(Color.Black.copy(alpha = .72f), RoundedCornerShape(7.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
+                color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = typography.labelMedium)
+            if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomCenter),
+                color = palette.tertiary, trackColor = Color.Black.copy(alpha = .46f))
+        }
+        Text(film.name, Modifier.padding(top = 8.dp), style = typography.titleMedium, fontFamily = LocalFonts.current.family("poster"),
+            maxLines = 2, overflow = TextOverflow.Ellipsis)
+        if (site.isNotEmpty()) Text(site, style = typography.bodySmall, color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+@Composable fun Hero(film: Film, modifier: Modifier = Modifier, action: String = "查看详情", onClick: () -> Unit) {
+    Box(modifier.fillMaxWidth().height(206.dp).focusRing(largeRadius,Optic.Card).clip(largeRadius).clickable(role = Role.Button, onClick = onClick)) {
+        Artwork(film, true, Modifier.fillMaxSize())
+        Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .86f)))))
+        Column(Modifier.align(Alignment.BottomStart).padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text(film.name, color = Color.White, style = typography.headlineLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
+            if (film.subtitle.isNotEmpty()) Text(film.subtitle, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            Row(Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Icon(Icons.Outlined.PlayCircle, null, tint = Color.White)
+                Text(action, Modifier.padding(start = 6.dp), color = Color.White, style = typography.titleMedium)
+            }
+        }
+    }
+}
+
+@Composable fun Confirm(title: String, text: String, approve: String, dismiss: () -> Unit, yes: () -> Unit) {
+    AlertDialog(dismiss, title = { Text(title) }, text = { Text(text) }, confirmButton = {
+        TextButton(yes) { Text(approve) }
+    }, dismissButton = { TextButton(dismiss) { Text("取消") } })
+}

@@ -1,0 +1,124 @@
+package cn.liuguang.cinema.ui
+
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.window.Dialog
+import cn.liuguang.cinema.*
+
+@Composable fun Field(label: String, value: String, modifier: Modifier = Modifier, secret: Boolean = false,
+                      lines: Int = 1, limit: Int = 4096, number: Boolean = false, decimal: Boolean = false,
+                      paste: Boolean = false, edit: (String) -> Unit) {
+    var show by remember { mutableStateOf(false) }
+    OutlinedTextField(value, { raw ->
+        val input = when {
+            decimal -> raw.replace(',', '.').takeIf { it.matches(Regex("[0-9]{0,5}([.][0-9]{0,2})?")) } ?: value
+            number -> raw.filter(Char::isDigit)
+            else -> raw
+        }
+        edit(input.take(limit))
+    }, modifier.fillMaxWidth().opticalTouch(controlRadius,Optic.Control,false),
+        label = { Text(label) }, singleLine = lines == 1, minLines = lines,
+        visualTransformation = if (secret && !show) PasswordVisualTransformation() else VisualTransformation.None,
+        keyboardOptions = when {
+            secret -> KeyboardOptions(keyboardType = KeyboardType.Password, autoCorrectEnabled = false)
+            decimal -> KeyboardOptions(keyboardType = KeyboardType.Decimal)
+            number -> KeyboardOptions(keyboardType = KeyboardType.Number)
+            else -> KeyboardOptions.Default
+        },
+        trailingIcon = if (paste && value.isEmpty()) ({ PasteButton(limit,edit) }) else if (!secret) null else ({ Tool(if (show) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+            if (show) "隐藏" else "显示") { show = !show } }), shape = controlRadius)
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable internal fun CinemaSheet(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    val layout = LocalLayout.current
+    if(layout.rail) {
+        Dialog(onDismissRequest=dismiss,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
+            Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal=26.dp,vertical=18.dp)
+                .widthIn(max=if(layout.tv) 694.dp else 620.dp).fillMaxWidth()
+                .clip(largeRadius).glass(largeRadius,Optic.Standard,palette.surface.copy(.985f)).padding(18.dp),
+                verticalArrangement=Arrangement.spacedBy(8.dp)) {
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    Text(title,Modifier.weight(1f),style=typography.titleLarge,fontWeight=FontWeight.Bold)
+                    Tool(Icons.Outlined.Close,"关闭",dismiss)
+                }
+                content()
+            }
+        }
+        return
+    }
+    val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val shape = RoundedCornerShape(topStart = 28.dp,topEnd = 28.dp)
+    ModalBottomSheet(onDismissRequest = dismiss,sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
+        dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
+        scrimColor = Color(0x8206111b)) {
+        Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,palette.surface.copy(.985f))
+            .navigationBarsPadding().imePadding().padding(horizontal = 18.dp).padding(bottom = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 9.dp)
+                .size(36.dp,4.dp).background(palette.outline.copy(.44f),glassPill))
+            Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+                Text(title, Modifier.weight(1f),style = typography.titleLarge,fontWeight = FontWeight.Bold)
+                Tool(Icons.Outlined.Close,"关闭",dismiss)
+            }
+            content()
+        }
+    }
+}
+
+@Composable fun Form(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+    if (!LocalLayout.current.rail && !LocalCinema.current) {
+        CinemaSheet(title,dismiss) {
+            Column(Modifier.fillMaxWidth().weight(1f,false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(13.dp), content = content)
+        }
+        return
+    }
+    Dialog(onDismissRequest = dismiss) {
+        Surface(shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface) {
+            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = palette.surface.copy(.97f)).verticalScroll(rememberScrollState()).imePadding().padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(title, Modifier.weight(1f), style = typography.titleLarge)
+                    if (LocalLayout.current.tv) {
+                        // Do not open the keyboard until the user enters a text field.
+                        val initial = remember { FocusRequester() }
+                        Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close, "关闭", dismiss) }
+                        LaunchedEffect(initial) { initial.requestFocus() }
+                    } else Tool(Icons.Outlined.Close, "关闭", dismiss)
+                }
+                content()
+            }
+        }
+    }
+}
+@Composable fun FormPage(model: CinemaModel, title: String, content: @Composable ColumnScope.() -> Unit) {
+    val layout = LocalLayout.current
+    Column(Modifier.fillMaxSize()) {
+        Head(title, { model.back() })
+        Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 800.dp).fillMaxWidth()
+            .verticalScroll(rememberScrollState()).padding(horizontal = layout.edge, vertical = layout.gap),
+            verticalArrangement = Arrangement.spacedBy(layout.gap)) {
+            content()
+            Spacer(Modifier.height(32.dp))
+        }
+    }
+}
+@Composable fun Buttons(content: @Composable RowScope.() -> Unit) {
+    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+        verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(9.dp), content = content)
+}

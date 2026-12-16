@@ -1,0 +1,310 @@
+package cn.liuguang.cinema.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import java.net.URI
+import java.security.MessageDigest
+import java.util.Locale
+
+fun JSONObject.text(key: String, fallback: String = ""): String =
+    if (isNull(key)) fallback else optString(key, fallback).trim()
+fun JSONObject.objects(key: String): List<JSONObject> = optJSONArray(key)?.objects().orEmpty()
+fun JSONArray.objects(): List<JSONObject> = (0 until length()).mapNotNull(::optJSONObject)
+fun JSONArray.strings(): List<String> = (0 until length()).map { optString(it) }.filter(String::isNotBlank)
+fun ByteArray.hex() = toHexString()
+fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(toByteArray()).hex()
+fun ByteArray.sha256() = MessageDigest.getInstance("SHA-256").digest(this).hex()
+fun String.web(): Boolean = runCatching {
+    val uri = URI(this)
+    uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.userInfo == null &&
+        !any { it.isISOControl() }
+}.getOrDefault(false)
+fun absolute(origin: String, raw: String): String {
+    val value = raw.trim()
+    if (value.isEmpty()) return ""
+    return runCatching { URI(origin).resolve(value).toASCIIString() }.getOrDefault(value)
+}
+fun String.label(): String = runCatching { URI(this).host }.getOrNull() ?: "本地文件"
+fun String.mediaUrl(): Boolean = web() && Regex(
+    """(?i)\.(m3u8?|mpd|m4[av]|mov|webm|mkv|mp[34]|flac|ogg|aac|ts|wav|opus|flv|m2ts|mpg|mpeg|avi|iso)(?:[?#]|$)"""
+).containsMatchIn(this)
+fun formatTime(milliseconds: Long): String {
+    val total = milliseconds.coerceAtLeast(0) / 1000
+    return if (total < 3600) "%02d:%02d".format(Locale.ROOT, total / 60, total % 60)
+    else "%d:%02d:%02d".format(Locale.ROOT, total / 3600, total / 60 % 60, total % 60)
+}
+
+data class Site(
+    val source: String,
+    val key: String,
+    val name: String,
+    val type: Int,
+    val api: String,
+    val jar: String = "",
+    val ext: Any? = null,
+    val header: Any? = null,
+    val playUrl: String = "",
+    val searchable: Boolean = true,
+    val filterable: Boolean = true,
+    val changeable: Boolean = true,
+    val fromPeer: Boolean = false,
+    val categories: List<String> = emptyList()
+) {
+    val hash by lazy { digest(source) }
+    val isSpider get() = type == 3 && api.startsWith("csp_")
+    val publicOnly get() = fromPeer || isSpider && directApi.isBlank()
+    val t4 get() = type == 4 || type == 3 && api.lowercase() in setOf("csp_t4","csp_t4guard","csp_hbcms10cat","csp_cms10","csp_maccms10")
+    val directApi: String by lazy {
+        when {
+            api.web() -> api
+            t4 || isSpider && api.lowercase() in setOf("csp_appys","csp_cms","csp_xml","csp_json") -> when (ext) {
+                is String -> ext.trim().takeIf(String::web).orEmpty()
+                is JSONObject -> listOf("url","api","siteUrl","site_url","host","endpoint").asSequence()
+                    .map(ext::text).firstOrNull(String::web).orEmpty()
+                else -> ""
+            }
+            else -> ""
+        }
+    }
+    val headers: Map<String, String> get() {
+        val obj = when (header) {
+            is JSONObject -> header
+            is String -> header.trim().takeIf { it.length in 2..8192 && it.startsWith("{") }
+                ?.let { runCatching { JSONObject(RepositoryInput.normalizeJson(it)) }.getOrNull() }
+            else -> null
+        } ?: return emptyMap()
+        return obj.keys().asSequence().filter { k ->
+            k.lowercase() in setOf("user-agent", "referer", "origin", "accept", "accept-language")
+        }.associateWith { obj.text(it) }.filterValues { it.length in 1..4096 && it.none(Char::isISOControl) }
+    }
+
+    /** Lengths are UTF-8 byte counts. Object keys are ordinal, arrays retain their declared order. */
+    fun digest(repository: String): String {
+        val out = StringBuilder("LGC1")
+        fun field(text: String) { out.append(text.toByteArray().size).append(':').append(text) }
+        fun append(x: Any?) {
+            when (x) {
+                is JSONObject -> {
+                    out.append('{')
+                    x.keys().asSequence().sorted().forEach { field(it); append(x.opt(it)) }
+                    out.append('}')
+                }
+                is JSONArray -> { out.append('['); repeat(x.length()) { append(x.opt(it)) }; out.append(']') }
+                is String -> { out.append('s'); field(x) }
+                is Boolean -> out.append(if (x) 't' else 'f')
+                is Number -> { out.append('n'); field(x.toString()) }
+                else -> out.append('-')
+            }
+        }
+        listOf(repository, key.trim(), type.toString(), api.trim(), jar.trim(), playUrl.trim()).forEach(::field)
+        append(ext)
+        append(header)
+        return out.toString().sha256()
+    }
+}
+
+data class Repository(val origin: String, val name: String, val raw: JSONObject, val sites: List<Site>, val lives: List<LiveSource>,
+                      val fromPeer: Boolean = false, val base: String = origin, val backup: String = "",
+                      val automatic: Boolean = false, val usingBackup: Boolean = false,
+                      val updated: Long = System.currentTimeMillis(), val attempted: Long = updated) {
+    val id by lazy { origin.sha256() }
+    fun json() = JSONObject().put("origin",origin).put("name",name).put("config",raw).put("fromPeer",fromPeer)
+        .put("base",base).put("backup",backup).put("automatic",automatic).put("usingBackup",usingBackup)
+        .put("updated",updated).put("attempted",attempted)
+
+    companion object {
+        fun restore(row: JSONObject) = CatalogCodec.repository(row.text("origin"),row.text("name"),row.getJSONObject("config"),
+            row.optBoolean("fromPeer"),row.text("base",row.text("origin"))).copy(
+            backup = row.text("backup"),automatic = row.optBoolean("automatic"),usingBackup = row.optBoolean("usingBackup"),
+            updated = row.optLong("updated"),attempted = row.optLong("attempted"))
+    }
+}
+
+data class CatalogRequest(val op: String, val value: String = "", val page: Int = 1, val filters: Map<String, String> = emptyMap()) {
+    init {
+        require(op in setOf("home", "category", "search", "detail"))
+        require(page in 1..100000 && value.length <= 8192 && filters.size <= 32)
+    }
+}
+data class Category(val id: String, val name: String)
+data class Choice(val name: String, val value: String)
+data class Filter(val key: String, val label: String, val options: List<Choice>)
+data class CatalogPage(
+    val categories: List<Category> = emptyList(),
+    val films: List<Film> = emptyList(),
+    val page: Int = 1, val pages: Int = 1,
+    val filters: JSONObject? = null
+) {
+    fun filtersFor(category: String) = filters?.objects(category)?.map { row ->
+        Filter(row.text("key"), row.text("name"), row.objects("value").map { Choice(it.text("n"), it.text("v")) })
+    }.orEmpty()
+    fun wire(detail: Boolean, site: Site? = null, search: Boolean = false): JSONObject {
+        // Search may carry complete episode lists. Keep room for the directory itself,
+        // and fall back to fetching details when an entry is partial or too large.
+        var remaining = 256 * 1024
+        val allowLookup = site != null && EpisodeAddress.needsLookup(site, "episode")
+        val rows = films.map { film ->
+            val row = film.wire(false)
+            val inline = search && remaining > 0 && film.lines.size in 1..64 &&
+                film.lines.any { it.episodes.size >= 2 } && film.lines.sumOf { it.episodes.size } <= 512
+            if (detail || inline) {
+                val fields = film.linkedEpisodes(allowLookup, complete = !detail)
+                if (fields != null) {
+                    val bytes = if (detail) 0 else fields.toString().toByteArray().size
+                    if (bytes <= remaining) {
+                        row.put("vod_play_from", fields.getString("vod_play_from"))
+                        row.put("vod_play_url", fields.getString("vod_play_url"))
+                        remaining -= bytes
+                    }
+                }
+            }
+            row
+        }
+        return JSONObject().put("page", page).put("pagecount", pages)
+            .put("class", JSONArray(categories.map { JSONObject().put("type_id", it.id).put("type_name", it.name) }))
+            .put("list", JSONArray(rows)).put("filters", filters)
+    }
+}
+
+private val directoryId = Regex("[A-Za-z0-9_~-][A-Za-z0-9_~.=-]{0,511}")
+private fun Film.linkedEpisodes(allowLookup: Boolean, complete: Boolean): JSONObject? {
+    val groups = ArrayList<String>()
+    val names = ArrayList<String>()
+    for (line in lines.take(64)) {
+        if (line.name.length !in 1..256 || line.name.any { it.isISOControl() || it == '$' }) {
+            if (complete) return null
+            continue
+        }
+        val episodes = ArrayList<String>()
+        for (part in line.episodes.take(5000)) {
+            val id = part.url
+            val address = when {
+                allowLookup && directoryId.matches(id) -> "lgc-id:" + id
+                id.length <= 16384 && '#' !in id && '$' !in id && '|' !in id &&
+                    id.mediaUrl() && Net.isPublicWeb(id) -> id
+                else -> null
+            }
+            if (address == null || part.name.length > 256 || part.name.any(Char::isISOControl)) {
+                if (complete) return null
+                continue
+            }
+            episodes.add(part.name.replace("$", "").replace("#", "") + "$" + address)
+        }
+        if (episodes.isEmpty()) {
+            if (complete) return null
+            continue
+        }
+        names.add(line.name)
+        groups.add(episodes.joinToString("#"))
+    }
+    if (groups.isEmpty()) return null
+    return JSONObject().put("vod_play_from", names.joinToString("$$$"))
+        .put("vod_play_url", groups.joinToString("$$$"))
+}
+
+data class Episode(val name: String, val url: String)
+data class Line(val name: String, val episodes: List<Episode>)
+
+data class Film(
+    val site: String, val id: String, val name: String, val picture: String = "", val wide: String = "",
+    val remark: String = "", val year: String = "", val area: String = "", val score: String = "",
+    val actor: String = "", val director: String = "", val description: String = "",
+    val lines: List<Line> = emptyList(), val lyrics: String = "", val webPage: String = "", val sidecar: String = "",
+    val publicOnly: Boolean = false
+) {
+    val identity by lazy(LazyThreadSafetyMode.PUBLICATION) { (site + "\u0000" + id).sha256() }
+    val subtitle get() = listOf(year, area, remark).filter(String::isNotBlank).distinct().joinToString(" · ")
+    fun wire(detail: Boolean): JSONObject {
+        val out = JSONObject().put("vod_id", id).put("vod_name", name).put("vod_pic", picture)
+            .put("vod_pic_slide", wide).put("vod_remarks", remark).put("vod_year", year).put("vod_area", area)
+            .put("vod_score", score).put("vod_actor", actor).put("vod_director", director).put("vod_content", description)
+        if (detail) linkedEpisodes(allowLookup = false, complete = false)?.let {
+            out.put("vod_play_from", it.getString("vod_play_from")).put("vod_play_url", it.getString("vod_play_url"))
+        }
+        return out
+    }
+    // History stores an identity, never a temporary stream address or an HTTP header.
+    fun bookmark() = wire(false).put("site", site).put("web", webPage).also {
+        if (publicOnly) it.put("publicOnly",true)
+        if (site == "local") it.put("sidecar", sidecar).put("vod_lyrics", lyrics)
+    }
+}
+
+fun Film.sameWorkAs(other: Film): Boolean = name.isNotBlank() && name.trim().equals(other.name.trim(),true) &&
+    (year.isBlank() || other.year.isBlank() || year.trim() == other.year.trim())
+
+/** Only an unambiguous match may inherit progress after a source change. */
+fun matchEpisode(film: Film, preferredLine: String, episode: String): Pair<Int,Int>? {
+    if (episode.isBlank()) return null
+    val candidates = film.lines.indices.sortedByDescending { film.lines[it].name == preferredLine }
+    for (i in candidates) {
+        val entries = film.lines[i].episodes
+        val index = entries.indices.singleOrNull { entries[it].name == episode }
+        if (index != null) return i to index
+    }
+    return null
+}
+
+data class Resume(val line: String = "", val episode: String = "", val position: Long = 0L, val duration: Long = 0L) {
+    val finished get() = duration > 0L && duration - position <= minOf(15_000L, duration / 20)
+    val progress get() = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
+    fun json() = JSONObject().put("line", line).put("episode", episode).put("position", position).put("duration", duration)
+    companion object {
+        fun read(obj: JSONObject?) = if (obj == null) Resume() else Resume(obj.text("line"), obj.text("episode"), obj.optLong("position"), obj.optLong("duration"))
+    }
+}
+
+data class LiveSource(val name: String, val url: String, val epg: String = "", val inline: String = "", val fromPeer: Boolean = false) {
+    val key by lazy(LazyThreadSafetyMode.PUBLICATION) { (name + url + inline).sha256() }
+}
+data class Channel(val group: String, val name: String, val urls: List<String>, val logo: String = "", val tvgId: String = "", val replay: String = "", val fromPeer: Boolean = false) {
+    val key by lazy(LazyThreadSafetyMode.PUBLICATION) { (group + "\u0000" + name).sha256() }
+}
+data class Programme(val channel: String, val title: String, val start: Long, val end: Long)
+/** A guide is a snapshot for the current broadcast. Keep it out of the history and avoid hashing thousands of rows on each recomposition. */
+class Broadcast(val stations: List<Channel>, val source: String, val guide: Map<String, List<Programme>>) {
+    fun at(i: Int, now: Long): Programme? {
+        val channel = stations.getOrNull(i) ?: return null
+        val rows = guide[channel.tvgId] ?: guide[channel.name] ?: return null
+        return rows.firstOrNull { now in it.start until it.end }
+    }
+}
+data class StreamChoice(val name:String,val url:String)
+
+data class Playback(
+    val film: Film, val line: Int = 0, val index: Int = 0, val start: Long = 0, val live: Boolean = false,
+    val headers: Map<String, String> = emptyMap(), val subtitle: String = "", val audio: Boolean = false,
+    val danmaku: String = "", val cacheId: String = "", val stream: String = "", val resolvedIndex: Int = -1,
+    val cachedTracks: List<Triple<Int,Int,Int>> = emptyList(),
+    val broadcast: Broadcast? = null, val stationIndex: Int = -1,
+    val queue: MusicQueue? = null,
+    val publicOnly: Boolean = false, val cast: CastStart? = null,
+    val streams: List<StreamChoice> = emptyList()
+) {
+    val stations get() = broadcast?.stations.orEmpty()
+    val broadcastSource get() = broadcast?.source.orEmpty()
+    val discImage get() = !live && !audio && cast==null && cacheId.isEmpty() &&
+        (film.site=="local" && film.remark=="光盘镜像" ||
+            film.site.startsWith("server:") && film.name.endsWith(".iso",true) && episode.url.web() ||
+            episode.url.substringBefore('?').substringBefore('#').endsWith(".iso",true) &&
+                (episode.url.web() || film.site=="local"))
+    fun selectEpisode(line: Int, index: Int, start: Long = 0L) =
+        copy(line = line, index = index, start = start, subtitle = "", danmaku = "", stream = "", resolvedIndex = -1, cacheId = "",cachedTracks = emptyList(),streams = emptyList())
+    val currentLine get() = film.lines[line]
+    val episode get() = currentLine.episodes[index].let { if (index == resolvedIndex && stream.isNotEmpty()) it.copy(url = stream) else it }
+    val title get() = if (episode.name.isBlank() || episode.name == film.name) film.name else "${film.name} · ${episode.name}"
+    val historyKey by lazy(LazyThreadSafetyMode.PUBLICATION) { film.identity + ":" + episode.name.sha256() }
+}
+fun singleFilm(name: String, url: String, site: String = "local", picture: String = "", id: String = url): Film =
+    Film(site, id, name, picture, lines = listOf(Line("原画", listOf(Episode(name, url)))))
+
+fun Throwable.forUser(): String = when (this) {
+    is java.io.InterruptedIOException -> "请求超时，请检查网络后重试"
+    is java.net.UnknownHostException -> "找不到服务器，请检查网络或地址"
+    is javax.net.ssl.SSLException -> "连接证书无法验证，请核对地址"
+    is SecurityException -> "此操作没有获得授权，请重新选择文件或来源"
+    is UserProblem -> message ?: "读取失败"
+    is org.json.JSONException -> "返回内容格式不正确，请核对来源"
+    else -> "这次没有读取成功，请重试或更换来源"
+}
+class UserProblem(message: String) : Exception(message)

@@ -1,0 +1,574 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
+package cn.liuguang.cinema.ui
+
+import androidx.core.net.toUri
+
+import android.content.ComponentName
+import android.content.pm.ActivityInfo
+import android.view.View
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.*
+import androidx.compose.foundation.gestures.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.*
+import androidx.compose.ui.graphics.*
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.*
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.*
+import androidx.compose.ui.unit.*
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.*
+import androidx.media3.common.Player
+import androidx.media3.session.MediaController
+import androidx.media3.session.SessionToken
+import androidx.media3.ui.AspectRatioFrameLayout
+import androidx.media3.ui.PlayerView
+import cn.liuguang.cinema.*
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.player.*
+import coil3.compose.AsyncImage
+import kotlinx.coroutines.*
+
+private val tvShade = Brush.verticalGradient(
+    0f to Color.Black.copy(.72f),.26f to Color.Black.copy(.06f),.42f to Color.Transparent,
+    .68f to Color.Black.copy(.56f),1f to Color.Black.copy(.96f))
+private val shading = Brush.verticalGradient(
+    0f to Color.Black.copy(.9f), .31f to Color.Transparent, .57f to Color.Transparent,
+    .80f to Color.Black.copy(.58f), 1f to Color.Black.copy(.94f)
+)
+internal val ratios = listOf("适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT, "裁切" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
+    "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL, "按宽度" to AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH)
+internal enum class Drawer(val title: String) { Queue("播放队列"), More("更多播放选项"), Episodes("选集与线路"), Speed("播放速度"), Text("字幕与弹幕"), Match("匹配在线弹幕"), Info("媒体信息"), Tracks("清晰度与音轨"), Schedule("定时与循环"), Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源") }
+
+@Composable fun PlayerScreen(model: CinemaModel, activity: MainActivity) {
+    val service by PlaybackService.instance.collectAsState()
+    val request = model.playback
+    var problem by remember { mutableStateOf(false) }
+    var attempt by remember { mutableIntStateOf(0) }
+    BackHandler { model.back() }
+    DisposableEffect(activity, attempt) {
+        val token = SessionToken(activity, ComponentName(activity, PlaybackService::class.java))
+        val future = MediaController.Builder(activity, token).buildAsync()
+        var alive = true
+        future.addListener({ if (alive && runCatching { future.get() }.isFailure) problem = true },
+            androidx.core.content.ContextCompat.getMainExecutor(activity))
+        onDispose { alive = false; MediaController.releaseFuture(future) }
+    }
+    DisposableEffect(service) {
+        val detach = service?.attachVideoHost()
+        onDispose { detach?.invoke() }
+    }
+    LaunchedEffect(service, request) {
+        if (request != null) service?.open(request)
+    }
+    Box(Modifier.fillMaxSize().background(Color.Black), contentAlignment = Alignment.Center) {
+        val ready = service
+        val item = ready?.current
+        when {
+            problem -> Action("重新连接播放器", Icons.Outlined.Refresh, true) { problem = false; attempt++ }
+            ready == null || item == null -> CircularProgressIndicator()
+            else -> {
+                LaunchedEffect(item) {
+                    if (ready.current == item && (item.film.identity == model.playback?.film?.identity ||
+                        item.queue != null && item.queue.session == model.playback?.queue?.session)) {
+                        model.playback = item
+                        model.detail?.takeIf { it.film.identity == item.film.identity }?.let {
+                            model.detail = it.copy(line = item.line, index = item.index)
+                        }
+                    }
+                }
+                PlayerContent(model, activity, ready, item)
+            }
+        }
+    }
+}
+
+@Stable internal class Overlay(val model: CinemaModel, val engine: PlaybackService, val activity: MainActivity) {
+    val player get() = engine.player
+    val store get() = model.store
+    var controls by mutableStateOf(true)
+    var change by mutableIntStateOf(0)
+    var locked by mutableStateOf(false)
+    private var trail by mutableStateOf(emptyList<Drawer>())
+    val fromMore get() = trail.lastOrNull() == Drawer.More
+    private var menu by mutableStateOf<Drawer?>(null)
+    var menuReturn: Drawer? = null
+    var drawer: Drawer?
+        get() = menu
+        set(value) {
+            if (value == menu) return
+            digits = ""
+            val previous = menu
+            menuReturn = null
+            trail = when {
+                value == null || previous == null -> emptyList()
+                value in trail -> trail.takeWhile { it != value }.also { menuReturn = previous }
+                previous == Drawer.More || value == Drawer.Match -> trail + previous
+                else -> trail
+            }
+            menu = value
+        }
+    fun dismissDrawer() {
+        if (menu != null) { drawer = null; touch() }
+    }
+    fun backInDrawer() {
+        val prior = trail.lastOrNull()
+        if (prior != null) drawer = prior else dismissDrawer()
+    }
+    var pos by mutableLongStateOf(0)
+    var duration by mutableLongStateOf(0)
+    var buffered by mutableLongStateOf(0)
+    val tvRestore = FocusRequester()
+    var tvTool by mutableStateOf("")
+    var railFocused = false
+    var playFocused = false
+    var digits by mutableStateOf("")
+    var digitsChanged by mutableIntStateOf(0)
+    var preview by mutableStateOf<Long?>(null)
+    var hover by mutableStateOf<Long?>(null)
+    var ratio by mutableIntStateOf(engine.options.ratio)
+    var subtitle by mutableStateOf<List<TimedText.Cue>>(emptyList())
+    val motor = MovieMotor(activity)
+    var hapticScore by mutableStateOf<HapticScore?>(null)
+    var hapticEpisode by mutableStateOf("")
+    var hapticStrength by mutableFloatStateOf(.54f)
+    var comments by mutableStateOf<List<TimedText.Cue>>(emptyList())
+    var window by mutableStateOf<CommentWindow?>(null)
+    var commentStatus by mutableStateOf("")
+    private var commentGeneration = 0L
+    fun filters() = store.string("regex") +
+        (if (store.flag("filter", true)) "\n^(?:加群|免费领券|扫码领红包)[:： ]*[0-9]{5,12}$" else "")
+    fun clearComments() {
+        commentGeneration++
+        window = null
+        comments = emptyList()
+        commentStatus = ""
+    }
+    fun attach(api: CommentCatalog, match: CommentMatch) {
+        clearComments()
+        showComments = true
+        commentOffset = 0
+        commentStatus = "正在加载弹幕…"
+        window = CommentWindow(api,match,store.string("blocked"),filters())
+    }
+    var lyrics by mutableStateOf<List<TimedText.Cue>>(emptyList())
+    var captionOffset by mutableLongStateOf(0)
+    var commentOffset by mutableLongStateOf(0)
+    var commentsTab by mutableStateOf(false)
+    fun captions(comments: Boolean = false) {
+        commentsTab = comments
+        drawer = Drawer.Text
+    }
+    var pictureHeight by mutableIntStateOf(0)
+    var showComments by mutableStateOf(store.flag("danmaku", true))
+    var showText by mutableStateOf(true)
+    var file by mutableStateOf("字幕")
+    var muted by mutableStateOf(engine.player.volume == 0f)
+    var audioLevel by mutableFloatStateOf(engine.player.volume.takeIf { it > 0f } ?: 1f)
+    var gesture by mutableStateOf("")
+    var expanded by mutableStateOf(false)
+    fun mute() {
+        muted = !muted
+        player.volume = if (muted) 0f else audioLevel
+        touch()
+    }
+    var speed by mutableFloatStateOf(1f)
+    val step get() = (store.string("seek").toLongOrNull() ?: 5L).coerceIn(1, 180) * 1000
+    fun touch() { controls = true; change++ }
+    fun toggle() {
+        if (engine.ended) { player.seekTo(0); player.play() }
+        else if (player.playWhenReady) player.pause() else player.play()
+        touch()
+    }
+    fun seek(to: Long) {
+        if (duration > 0 && player.isCurrentMediaItemSeekable) {
+            pos = to.coerceIn(0, duration)
+            player.seekTo(pos)
+        }
+        preview = null
+        touch()
+    }
+    fun landscape() {
+        expanded = true
+        if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        touch()
+    }
+    fun portrait() {
+        if (!activity.canRotate && !expanded) { close(); return }
+        expanded = false
+        if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        touch()
+    }
+    fun close() {
+        when {
+            digits.isNotEmpty() -> { digits = ""; touch() }
+            drawer != null -> backInDrawer()
+            preview != null -> { preview = null; touch() }
+            locked -> { locked = false; touch() }
+            expanded -> { expanded = false; if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; touch() }
+            else -> {
+                engine.persist()
+                if (engine.current?.cast != null) model.receiver.cancel()
+                if (engine.current?.cast != null || engine.current?.audio != true && store.string("backgroundMode") != "audio") {
+                    engine.end()
+                    model.playback = null
+                }
+                model.playingVisible = false
+                model.back()
+            }
+        }
+    }
+    suspend fun load(raw: String, kind: String, automatic: Boolean = false) {
+        val key = engine.current?.historyKey ?: throw CancellationException()
+        if (automatic && kind == "弹幕" && (comments.isNotEmpty() || window != null)) return
+        val ticket = if (kind == "弹幕") ++commentGeneration else 0
+        val cues = withContext(Dispatchers.Default) {
+            if (kind == "弹幕") TimedText.comments(raw, store.string("blocked"), filters())
+            else TimedText.captions(raw)
+        }
+        if (key != engine.current?.historyKey || kind == "弹幕" && ticket != commentGeneration) throw CancellationException()
+        if (cues.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式或屏蔽设置")
+        when (kind) {
+            "弹幕" -> { clearComments(); comments = cues; showComments = true }
+            "歌词" -> lyrics = cues
+            else -> { subtitle = cues; showText = true }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable private fun PlayerContent(model: CinemaModel, activity: MainActivity, engine: PlaybackService, item: Playback) {
+    val player = engine.player
+    val fonts = LocalFonts.current
+    val state = remember(engine,activity) { Overlay(model, engine,activity) }
+    val layout = LocalLayout.current
+    val focus = remember { FocusRequester() }
+    val actionFocus = remember { FocusRequester() }
+    val scope = rememberCoroutineScope()
+    val pip = activity.inPip
+    val liveText by engine.captions.text.collectAsState()
+    LaunchedEffect(item.broadcastSource, item.film.id) {
+        if (item.live && item.broadcastSource.isNotBlank() && !model.store.flag("private"))
+            model.store.put("live.last." + item.broadcastSource,item.film.id)
+    }
+    val connected by engine.captions.active.collectAsState()
+    val locked = state.locked
+    val revision by model.store.revision.collectAsState()
+    FollowHaptics(state,item.historyKey,!pip && !layout.tv && !item.audio && !item.live)
+    val flipToPause = remember(revision) { model.store.flag("faceDown") }
+    PauseOnFaceDown(flipToPause && !layout.tv && !locked && !item.audio && !pip && engine.playing) {
+        if (engine.current === item && player.isPlaying && !activity.inPip && !state.locked) {
+            player.pause()
+            state.touch()
+            model.alert("屏幕朝下，已暂停播放")
+        }
+    }
+    var pointer by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    var importedFor by remember { mutableStateOf("") }
+    val readFile = rememberLauncherForActivityResult(ReadDocument()) { uri ->
+        activity.returningFromFiles = false
+        if (uri != null && importedFor == item.historyKey) scope.launch {
+            val key = importedFor
+            val kind = state.file
+            try {
+                if (kind == "震感轨道") {
+                    val score = withContext(Dispatchers.IO) {
+                        val bytes = activity.contentResolver.openInputStream(uri)?.use { it.bounded(HapticScore.MAX_BYTES) }
+                            ?: throw UserProblem("无法读取震感文件")
+                        HapticScore.read(String(bytes,Charsets.UTF_8))
+                    }
+                    if (key == engine.current?.historyKey) {
+                        state.hapticScore = score
+                        state.hapticEpisode = key
+                        model.alert("已载入 ${score.cues.size} 段震感")
+                    }
+                } else {
+                    val raw = MediaExtras.readText(activity, uri)
+                    if (key == engine.current?.historyKey) {
+                        state.load(raw, kind)
+                        model.alert("已载入$kind")
+                    }
+                }
+            } catch (ex: Exception) { if (ex !is CancellationException) model.alert(ex.forUser()) }
+        }
+    }
+    val launch: (String) -> Unit = { type ->
+        state.file = type
+        importedFor = item.historyKey
+        activity.returningFromFiles = true
+        state.drawer = null
+        runCatching { readFile.launch(arrayOf("*/*")) }.onFailure {
+            activity.returningFromFiles = false
+            model.alert("设备没有提供文件选择器")
+        }
+    }
+    BackHandler { state.close() }
+    DisposableEffect(activity) {
+        val orientation = activity.requestedOrientation
+        val brightness = activity.window.attributes.screenBrightness
+        onDispose {
+            engine.endBoost()
+            activity.window.attributes = activity.window.attributes.apply { screenBrightness = brightness }
+            if (activity.canRotate) activity.requestedOrientation = orientation
+            activity.returningFromFiles = false
+        }
+    }
+    DisposableEffect(locked,pip,activity.canRotate) {
+        val orientation = activity.requestedOrientation
+        val freeze = activity.canRotate && !layout.tv && locked && !pip
+        if (freeze) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        onDispose { if (freeze && activity.canRotate && activity.requestedOrientation == ActivityInfo.SCREEN_ORIENTATION_LOCKED)
+            activity.requestedOrientation = orientation }
+    }
+    LaunchedEffect(item, pip, player, engine.playing) { activity.refreshPip() }
+    LaunchedEffect(item, pip, player) {
+        state.ratio = engine.options.ratio
+        if (!pip && !layout.tv) runCatching { focus.requestFocus() }
+        state.pictureHeight = 0
+        state.speed = player.playbackParameters.speed
+        state.preview = null
+        state.hover = null
+        state.touch()
+        while (isActive) {
+            state.pos = player.currentPosition.coerceAtLeast(0)
+            state.duration = player.duration.coerceAtLeast(0)
+            state.buffered = player.bufferedPosition.coerceAtLeast(0)
+            if (!item.audio && !pip) state.pictureHeight = player.videoSize.height
+            delay(if (!pip && (state.controls || state.subtitle.isNotEmpty() || item.audio)) 160L else 800L)
+        }
+    }
+    LaunchedEffect(item.historyKey) {
+        state.motor.stop()
+        state.hapticEpisode = ""
+        state.hapticScore = null
+        state.subtitle = emptyList()
+        state.clearComments()
+        state.lyrics = emptyList()
+        state.captionOffset = 0
+        state.commentOffset = 0
+        val saved = model.store.string("subtitle." + item.historyKey)
+        val fields = listOf(saved.ifBlank { item.subtitle } to "字幕", item.danmaku to "弹幕", item.film.lyrics to "歌词")
+        fields.forEach { (value, name) ->
+            if (value.isNotBlank()) try {
+                val body = when {
+                    value.web() && name == "弹幕" && item.film.site == "bili" -> Net.read(value, publicOnly = true).text()
+                    value.startsWith("content://") && item.film.site == "local" ->
+                        MediaExtras.readText(activity, value.toUri())
+                    !value.web() -> value
+                    else -> ""
+                }
+                if (body.isNotBlank()) state.load(body, name, automatic = true)
+            } catch (ex: Exception) { if (ex is CancellationException) throw ex else model.alert("$name 读取失败，可手动导入") }
+        }
+    }
+    FollowComments(state,item)
+    LaunchedEffect(engine.explanation, engine.buffering) {
+        if (engine.explanation.isNotEmpty() && !engine.buffering) {
+            delay(4400)
+            engine.clearExplanation()
+        }
+    }
+    LaunchedEffect(engine.ended) { if (engine.ended && !pip) state.touch() }
+    LaunchedEffect(item, pip, layout.tv) {
+        state.digits = ""
+        state.preview = null
+    }
+    LaunchedEffect(state.digitsChanged) {
+        if (state.digits.isNotEmpty()) {
+            delay(4200)
+            state.digits = ""
+        }
+    }
+    LaunchedEffect(state.change, state.drawer, state.preview, pointer, engine.playing, state.controls) {
+        if (state.controls && state.drawer == null && state.preview == null && engine.playing && !pointer) {
+            delay(3000)
+            state.controls = false
+        }
+    }
+    LaunchedEffect(item, pip, layout.tv, state.drawer, state.controls, locked) {
+        if (!pip && state.drawer == null && (!state.controls || layout.tv))
+            if (layout.tv && state.controls && !locked) {
+                val restored = state.tvTool.isNotEmpty() && runCatching { state.tvRestore.requestFocus() }.getOrDefault(false)
+                if (!restored) runCatching { actionFocus.requestFocus() }
+                state.tvTool = ""
+            } else runCatching { focus.requestFocus() }
+    }
+    val shortcuts = Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+        state.handleKey(it,item,layout.tv,focused,actionFocus)
+    }.tvConfirm(layout.tv && focused && !locked && state.drawer == null && state.preview == null && state.digits.isEmpty(),
+        item, state::toggle) { state.quickOptions() }.focusable()
+    val input = Modifier.movieGestures(state,activity,item)
+    val hinge = LocalFold.current?.takeIf { !pip && !layout.tv }
+    val twoPanes = !state.expanded && layout.twoPanes && layout.width >= layout.height
+    val tabletSplit = hinge == null && !pip && twoPanes && !item.audio
+    var side by remember { mutableFloatStateOf(model.store.string("tablet.side").toFloatOrNull()
+        ?.takeIf { it.isFinite() }?.coerceIn(.24f,.49f) ?: .34f) }
+    // A paused SurfaceView can lose the last decoded frame on a size change.
+    // Use the same non-animated safe edges for measuring and placing the pane.
+    val safeFrame = WindowInsets.safeDrawing.union(WindowInsets.waterfall).union(WindowInsets.statusBarsIgnoringVisibility)
+    val division = if (pip || layout.tv || item.audio) null else hinge ?: when {
+        twoPanes -> TabletPanel.divide(layout.width,side)
+        !state.expanded && layout.height > layout.width * 1.09f && layout.height >= 476.dp -> {
+            val direction = androidx.compose.ui.platform.LocalLayoutDirection.current
+            val h = with(LocalDensity.current) {
+                val width = layout.width - (safeFrame.getLeft(this,direction) + safeFrame.getRight(this,direction)).toDp()
+                (width.coerceAtLeast(0.dp) * 9f/16f + safeFrame.getTop(this).toDp()).coerceAtMost(layout.height * .57f)
+            }
+            Fold(false,h,h)
+        }
+        else -> null
+    }
+    val compact = division != null
+    DisposableEffect(compact) {
+        model.splitPlayer = compact
+        onDispose { model.splitPlayer = null }
+    }
+    if (item.audio && !pip && !layout.tv) {
+        Box((Modifier.secondPane(hinge)).then(shortcuts)) {
+            CompositionLocalProvider(LocalLayout provides (hinge?.area(layout) ?: layout)) {
+                SoundStage(state,item,Modifier.fillMaxSize())
+                PlayerDrawers(model,item,state,launch)
+            }
+        }
+        return
+    }
+    var sideFirst by remember { mutableStateOf(model.store.flag("tablet.sideFirst")) }
+    val flipped = tabletSplit && sideFirst
+    val split = if (division != null) {
+        val excludes = if (flipped) WindowInsetsSides.Start else if (division.vertical) WindowInsetsSides.End else WindowInsetsSides.Bottom
+        Modifier.firstPane(division).background(ink).consumeWindowInsets(safeFrame.only(excludes)).windowInsetsPadding(safeFrame)
+    } else Modifier.fillMaxSize()
+    Box(Modifier.fillMaxSize().then(shortcuts).background(if (compact) palette.background else Color.Black)) {
+        Box(Modifier.fillMaxSize()) {
+            Box(split.align(if(flipped) Alignment.TopEnd else Alignment.TopStart).testTag("video-pane").background(Color.Black)) {
+                if (item.audio) AudioBackdrop(item, state, pip)
+                else key(player, engine.options.surface) { AndroidView(factory = { context ->
+                    val view = if (engine.options.surface) PlayerView(context) else
+                        android.view.LayoutInflater.from(context).inflate(cn.liuguang.cinema.R.layout.player_texture, android.widget.FrameLayout(context), false) as PlayerView
+                    view.apply {
+                        // API 34 can otherwise crop SurfaceView independently of its Compose parent.
+                        if (android.os.Build.VERSION.SDK_INT == 34 && videoSurfaceView is android.view.SurfaceView)
+                            setEnableComposeSurfaceSyncWorkaround(true)
+                        useController = false
+                        isFocusable = false
+                        descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                        keepScreenOn = false
+                        this.player = player
+                        activity.bindVideo(videoSurfaceView)
+                    }
+                }, modifier = Modifier.fillMaxSize(), onRelease = { activity.unbindVideo(it.videoSurfaceView); it.player = null }, update = {
+                    it.resizeMode = ratios[state.ratio].second
+                    it.subtitleView?.visibility = if (state.showText && state.subtitle.isEmpty()) View.VISIBLE else View.GONE
+                    it.subtitleView?.setBottomPaddingFraction(if(layout.tv && state.controls && !pip) .43f else .08f)
+                    it.subtitleView?.setApplyEmbeddedStyles(!model.store.flag("subtitlePlain"))
+                    it.subtitleView?.setApplyEmbeddedFontSizes(!model.store.flag("subtitlePlain"))
+                }) }
+                if (!pip && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it) },
+                    modifier = Modifier.fillMaxSize(), update = {
+                        revision
+                        it.configure(player, state.comments, fonts.face("danmaku"), (model.store.string("danmakuSize").toFloatOrNull() ?: 18f) * model.textScale,
+                            model.store.string("danmakuAlpha").toIntOrNull() ?: 224, state.commentOffset)
+                    })
+                if (state.showText && (state.subtitle.isNotEmpty() || liveText.isNotEmpty())) {
+                    val text = if (liveText.isNotEmpty()) liveText else TimedText.active(state.subtitle, state.pos - state.captionOffset)
+                    if (text.isNotBlank()) Box(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(horizontal = if (compact) 9.dp else 20.dp)
+                        .padding(bottom = when { pip -> 4.dp; compact -> if (state.controls) 48.dp else 10.dp; state.controls && layout.tv && layout.rail -> if(layout.height>=510.dp) 220.dp else 171.dp; state.controls -> 121.dp; else -> 22.dp })) {
+                        Text(text, Modifier.background(Color.Black.copy(.7f), controlRadius).padding(6.dp), color = Color.White, fontFamily = fonts.family("subtitle"),
+                            fontSize = when { pip -> 11.sp; compact -> (model.store.string("subSize").toIntOrNull() ?: 19).coerceIn(12,19).sp
+                                else -> (model.store.string("subSize").toIntOrNull() ?: 19).sp }, textAlign = TextAlign.Center)
+                    }
+                }
+                if (engine.buffering && !item.audio) CircularProgressIndicator(Modifier.align(Alignment.Center))
+                if (!pip && engine.explanation.isNotBlank() && (engine.buffering || state.controls)) {
+                    Text(engine.explanation, Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing)
+                        .padding(top = if(compact) 42.dp else 74.dp).glass(radius,Optic.Cinema).padding(horizontal = 14.dp,vertical = 8.dp),
+                        style = typography.labelMedium, color = Color.White)
+                }
+                if (!pip) {
+                    Box(Modifier.matchParentSize().then(input))
+                    if (connected) Text("实时转写中", Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = if (state.controls) 78.dp else 22.dp)
+                        .clip(radius).background(Color.Black.copy(.7f)).clickable { engine.captions.stop() }.padding(9.dp), color = Color.White, style = typography.labelMedium)
+                    CompositionLocalProvider(LocalContentColor provides Color.White, LocalCinema provides true) {
+                        androidx.compose.animation.AnimatedVisibility(state.controls && state.drawer == null, enter = fadeIn(tween(if (layout.reduce) 0 else 140)),
+                            exit = if (layout.tv && state.drawer!=null) androidx.compose.animation.ExitTransition.None else fadeOut(tween(if (layout.reduce) 0 else 120))) {
+                            Box(Modifier.fillMaxSize().background(if(layout.tv && layout.rail) tvShade else shading).then(if(compact) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.systemGestures)))
+                                .padding(horizontal = if (layout.tv && layout.rail) layout.safeTv else if (layout.small) 6.dp else 10.dp, vertical = if (layout.tv && layout.rail) layout.safeTv * .5f else 6.dp)) {
+                                if (locked) {
+                                    Box(Modifier.align(Alignment.CenterStart)) { Tool(Icons.Outlined.Lock, "解锁") { state.locked = false; state.touch() } }
+                                } else if (compact) {
+                                    CompactControls(state,item,activity,actionFocus)
+                                } else if (layout.tv && layout.rail) {
+                                    TvPlayback(state,item,actionFocus)
+                                } else if (!layout.tv && !item.audio) {
+                                    FilmControls(state,item,actionFocus)
+                                } else {
+                                    PlayerControls(state, item, activity, actionFocus) { pointer = it }
+                                }
+                            }
+                        }
+                        (state.preview ?: state.hover)?.let { mark ->
+                            Preview(item, mark, model.store.flag("netPreview"), Modifier.align(Alignment.Center))
+                        }
+                    }
+                    if (engine.failure.isNotEmpty() && state.drawer == null) {
+                        Panel(Modifier.align(Alignment.Center).padding(18.dp).widthIn(max = 440.dp)) {
+                            Text(engine.failure, color = palette.onSurface)
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Action("重试", Icons.Outlined.Refresh, true) { engine.retry() }
+                                if (item.film.lines.size > 1) Action("切换线路") { state.drawer = Drawer.Episodes }
+                                if (state.canSwitch(item)) Action("换源") { state.drawer = Drawer.Sources }
+                                Action("返回") { state.close() }
+                            }
+                        }
+                    }
+                    GestureFeedback(state)
+                    if (layout.tv && state.digits.isNotEmpty()) TvNumberPreview(state,item)
+                }
+            }
+            if (division != null) {
+                val skip = if (flipped) WindowInsetsSides.End else if (division.vertical) WindowInsetsSides.Start else WindowInsetsSides.Top
+                val pane = if (flipped) Modifier.width(layout.width-division.end).fillMaxHeight()
+                    else Modifier.secondPane(division)
+                CompositionLocalProvider(LocalLayout provides division.area(layout)) {
+                    NowPlaying(state,item,pane.testTag("playback-pane").background(ink)
+                        .consumeWindowInsets(WindowInsets.safeDrawing.only(skip))
+                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                        .background(LocalCanvas.current).safeDrawingPadding(),swap = if(tabletSplit) ({
+                            sideFirst=!sideFirst
+                            model.store.put("tablet.sideFirst",sideFirst)
+                        }) else null)
+                }
+                if (tabletSplit && !locked && state.drawer == null) TabletGrip(division.start,layout.width,flipped,
+                    replace = { side = it },persist = { model.store.put("tablet.side",side) })
+            }
+        }
+        if (!pip) {
+            Box(Modifier.secondPane(hinge)) {
+                CompositionLocalProvider(LocalLayout provides (hinge?.area(layout) ?: layout)) {
+                    PlayerDrawers(model,item,state,launch)
+                }
+            }
+        }
+    }
+}

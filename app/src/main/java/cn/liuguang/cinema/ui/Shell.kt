@@ -1,0 +1,198 @@
+package cn.liuguang.cinema.ui
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.animation.*
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.unit.dp
+import cn.liuguang.cinema.*
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.player.*
+import kotlinx.coroutines.delay
+
+private data class Destination(val page: Screen,val depth: Int)
+
+@Composable fun CinemaShell(model: CinemaModel, activity: MainActivity) {
+    val layout = LocalLayout.current
+    val message by model.store.errors.collectAsState()
+    val offset = with(androidx.compose.ui.platform.LocalDensity.current) { 22.dp.roundToPx() }
+    val notices = remember { SnackbarHostState() }
+    val holder = rememberSaveableStateHolder()
+    val player = model.screen == Screen.Player
+    val atRoot = model.stack.size == 1
+    val headerNotice = !layout.tv && layout.wide && model.screen == Screen.Home && !activity.inPip &&
+        (notices.currentSnackbarData?.visuals?.message?.length ?: 0) <= 14 && androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.24f
+    BackHandler(!player && (model.stack.size > 1 || model.root != Screen.Home || model.picker)) { model.back() }
+    var noticePage by remember { mutableStateOf<Screen?>(null) }
+    LaunchedEffect(model.screen) {
+        // Don't let an old page's confirmation cover buttons on the destination.
+        if (noticePage != null && noticePage != model.screen) notices.currentSnackbarData?.dismiss()
+    }
+    LaunchedEffect(model.message, message) {
+        val value = model.message.ifEmpty { message }
+        if (value.isNotEmpty()) {
+            notices.currentSnackbarData?.dismiss()
+            noticePage = if (message.isBlank()) model.screen else null
+            notices.showSnackbar(value, duration = SnackbarDuration.Short)
+            if (model.message == value) model.message = ""
+            if (message == value) model.store.errors.value = ""
+        }
+    }
+    val keyShortcuts = Modifier.onPreviewKeyEvent {
+        if (it.type != KeyEventType.KeyDown || player) false else when {
+            (it.isCtrlPressed && it.key in listOf(Key.K, Key.F)) || it.key == Key.Search -> { model.go(Screen.Search); true }
+            it.key == Key.F5 && model.screen == Screen.Home -> { model.load(); true }
+            it.key == Key.Escape -> model.back()
+            else -> false
+        }
+    }
+    val theatre = layout.tv && layout.rail
+    val tvRoot = theatre && atRoot
+    val tvHome = tvRoot && model.screen == Screen.Home
+    val tvFocus = remember(theatre) { if(theatre) TvFocus() else null }
+    val dock = atRoot && !theatre && !player
+    val page = rememberPageLayer(dock && model.ready)
+    val dockSpace = if (dock && layout.tablet && layout.rail) {
+        val engine by PlaybackService.instance.collectAsState()
+        if (engine?.current?.audio == true) 158.dp else 88.dp
+    } else 0.dp
+    val insets = if (model.screen.underStatusBar(layout))
+        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) else WindowInsets.safeDrawing
+    val frame = if (player || tvHome || theatre && model.screen==Screen.Detail) Modifier else Modifier.windowInsetsPadding(insets)
+        .padding(horizontal = layout.safeTv, vertical = layout.safeTv * .5f).imePadding()
+    Box(Modifier.fillMaxSize().then(keyShortcuts).then(frame)) {
+        if (!model.ready) CircularProgressIndicator(Modifier.align(Alignment.Center))
+        else if (player) PlayerScreen(model, activity)
+        else Row(Modifier.fillMaxSize().pageLayer(page).padding(bottom=dockSpace)) {
+            Column(Modifier.weight(1f).then(if(tvRoot && !tvHome) Modifier.padding(top=layout.tvBarHeight) else Modifier)) {
+                Box(Modifier.weight(1f)) {
+                    SharedTransitionLayout(Modifier.fillMaxSize()) {
+                    val covers = this
+                    AnimatedContent(Destination(model.screen,model.stack.size), modifier = Modifier.fillMaxSize(),contentKey = { it.page },
+                        transitionSpec = {
+                            if (layout.reduce) EnterTransition.None togetherWith ExitTransition.None
+                            else {
+                                val tabs = initialState.depth == 1 && targetState.depth == 1
+                                val forward = targetState.depth >= initialState.depth
+                                val sign = if (tabs) {
+                                    if (targetState.page.ordinal > initialState.page.ordinal) 1 else -1
+                                } else if (forward) 1 else -1
+                                // Fade through the canvas so small type and translucent panels never double up.
+                                val enter = fadeIn(tween(155,85,easing = glide))
+                                val leave = fadeOut(tween(85,easing = releaseLight))
+                                when {
+                                    // Keep adjacent pages edge-to-edge. Overlapping translucent text
+                                    // made both pages unreadable while the glass dock was moving.
+                                    tabs && !layout.rail -> slideInHorizontally(tween(265,easing = glide)) { sign * it } togetherWith
+                                        slideOutHorizontally(tween(265,easing = glide)) { -sign * it }
+                                    tabs -> fadeIn(tween(135,80,easing = glide)) togetherWith
+                                        fadeOut(tween(90,easing = releaseLight))
+                                    targetState.page == Screen.Search -> (enter + slideInVertically(tween(210,easing = glide)) { -offset }) togetherWith leave
+                                    initialState.page == Screen.Search && !forward -> enter togetherWith
+                                        (leave + slideOutVertically(tween(150,easing = glide)) { -offset })
+                                    forward -> (enter + slideInHorizontally(tween(250,easing = glide)) { minOf(it/5,offset*3) }) togetherWith
+                                        (leave + scaleOut(tween(170,easing = glide),targetScale = .983f))
+                                    else -> (enter + scaleIn(tween(240,easing = glide),initialScale = .982f)) togetherWith
+                                        (leave + slideOutHorizontally(tween(180,easing = glide)) { minOf(it/6,offset*2) })
+                                }
+                            }
+                        }, label = "页面") { destination ->
+                            val screen = destination.page
+                        val source = remember(screen) { if (screen == Screen.Detail) model.stack.getOrNull(destination.depth-2) else null }
+                        val route = remember(screen,this,covers) { CoverRoute(screen,source,covers,this) }
+                        CompositionLocalProvider(LocalCoverRoute provides route,LocalTvFocus provides tvFocus) {
+                        holder.SaveableStateProvider(screen.name) {
+                            when (screen) {
+                                Screen.Home -> CompositionLocalProvider(LocalCatalogNotice provides if (headerNotice) notices else null) { Home(model) }
+                                Screen.Sources -> Sources(model)
+                                Screen.Search -> Search(model)
+                                Screen.Detail -> Detail(model)
+                                Screen.Live -> Live(model)
+                                Screen.Library, Screen.Local, Screen.Music -> Library(model,screen)
+                                Screen.Mine -> Mine(model)
+                                Screen.Settings -> Preferences(model)
+                                Screen.PlayerSettings -> PlayerSettings(model)
+                                Screen.Link -> LinkGuide(model)
+                                Screen.Downloads -> Downloads(model)
+                                Screen.Cloud, Screen.Server -> Cloud(model, screen)
+                                Screen.Bili -> Bili(model)
+                                Screen.Widgets -> Widgets(model)
+                                Screen.Channel -> Channels(model)
+                                Screen.Cast -> Cast(model)
+                                Screen.Ai, Screen.Caption -> CaptionSettings(model, screen)
+                                Screen.Data -> LocalData(model)
+                                Screen.About -> About(model)
+                                Screen.Player -> Unit
+                            }
+                        }
+                        }
+                    }
+                    }
+                }
+
+            }
+        }
+        if (model.ready && tvRoot && tvFocus != null) TvNavigation(model,tvFocus)
+        if (model.ready && dock) Box(Modifier.align(Alignment.BottomCenter)) { PhoneDock(model,page) }
+        if (model.picker) SourcePicker(model)
+        val shared = model.shareInput
+        if (shared != null) key(shared) { ShareSheet(model,shared) }
+        else if (model.pendingShare.isNotEmpty() && CloudShare.parse(model.pendingShare) != null) {
+            LaunchedEffect(model.pendingShare) {
+                model.shareInput = model.pendingShare
+                model.pendingShare = ""
+                model.promptStream = false
+            }
+        } else if (model.promptStream || model.pendingShare.startsWith("magnet:", true)) OpenStream(model, model.pendingShare)
+        else if (model.pendingShare.isNotBlank()) {
+            val raw = model.pendingShare
+            val isMedia = raw.mediaUrl()
+            val title = if (isMedia) "打开分享的媒体" else "导入分享的仓库"
+            val origin = "来源 · " + raw.label()
+            val action = if (isMedia) "播放" else "导入"
+            val dismiss = { model.pendingShare = "" }
+            fun open() {
+                if (raw != model.pendingShare) return
+                model.pendingShare = ""
+                if (isMedia) model.play(Playback(singleFilm(raw.label(), raw, if ('?' in raw) "ephemeral:direct" else "direct")))
+                else if (raw.web()) { model.go(Screen.Sources); model.importSource(raw) }
+                else model.alert("只接受媒体或仓库的 http 和 https 地址")
+            }
+            if (android.os.Build.VERSION.SDK_INT >= 37 && LocalNetwork.address(raw)) key(raw) {
+                Form(title,dismiss) {
+                    Text(origin,style=typography.bodyMedium)
+                    val network = localAccess("此链接位于本地网络。允许访问后仍需确认打开。")
+                    Buttons {
+                        Action("取消",onClick = dismiss)
+                        Action(action,primary=true,enabled=network,onClick=::open)
+                    }
+                }
+            } else Confirm(title,origin,action,dismiss,::open)
+        }
+        if (!activity.inPip && !headerNotice) {
+            if(tvHome) SnackbarHost(notices,Modifier.align(Alignment.CenterEnd).padding(end=layout.safeTv)
+                .widthIn(max=layout.width*.42f))
+            else SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).padding(bottom = if (dock) 85.dp else 12.dp))
+        }
+    }
+}

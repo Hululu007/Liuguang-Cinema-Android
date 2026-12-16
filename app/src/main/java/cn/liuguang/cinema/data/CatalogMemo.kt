@@ -1,0 +1,84 @@
+package cn.liuguang.cinema.data
+
+import kotlinx.coroutines.*
+
+/**
+ * Read-only single-flight for remote search and detail. The last waiter owns
+ * cancellation. Entries are small, short-lived, never persisted, never shared
+ * between a paired caller and the local UI.
+ */
+internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_000_000L }) {
+    data class Key(val site: String,val generation: Long,val request: CatalogRequest)
+    private data class Hit(val page: CatalogPage,val until: Long,val weight: Int)
+    private class Flight(val work: Deferred<CatalogPage>,var users: Int = 0)
+    private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val running = HashMap<Key,Flight>()
+    private val ready = LinkedHashMap<Key,Hit>(32,.75f,true)
+    private var weight = 0
+
+    @Synchronized fun invalidate() {
+        // Do not cancel an unrelated active category refresh when a live source changes.
+        // A detached completion cannot publish into the new generation.
+        ready.clear()
+        running.clear()
+        weight = 0
+    }
+
+    private fun estimate(page: CatalogPage): Int {
+        var cost = 0
+        if (page.films.isEmpty() || page.films.size > 160 || page.categories.size > 128) return 0
+        for (f in page.films) {
+            cost += 350 + f.id.length + f.name.length + f.actor.length + f.director.length + f.description.length +
+                f.picture.length + f.wide.length + f.lyrics.length + f.webPage.length + f.remark.length + f.sidecar.length
+            for (line in f.lines) for (ep in line.episodes) {
+                cost += 70 + ep.name.length + ep.url.length
+                if (cost > 1_500_000) return 0
+            }
+            if (cost > 1_500_000) return 0
+        }
+        return cost
+    }
+
+    suspend fun read(key: Key,reload: Boolean = false,fetch: suspend () -> CatalogPage): CatalogPage {
+        currentCoroutineContext().ensureActive()
+        val flight = synchronized(this) {
+            val hit = ready[key]
+            if (hit != null) {
+                if (!reload && now() < hit.until) return hit.page
+                ready.remove(key)
+                weight -= hit.weight
+            }
+            running.getOrPut(key) {
+                Flight(workers.async(start = CoroutineStart.LAZY) {
+                    // These operations do not consume the optional home filter tree.
+                    fetch().copy(filters = null,categories = emptyList())
+                })
+            }.also { it.users++ }
+        }
+        try {
+            val result = flight.work.await()
+            currentCoroutineContext().ensureActive()
+            val cost = estimate(result)
+            val ttl = if (key.request.op == "detail") 120_000L else 35_000L
+            if (cost > 0) synchronized(this) {
+                if (running[key] === flight && !ready.containsKey(key)) {
+                    ready[key] = Hit(result,now()+ttl,cost)
+                    weight += cost
+                    while (weight > 4_000_000 || ready.size > 64) {
+                        val iterator = ready.entries.iterator()
+                        weight -= iterator.next().value.weight
+                        iterator.remove()
+                    }
+                }
+            }
+            return result
+        } finally {
+            val last = synchronized(this) {
+                val done = --flight.users == 0
+                if (done && running[key] === flight) running.remove(key)
+                done
+            }
+            if (last) flight.work.cancel()
+        }
+    }
+}

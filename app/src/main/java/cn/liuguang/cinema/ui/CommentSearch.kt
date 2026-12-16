@@ -1,0 +1,178 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
+package cn.liuguang.cinema.ui
+
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.unit.dp
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.player.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+
+@Composable internal fun MatchComments(state: Overlay, item: Playback) = key(item.historyKey) {
+    val keyboard = LocalSoftwareKeyboardController.current
+    val scope = rememberCoroutineScope()
+    val client = remember { CommentCatalog(credentials = { state.store.string(CommentCatalog.KEY) }) }
+    val selected = remember { mutableIntStateOf(if (item.film.site == "bili") 3 else 0) }
+    val preferred = remember { CommentCatalog.number(item.episode.name) }
+    val options = remember { listOf(listOf(CommentSource.Iqiyi,CommentSource.Tencent)) + CommentSource.entries.map { listOf(it) } }
+    val sources = options[selected.intValue]
+    val bili = selected.intValue == 3
+    val original = remember {
+        item.film.name.substringAfterLast('/').substringAfterLast('\\').substringBefore('?')
+            .replace(Regex("""(?i)\.(mp4|avi|mkv|ts|mov|flv|webm)$"""),"").trim().take(80)
+    }
+    var name by remember { mutableStateOf(original) }
+    var code by remember { mutableStateOf(item.film.id.takeIf { item.film.site == "bili" }.orEmpty()) }
+    val term = if (bili) code else name
+    var shows by remember { mutableStateOf<List<CommentSeries>>(emptyList()) }
+    var show by remember { mutableStateOf<CommentSeries?>(null) }
+    var episodes by remember { mutableStateOf<List<CommentEpisode>>(emptyList()) }
+    var status by remember { mutableStateOf("") }
+    var expanded by remember { mutableStateOf(false) }
+    var work by remember { mutableStateOf<Job?>(null) }
+    val busy = work?.isActive == true
+    fun reset() {
+        work?.cancel()
+        work = null
+        shows = emptyList()
+        episodes = emptyList()
+        show = null
+        status = ""
+    }
+    fun submit(block: suspend () -> Unit) {
+        keyboard?.hide()
+        work?.cancel()
+        work = scope.launch {
+            try { block() }
+            catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) { status = ex.forUser() }
+            finally { if (work == coroutineContext[Job]) work = null }
+        }
+    }
+    fun open(entry: CommentSeries, all: Boolean = false) {
+        show = entry
+        status = ""
+        expanded = false
+        submit {
+            val list = client.episodes(entry,preferred,all)
+            currentCoroutineContext().ensureActive()
+            episodes = list.sortedByDescending { preferred != null && it.number == preferred }
+            expanded = all || list.size > entry.embedded.size
+            if (list.isEmpty()) status = "没有可用的分集"
+            else if (preferred != null && list.none { it.number == preferred }) status = "未确定当前集，请选择分集"
+        }
+    }
+    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp,4.dp,14.dp,26.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        item {
+            Tags(listOf("聚合") + CommentSource.entries.map { it.label },selected.intValue) { index ->
+                if (index != selected.intValue) { reset(); selected.intValue = index }
+            }
+        }
+        item {
+            Field(if (bili) "BV、av 或 ss 编号" else "搜索片名",term,limit = 80,paste = true) {
+                reset()
+                if (bili) code = it else name = it
+            }
+        }
+        item {
+            Text("仅向${sources.joinToString("、") { it.label }}发送${if(bili) "编号" else "检索词"}。选集后加载弹幕，不上传文件。",
+                style = typography.bodySmall,color = palette.onSurfaceVariant)
+        }
+        item {
+            if (CommentSource.Dandan in sources && state.store.string(CommentCatalog.KEY).isBlank()) {
+                Action("设置弹弹play 凭据",Icons.Outlined.Key) {
+                    state.dismissDrawer()
+                    state.model.go(cn.liuguang.cinema.Screen.Caption)
+                }
+            } else if (busy) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                TextButton({ reset() }) { Text("取消查询") }
+            } else Action("搜索弹幕",Icons.Outlined.Search,true,term.isNotBlank()) {
+                reset()
+                submit {
+                    val result = client.search(term,sources)
+                    currentCoroutineContext().ensureActive()
+                    shows = result.shows
+                    status = when {
+                        result.unavailable.size == 1 && sources.size == 1 -> result.failures.values.first()
+                        result.unavailable.size == sources.size -> "来源暂不可用，请核对输入或更换来源"
+                        result.shows.isEmpty() -> "没有匹配结果，试试去掉年份或季数"
+                        result.unavailable.isNotEmpty() -> result.unavailable.joinToString("、") { it.label } + " 暂不可用"
+                        else -> ""
+                    }
+                }
+            }
+        }
+        if (status.isNotEmpty()) item { Text(status,style = typography.bodySmall,color = palette.onSurfaceVariant) }
+        val series = show
+        if (series == null) {
+            itemsIndexed(shows) { _, entry ->
+                Entry(entry.title,listOf(entry.source.label,entry.year).filter { it.isNotBlank() }.joinToString(" · "),Icons.Outlined.Forum) {
+                    open(entry)
+                }
+            }
+        } else {
+            item {
+                Entry(series.title,"${series.source.label} · 返回片名列表",Icons.Outlined.SwapHoriz) {
+                    work?.cancel(); work = null; show = null; episodes = emptyList(); status = ""
+                }
+            }
+            if (series.source in listOf(CommentSource.Tencent,CommentSource.Iqiyi) && !expanded && !busy) item {
+                TextButton({ open(series,true) }) { Text("加载完整选集") }
+            }
+            itemsIndexed(episodes) { _, episode ->
+                val same = episode.number != null && episode.number == preferred
+                Entry(episode.title,if (same) "与当前集数相同" else "加载本集弹幕",
+                    if (same) Icons.Outlined.CheckCircle else Icons.Outlined.ChatBubbleOutline) {
+                    if (state.engine.current?.historyKey == item.historyKey) {
+                        state.attach(client, CommentMatch(series.source,episode,series.title))
+                        state.dismissDrawer()
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun FollowComments(state: Overlay, item: Playback) {
+    val window = state.window ?: return
+    if (!state.showComments || state.activity.inPip) return
+    LaunchedEffect(window,item.historyKey) {
+        fun current() = state.window === window && item.historyKey == state.engine.current?.historyKey
+        snapshotFlow { (state.pos-state.commentOffset).coerceAtLeast(0L) }
+            .distinctUntilChanged { a, b -> window.slot(a) == window.slot(b) }
+            .collectLatest { stamp ->
+                if (!current()) return@collectLatest
+                delay(130)
+                val source = window.match.source.label
+                try {
+                    window.update(stamp,state.duration) { cues ->
+                        if (current()) {
+                            val first = state.commentStatus == "正在加载弹幕…"
+                            state.comments = cues
+                            state.commentStatus = if (cues.isEmpty()) "当前时段暂无弹幕" else "$source · ${window.match.episode.title} · ${cues.size} 条"
+                            if (first) state.model.alert(if (cues.isEmpty()) state.commentStatus else "已载入 $source 弹幕")
+                        }
+                    }
+                } catch (ex: CancellationException) { throw ex }
+                catch (ex: Exception) {
+                    if (current()) {
+                        val failure = "$source 弹幕读取失败"
+                        if (state.commentStatus != failure) state.model.alert(failure)
+                        state.commentStatus = failure
+                    }
+                }
+            }
+    }
+}

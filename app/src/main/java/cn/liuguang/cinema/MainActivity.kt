@@ -1,0 +1,178 @@
+package cn.liuguang.cinema
+
+import android.app.PictureInPictureParams
+import android.content.*
+import android.content.res.Configuration
+import android.os.*
+import android.util.Rational
+import android.view.*
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.launch
+import androidx.compose.runtime.*
+import androidx.compose.ui.graphics.luminance
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.link.LinkService
+import cn.liuguang.cinema.player.PlaybackService
+import cn.liuguang.cinema.ui.*
+
+class MainActivity : ComponentActivity() {
+    val model by viewModels<CinemaModel>()
+    var inPip by mutableStateOf(false)
+        private set
+    var multiWindow by mutableStateOf(false)
+        private set
+    val canRotate: Boolean get() = !multiWindow && !isInMultiWindowMode && !inPip && resources.configuration.smallestScreenWidthDp < 600
+    var returningFromFiles = false
+        set(value) { field = value; refreshPip() }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        CinemaData.initialize(this)
+        enableEdgeToEdge()
+        multiWindow = isInMultiWindowMode
+        if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
+        if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
+            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+        }
+        if (savedInstanceState == null) handle(intent)
+        lifecycleScope.launch {
+            repeatOnLifecycle(Lifecycle.State.RESUMED) { model.refreshWhenIdle() }
+        }
+        setContent {
+            CinemaTheme(model) {
+                val player = model.screen == Screen.Player
+                val split = model.splitPlayer
+                val light = palette.background.luminance() > .5f
+                val fold = rememberFold(this)
+                val display = LocalLayout.current
+                val darkHeader = fold != null && !fold.vertical || model.screen.underStatusBar(fold?.area(display) ?: display)
+                val settings by model.store.revision.collectAsState()
+                val awake = remember(settings) { model.store.flag("awake", true) }
+                val theatre = display.tv && display.rail && display.width > display.height
+                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,darkHeader,awake,model.screen) {
+                    val bars = WindowCompat.getInsetsController(window, window.decorView)
+                    bars.isAppearanceLightStatusBars = light && !player && !darkHeader
+                    bars.isAppearanceLightNavigationBars = light && (!player || split == true) && model.screen != Screen.PlayerSettings
+                    bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                    when {
+                        multiWindow || inPip -> bars.show(WindowInsetsCompat.Type.systemBars())
+                        theatre || player && split == false -> bars.hide(WindowInsetsCompat.Type.systemBars())
+                        !player || split == true -> bars.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                    if (player && awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                }
+                WindowStage(model,fold) { CinemaShell(model,this) }
+            }
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        runCatching { LinkService.resume(this) }.onFailure { model.alert("请在联动页重新开启设备连接") }
+    }
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handle(intent)
+    }
+    private fun handle(request: Intent?) {
+        when (request?.action) {
+            Intent.ACTION_VIEW -> request.data?.takeIf { it.scheme == "content" }?.let {
+                val film=singleFilm(it.lastPathSegment?.substringAfterLast('/') ?: "本地媒体", it.toString(), "local")
+                val disc=request.type in setOf("application/x-iso9660-image","application/x-iso-image")
+                model.play(Playback(if(disc) film.copy(remark="光盘镜像") else film,
+                    audio = request.type?.startsWith("audio/") == true))
+            }
+            Intent.ACTION_SEND -> request.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.length <= 8192 }?.let {
+                model.pendingShare = it
+            }
+            "site_link" -> model.go(Screen.Link)
+            "resume_playback" -> PlaybackService.instance.value?.current?.let { model.play(it) }
+        }
+    }
+    private val pipSupported by lazy { packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) }
+    private var videoView: View? = null
+    private var lastPipRect: android.graphics.Rect? = null
+    private var lastPipAuto = false
+    private var lastPipRatio = 0
+    private val layoutChanged = View.OnLayoutChangeListener { _,_,_,_,_,_,_,_,_ -> refreshPip() }
+    fun bindVideo(view: View?) {
+        if (videoView === view) return
+        videoView?.removeOnLayoutChangeListener(layoutChanged)
+        videoView = view
+        view?.addOnLayoutChangeListener(layoutChanged)
+        refreshPip()
+    }
+
+    fun unbindVideo(view: View?) { if (videoView === view) bindVideo(null) }
+    private fun allowAutoPip() = model.screen == Screen.Player && model.store.string("backgroundMode","pip") == "pip" &&
+        !returningFromFiles && !multiWindow && PlaybackService.instance.value?.player?.isPlaying == true && model.playback?.audio == false
+
+    private fun pipParameters(force: Boolean): PictureInPictureParams? {
+        if (!pipSupported || inPip || isFinishing) return null
+        val area = android.graphics.Rect().takeIf { videoView?.getGlobalVisibleRect(it) == true && !it.isEmpty }
+        val auto = allowAutoPip() && area != null
+        val size = PlaybackService.instance.value?.player?.videoSize
+        val ratio = if (size != null && size.height > 0) size.width * size.pixelWidthHeightRatio / size.height else 16f / 9
+        val units = (ratio * 1000).toInt().coerceIn(450,2200)
+        if (!force && lastPipRect == area && lastPipAuto == auto && lastPipRatio == units) return null
+        lastPipRect = area
+        lastPipAuto = auto
+        lastPipRatio = units
+        return PictureInPictureParams.Builder().apply {
+            setAspectRatio(Rational(units,1000))
+            if (area != null) setSourceRectHint(area)
+            if (Build.VERSION.SDK_INT >= 31) {
+                if (auto) setAutoEnterEnabled(true) else setAutoEnterEnabled(false)
+                setSeamlessResizeEnabled(true)
+            }
+        }.build()
+    }
+    fun refreshPip() {
+        if (Build.VERSION.SDK_INT >= 31 && !isDestroyed)
+            pipParameters(false)?.let { runCatching { setPictureInPictureParams(it) } }
+    }
+    fun pip() {
+        if (!pipSupported) { model.alert("设备没有提供画中画"); return }
+        val params = pipParameters(true) ?: return
+        if (!runCatching { enterPictureInPictureMode(params) }.getOrDefault(false))
+            model.alert("请在系统设置中允许画中画")
+    }
+    override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
+        super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
+        multiWindow = isInMultiWindowMode
+        refreshPip()
+    }
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT < 31 && !inPip && allowAutoPip()) pip()
+    }
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        if (!inPip) { lastPipRatio = 0; refreshPip() }
+    }
+    override fun onStop() {
+        PlaybackService.instance.value?.let {
+            it.persist()
+            if (!isChangingConfigurations && !inPip && it.current?.audio != true && model.store.string("backgroundMode") != "audio") it.player.pause()
+        }
+        super.onStop()
+    }
+    override fun onDestroy() {
+        if (isFinishing && model.playback?.audio != true && model.store.string("backgroundMode") != "audio")
+            PlaybackService.instance.value?.end()
+        super.onDestroy()
+    }
+}

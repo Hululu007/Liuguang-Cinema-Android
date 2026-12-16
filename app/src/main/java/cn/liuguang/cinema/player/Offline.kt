@@ -1,0 +1,254 @@
+@file:androidx.annotation.OptIn(markerClass = [androidx.media3.common.util.UnstableApi::class])
+
+package cn.liuguang.cinema.player
+
+import android.app.Notification
+import android.content.Context
+import androidx.core.net.toUri
+import androidx.media3.common.MediaItem
+import androidx.media3.common.C
+import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.database.StandaloneDatabaseProvider
+import java.io.IOException
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.cache.*
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.offline.*
+import androidx.media3.exoplayer.scheduler.Requirements
+import androidx.media3.exoplayer.scheduler.Scheduler
+import androidx.media3.exoplayer.offline.Download
+import cn.liuguang.cinema.R
+import cn.liuguang.cinema.data.*
+import kotlinx.coroutines.*
+import okhttp3.OkHttpClient
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import org.json.JSONObject
+import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+
+/** Media requests can cross CDNs. Account credentials must never cross origins. */
+object MediaNetwork {
+    private val base = OkHttpClient.Builder().followSslRedirects(false)
+        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val publicTransport by lazy {
+        Net.publicClient.newBuilder()
+            .addNetworkInterceptor { chain ->
+                if (!Net.publicTarget(chain.request().url)) throw IOException("禁止访问本地媒体")
+                val response = chain.proceed(chain.request())
+                if (response.isRedirect) {
+                    val destination = response.header("Location")?.let(chain.request().url::resolve)
+                    if (destination == null || !Net.publicTarget(destination)) {
+                        response.close()
+                        throw IOException("媒体重定向目标无效")
+                    }
+                }
+                response
+            }.followRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
+    }
+    fun source(item: Playback? = null, agent: String = "",ranges:okhttp3.Interceptor?=null): DataSource.Factory {
+        val origin = item?.episode?.url?.toHttpUrlOrNull()
+        if (item?.cast != null) {
+            val root = requireNotNull(origin)
+            require(CastStart.allows(root,root))
+            val scoped = base.newBuilder().proxy(java.net.Proxy.NO_PROXY).followRedirects(false)
+                .addInterceptor { chain ->
+                    if (!CastStart.allows(root,chain.request().url)) throw IOException("投屏地址超出当前媒体范围")
+                    chain.proceed(chain.request())
+                }.build()
+            return OkHttpDataSource.Factory(scoped).setUserAgent("LiuguangCinema/3.0 (Android)")
+        }
+        val headers = item?.headers.orEmpty().filter { (key, value) ->
+            key.lowercase() in setOf("origin","authorization","cookie","referer","user-agent","x-emby-token","accept-language") &&
+                value.all { it.code in 32..126 }
+        }
+        val transport = if (item?.publicOnly == true) publicTransport else base
+        val client = if (headers.isEmpty()) transport else transport.newBuilder().addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val same = req.url.host == origin?.host && req.url.port == origin.port && req.url.scheme == origin.scheme
+            val out = req.newBuilder()
+            for ((key,value) in headers) {
+                if (same || key.lowercase() == "user-agent") out.header(key, value) else out.removeHeader(key)
+            }
+            chain.proceed(out.build())
+        }.build()
+        val checked=if(ranges==null) client else client.newBuilder().addNetworkInterceptor(ranges).build()
+        return OkHttpDataSource.Factory(checked).setUserAgent(agent.ifBlank { "LiuguangCinema/3.0 (Android)" })
+    }
+}
+
+object Offline {
+    private lateinit var cache: SimpleCache
+    private lateinit var manager: DownloadManager
+    private fun requirements(unmetered: Boolean) = Requirements(Requirements.DEVICE_STORAGE_NOT_LOW or
+        if (unmetered) Requirements.NETWORK_UNMETERED else Requirements.NETWORK)
+    fun onlyUnmetered(context: Context, value: Boolean) {
+        CinemaData.vault.put("download.unmetered", value)
+        get(context).setRequirements(requirements(value))
+    }
+    private fun cacheSource(id: String) = CacheDataSource.Factory().setCache(cache)
+        .setCacheKeyFactory { spec -> id + ":" + (spec.key ?: spec.uri.toString()).sha256() }
+    private fun headers(id: String): Map<String,String> {
+        val raw = CinemaData.vault.json("downloads").optJSONObject(id)?.optJSONObject("headers") ?: return emptyMap()
+        return raw.keys().asSequence().filter { it.lowercase() in setOf("user-agent","accept-language") }
+            .associateWith { raw.text(it) }
+    }
+    @Synchronized fun get(context: Context): DownloadManager {
+        if (!::manager.isInitialized) {
+            val app = context.applicationContext
+            val provider = StandaloneDatabaseProvider(app)
+            cache = SimpleCache(File(app.noBackupFilesDir, "media"), NoOpCacheEvictor(), provider)
+            val executor = Executors.newFixedThreadPool(3)
+            val downloads = DownloaderFactory { req ->
+                val play = Playback(singleFilm("",req.uri.toString(),"download",id = req.id),headers = headers(req.id),
+                    publicOnly = CinemaData.vault.json("downloads").optJSONObject(req.id)?.optBoolean("publicOnly") == true)
+                val data = cacheSource(req.id).setUpstreamDataSourceFactory(MediaNetwork.source(play, PlaybackOptions.read(CinemaData.vault).agent))
+                DefaultDownloaderFactory(data,executor).createDownloader(req)
+            }
+            manager = DownloadManager(app, DefaultDownloadIndex(provider), downloads).apply {
+                maxParallelDownloads = 2
+                setRequirements(Offline.requirements(CinemaData.vault.flag("download.unmetered")))
+                resumeDownloads()
+            }
+        }
+        return manager
+    }
+    fun source(context: Context, id: String): DataSource.Factory {
+        get(context)
+        return cacheSource(id).setUpstreamDataSourceFactory(null).setCacheWriteDataSinkFactory(null)
+    }
+    fun downloadId(play: Playback) = (play.film.identity + play.episode.name + play.currentLine.name + play.index).sha256()
+    suspend fun existing(context: Context) = list(context).map { it.request.id }.toSet()
+    /** Select a single supported video rendition and compatible audio, then persist
+     * the stream keys with the request. Offline replay must apply the very same keys. */
+    private suspend fun prepare(context: Context, play: Playback, id: String, height: Int): Pair<DownloadRequest,Int> {
+        val uri = play.episode.url.toUri()
+        val manifest = uri.lastPathSegment.orEmpty().substringAfterLast('.').lowercase() in setOf("m3u8","mpd","ism")
+        if (!manifest) return DownloadRequest.Builder(id,uri).build() to 0
+        return withContext(Dispatchers.Main.immediate) {
+            val app = context.applicationContext
+            if (CinemaData.vault.flag("download.unmetered") && !requirements(true).checkRequirements(app))
+                throw UserProblem("请连接非计费网络并确保空间充足，再选择离线画质")
+            val params = androidx.media3.exoplayer.trackselection.DefaultTrackSelector.Parameters.Builder()
+                .setMaxVideoSize(Int.MAX_VALUE, if (height > 0) height else Int.MAX_VALUE)
+                .setExceedVideoConstraintsIfNecessary(true).setForceHighestSupportedBitrate(true).build()
+            val helper = DownloadHelper.Factory().setRenderersFactory(DefaultRenderersFactory(app))
+                .setDataSourceFactory(MediaNetwork.source(play,PlaybackOptions.read(CinemaData.vault).agent)).setTrackSelectionParameters(params).create(MediaItem.fromUri(uri))
+            try {
+                withTimeoutOrNull(25_000) {
+                    suspendCancellableCoroutine<Pair<DownloadRequest,Int>> { continuation ->
+                        helper.prepare(object : DownloadHelper.Callback {
+                            override fun onPrepared(helper: DownloadHelper, wasInitialTimeline: Boolean) {
+                                if (!continuation.isActive) return
+                                try {
+                                    val request = helper.getDownloadRequest(id,null)
+                                    val tracks = if (helper.periodCount > 0) helper.getTracks(0).groups.filter { it.type == C.TRACK_TYPE_VIDEO } else emptyList()
+                                    val selected = tracks.flatMap { group ->
+                                        (0 until group.length).filter(group::isTrackSelected).map { group.getTrackFormat(it).height }
+                                    }
+                                    if (tracks.isNotEmpty() && selected.isEmpty()) throw UserProblem("没有可下载的视频轨道")
+                                    continuation.resume(request to (selected.firstOrNull() ?: 0))
+                                } catch (ex: Exception) { continuation.resumeWithException(ex) }
+                            }
+                            override fun onPrepareError(helper: DownloadHelper, error: IOException) {
+                                if (continuation.isActive) continuation.resumeWithException(error)
+                            }
+                        })
+                    }
+                } ?: throw UserProblem("读取清晰度超时，请稍后重试")
+            } finally { helper.release() }
+        }
+    }
+    suspend fun add(context: Context, play: Playback, height: Int = 0) {
+        if (!play.episode.url.web() || play.live || play.cacheId.isNotBlank()) throw UserProblem("请选择可下载的点播分集")
+        if (play.headers.keys.any { it.lowercase() !in listOf("user-agent", "accept-language") } ||
+            play.film.site.startsWith("ephemeral:")) throw UserProblem("该媒体依赖临时授权，暂不支持离线下载")
+        val id = downloadId(play)
+        val (request,chosen) = prepare(context,play,id,height)
+        currentCoroutineContext().ensureActive()
+        val info = JSONObject().put("title",play.title).put("audio",play.audio)
+            .put("publicOnly",play.publicOnly).put("height",chosen).put("album",play.film.name).put("episode",play.episode.name).put("added",System.currentTimeMillis())
+            .put("headers", JSONObject(play.headers)).put("art",play.film.picture.takeIf { it.web() && '?' !in it && '#' !in it }.orEmpty())
+        get(context)
+        val old = CinemaData.vault.json("downloads").optJSONObject(id)
+        CinemaData.vault.update("downloads") { it.put(id, info) }
+        try {
+            DownloadService.sendAddDownload(context, TransferService::class.java, request, true)
+        } catch (ex: Exception) {
+            CinemaData.vault.update("downloads") { if (old != null) it.put(id,old) else it.remove(id) }
+            throw ex
+        }
+    }
+    suspend fun list(context: Context): List<Download> {
+        val index = withContext(Dispatchers.Main.immediate) { get(context).downloadIndex }
+        val stored = withContext(Dispatchers.IO) {
+            index.getDownloads().use { rows -> buildList { while(rows.moveToNext()) add(rows.download) } }
+        }
+        val current = withContext(Dispatchers.Main.immediate) { manager.currentDownloads.associateBy { it.request.id } }
+        return stored.map { current[it.request.id] ?: it }
+    }
+
+    /** The segment downloader's progress is advisory. Concurrent segment callbacks may
+     * report one another out of order. For storage and completed rows use resident spans. */
+    internal suspend fun cachedParts(ids: Set<String>): Map<String, Map<String,Long>> = withContext(Dispatchers.IO) {
+        if (ids.isEmpty()) return@withContext emptyMap()
+        val result = mutableMapOf<String,MutableMap<String,Long>>()
+        for (key in cache.keys) {
+            ensureActive()
+            val id = key.substringBefore(':')
+            if (id !in ids) continue
+            val count = cache.getCachedSpans(key).sumOf { it.length }
+            if (count > 0) result.getOrPut(id) { mutableMapOf() }[key.substringAfter(':')] = count
+        }
+        result
+    }
+    internal suspend fun storageRows(context: Context): List<Download> {
+        val tasks = list(context)
+        val parts = cachedParts(tasks.filter { it.state == Download.STATE_COMPLETED }.mapTo(mutableSetOf()) { it.request.id })
+        return tasks.map { t ->
+            if (t.state != Download.STATE_COMPLETED) t else {
+                val size = parts[t.request.id]?.values?.sum() ?: 0L
+                if (size == t.bytesDownloaded) t else Download(t.request,t.state,t.startTimeMs,t.updateTimeMs,
+                    t.contentLength,t.stopReason,t.failureReason,DownloadProgress().apply {
+                        bytesDownloaded = size
+                        percentDownloaded = t.percentDownloaded
+                    })
+            }
+        }
+    }
+    fun pauseAll(context: Context, pause: Boolean) {
+        DownloadService.sendSetStopReason(context, TransferService::class.java, null, if (pause) 1 else Download.STOP_REASON_NONE, true)
+    }
+    fun label(id: String) = CinemaData.vault.json("downloads").optJSONObject(id)?.text("title") ?: "离线媒体"
+    fun play(row: Download): Playback {
+        if (row.state != Download.STATE_COMPLETED) throw UserProblem("这一集尚未下载完成")
+        val id = row.request.id
+        val film = singleFilm(label(id), row.request.uri.toString(), "download", id = id)
+        val resume = CinemaData.vault.resume(film)
+        return Playback(film, cacheId = id, audio = CinemaData.vault.json("downloads").optJSONObject(id)?.optBoolean("audio") == true,
+            cachedTracks = row.request.streamKeys.map { Triple(it.periodIndex,it.groupIndex,it.streamIndex) },
+            start = if (resume.finished || !CinemaData.vault.flag("resume",true)) 0 else resume.position)
+    }
+    fun pause(context: Context, row: Download, pause: Boolean) = DownloadService.sendSetStopReason(context,
+        TransferService::class.java, row.request.id, if (pause) 1 else Download.STOP_REASON_NONE, true)
+    fun retry(context: Context, row: Download) = DownloadService.sendAddDownload(context, TransferService::class.java, row.request, true)
+    fun delete(context: Context, row: Download) {
+        if (PlaybackService.instance.value?.current?.cacheId == row.request.id) PlaybackService.instance.value?.end()
+        DownloadService.sendRemoveDownload(context, TransferService::class.java, row.request.id, true)
+        CinemaData.vault.update("downloads") { it.remove(row.request.id) }
+    }
+}
+
+class TransferService : DownloadService(306, DEFAULT_FOREGROUND_NOTIFICATION_UPDATE_INTERVAL,
+    "downloads", R.string.downloads, 0) {
+    private val notices by lazy { DownloadNotificationHelper(this, "downloads") }
+    override fun getDownloadManager(): DownloadManager {
+        CinemaData.initialize(this)
+        return Offline.get(this)
+    }
+    override fun getScheduler(): Scheduler? = null
+    override fun getForegroundNotification(downloads: List<Download>, notMetRequirements: Int): Notification =
+        notices.buildProgressNotification(this, R.drawable.notification, null, "流光影院 · 离线下载", downloads, notMetRequirements)
+}

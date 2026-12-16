@@ -1,0 +1,536 @@
+package cn.liuguang.cinema
+
+import androidx.compose.ui.test.*
+import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.test.platform.app.InstrumentationRegistry
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.player.PlaybackService
+import kotlinx.coroutines.*
+import android.os.SystemClock
+import org.json.JSONObject
+import org.junit.*
+import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
+
+/** Only run against a fresh, disposable debug profile and qa/catalog-server.mjs. */
+class HomeDeviceTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
+    private val model get() = ui.activity.model
+    private fun report(message: String) = InstrumentationRegistry.getInstrumentation().sendStatus(0,android.os.Bundle().apply {
+        putString("stream","\nQA $message\n")
+    })
+    private val box = "http://10.0.2.2:41792/box.json"
+    private val live = "file:live-test"
+    private val dead = box.replace("box.json","gone.json")
+    private val slow = box.replace("box.json","slow-box.json")
+    private val fixtures = setOf(box,live,dead,slow)
+    private fun ready(block: CinemaModel.() -> Boolean) {
+        ui.waitUntil(timeoutMillis = 16000L) { model.block() }
+        ui.waitForIdle()
+    }
+    @Before fun checkFixture() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "1")
+        check(BuildConfig.DEBUG && ui.activity.packageName.endsWith(".debug"))
+        ready { ready }
+        check(CinemaData.catalog.entries.value.all { it.origin in fixtures }) {
+            "Use an empty emulator. Other repositories must never participate in this test."
+        }
+        removeFixtures()
+    }
+    @After fun removeFixtures() {
+        if (InstrumentationRegistry.getArguments().getString("catalog") != "1" ||
+            !BuildConfig.DEBUG || !ui.activity.packageName.endsWith(".debug")) return
+        for (repo in model.catalog.entries.value.filter { it.origin in fixtures }) {
+            ui.runOnIdle { model.remove(repo) }
+            ready { catalog.entries.value.none { it.origin == repo.origin } && !page.loading }
+        }
+        ui.runOnIdle { model.go(Screen.Home) }
+    }
+    private fun loadFilms() {
+        ui.runOnIdle { model.importSource(box) }
+        ready { selected?.key == "local-0" && page.current.films.size >= 12 && !page.loading }
+    }
+    private fun loadLive() {
+        ui.runOnIdle { model.importSource(live,"""{"name":"直播仓","lives":[{"name":"频道","url":"http://10.0.2.2:41792/live.m3u"}]}""") }
+        ready { !busy && catalog.entries.value.any { it.origin == live } && !page.loading }
+    }
+    @Test fun firstLaunchWithoutRepository() {
+        ui.onNodeWithTag("vod-empty").assertIsDisplayed()
+        ui.onNodeWithText("导入片源").assertHasClickAction()
+        ui.onNodeWithText("本地播放").assertHasClickAction()
+        ui.onNodeWithText("连接电脑").assertExists()
+        ui.onNodeWithTag("vod-featured").assertDoesNotExist()
+        ui.onNodeWithText("导入片源").performClick()
+        ready { screen == Screen.Sources }
+        ui.onNodeWithText("本地文件").assertExists()
+        ui.runOnIdle { model.back() }
+        ready { screen == Screen.Home }
+        ui.onNodeWithTag("vod-empty").assertIsDisplayed()
+    }
+    @Test fun importedCatalogFiltersPagesAndRestoresPosition() {
+        loadFilms()
+        ui.onNodeWithTag("vod-empty").assertDoesNotExist()
+        ui.onNodeWithTag("vod-featured").assertIsDisplayed()
+        ui.onNodeWithText("星海片库").assertIsDisplayed()
+        ui.onNodeWithText("电影").performClick()
+        ready { page.category == "1" && !page.loading }
+        ui.onNodeWithContentDescription("筛选").performClick()
+        ui.onNodeWithText("2026").performClick()
+        ui.onNodeWithText("英国").performClick()
+        ui.onNodeWithText("查看结果").performClick()
+        ready { page.filters.size == 2 && page.current.films.isNotEmpty() && !page.loading }
+        assertTrue(model.page.current.films.all { it.year == "2026" && it.area == "英国" })
+        ui.onNodeWithTag("vod-list").performScrollToIndex(12)
+        ready { page.current.films.size > 12 && !page.loading }
+        ui.onNodeWithTag("vod-list").performScrollToIndex(14)
+        ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed().performClick()
+        ready { detail?.film?.id == "13" && detail?.loading == false }
+        ui.onNodeWithContentDescription("返回").performClick()
+        ready { screen == Screen.Home }
+        ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed()
+        assertEquals(2,model.page.filters.size)
+        assertEquals("1",model.page.category)
+        val before = model.page
+        loadLive()
+        assertSame(before,model.page)
+        ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed()
+        ui.onNodeWithText("电影").assertIsDisplayed()
+    }
+    @Test fun pinPickAndKeepLayoutPerSite() {
+        loadFilms()
+        ui.onNodeWithContentDescription("片单布局").performClick()
+        ui.onNodeWithText("详细列表").performClick()
+        val first = model.selected!!.hash
+        ready { store.string("catalogLayout."+first) == "List" }
+        ui.onNodeWithText("星海片库").performClick()
+        ui.onNodeWithContentDescription("置顶银幕精选").performClick()
+        ui.onNodeWithContentDescription("取消置顶银幕精选").assertExists()
+        ui.onNodeWithText("银幕精选").performClick()
+        ready { selected?.key == "local-1" && !page.loading }
+        assertTrue(model.store.string("catalogLayout."+model.selected!!.hash).isBlank())
+        ui.onNodeWithText("银幕精选").performClick()
+        ui.onNodeWithText("星海片库").performClick()
+        ready { selected?.hash == first && !page.loading }
+        ui.onNodeWithContentDescription("片单布局").performClick()
+        ui.onNodeWithText("详细列表").assertIsSelected()
+        ui.onNodeWithText("竖版海报").performClick()
+    }
+    @Test fun manageRefreshAndRemoveWithSlowReply() {
+        val initial = """{"name":"我的仓库","sites":[{"key":"local-1","name":"银幕","type":1,"api":"./cms/1?old=1"}]}"""
+        ui.runOnIdle { model.importSource(dead,initial) }
+        ready { selected?.key == "local-1" && !busy && !page.loading }
+        val first = model.selected!!.hash
+        ui.runOnIdle {
+            model.store.put("pinnedSites",org.json.JSONArray().put(first))
+            model.catalog.share(model.selected!!,false)
+            model.go(Screen.Sources)
+        }
+        ui.onNodeWithContentDescription("管理我的仓库").performScrollTo().performClick()
+        ui.onNodeWithText("仓库名称").performTextReplacement("家庭放映室")
+        ui.onNodeWithText("备用地址（可选）").performTextReplacement(box)
+        ui.onNodeWithText("定时刷新").performClick()
+        ui.onNodeWithText("保存").performScrollTo().performClick()
+        ready { catalog.entries.value.singleOrNull()?.name == "家庭放映室" }
+        ui.onNodeWithContentDescription("刷新家庭放映室").performScrollTo().performClick()
+        ready { catalog.entries.value.firstOrNull()?.usingBackup == true && !busy && !page.loading }
+        val current = model.catalog.entries.value.first()
+        val second = model.selected!!
+        assertTrue(current.automatic)
+        assertEquals(dead,second.source)
+        assertEquals("local-1",second.key)
+        assertNotEquals(first,second.hash)
+        assertTrue(second.hash in model.store.array("pinnedSites").strings())
+        assertFalse(model.store.flag("share." + second.hash,true))
+        ui.onNodeWithText("站点 6").performScrollTo().performClick()
+        ui.onNodeWithText("银幕精选").performScrollTo().assertIsDisplayed()
+        ui.onNodeWithContentDescription("管理家庭放映室").performScrollTo().performClick()
+        ui.onNodeWithText("移除仓库").performScrollTo().performClick()
+        ui.onNodeWithText("移除").performClick()
+        ready { catalog.entries.value.isEmpty() && selected == null }
+        val vault = model.store
+        val catalog = model.catalog
+        runBlocking {
+            val old = catalog.import(slow,initial).entries.single()
+            val pending = async(Dispatchers.IO) { runCatching { catalog.refresh(old) } }
+            delay(180)
+            assertFalse(pending.isCompleted)
+            catalog.remove(old)
+            assertTrue(pending.await().exceptionOrNull() is UserProblem)
+            vault.flush()
+        }
+        ready { catalog.entries.value.isEmpty() }
+        assertEquals(0,vault.array("repos").length())
+        report("Refresh fallback=1 sameKey=true privateShare=true pinned=true removedDuringRequest=true")
+    }
+
+    private fun counters() = runBlocking(Dispatchers.IO) {
+        JSONObject(Net.read("http://10.0.2.2:41792/counts").text())
+    }
+    @Test fun popularMovieSearchIsOptInAndSuspendsWhilePrivate() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("discovery")=="1")
+        loadFilms()
+        ui.onNode(hasText("搜索") or hasContentDescription("搜索")).performClick()
+        ready { screen==Screen.Search }
+        val before=counters()
+        assertFalse(model.store.flag(FilmDiscovery.SUGGEST))
+        assertFalse(model.store.flag(FilmDiscovery.POPULAR))
+        ui.onNodeWithText("豆瓣热门电影").assertDoesNotExist()
+        val resolver=Net.lookup.provider
+        val route=InstrumentationRegistry.getArguments().getString("resolver").orEmpty()
+        try {
+            if (route.isNotBlank()) Net.lookup.configure(route)
+            ui.runOnIdle { model.store.put(FilmDiscovery.POPULAR,true) }
+            ui.waitUntil(8500) { ui.onAllNodesWithText("豆瓣热门电影").fetchSemanticsNodes().isNotEmpty() }
+            val list=runBlocking { model.discovery.popular() }
+            assertTrue(list.isNotEmpty())
+            ui.runOnIdle { model.privacy(true) }
+            ui.onNodeWithText("豆瓣热门电影").assertDoesNotExist()
+            ui.runOnIdle { model.privacy(false) }
+            ui.waitUntil(2500) { ui.onAllNodesWithText("豆瓣热门电影").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(before.getInt("search"),counters().getInt("search"))
+            val first=ui.onNodeWithText(list.first().title).assertHasClickAction()
+            report("Discovery item=${first.getUnclippedBoundsInRoot()} grid=${ui.onNodeWithTag("search-list").getUnclippedBoundsInRoot()}")
+            first.assertIsDisplayed()
+            ui.waitForIdle()
+            first.performTouchInput { click() }
+            ui.waitForIdle()
+            report("Discovery hit=${model.search.keyword==list.first().title} started=${model.search.started} total=${model.search.total} screen=${model.screen} calls=${counters().getInt("search")-before.getInt("search")}")
+            ready { search.keyword==list.first().title && !search.loading }
+            assertEquals(2,counters().getInt("search")-before.getInt("search"))
+            report("Discovery titles=${list.size} privateHidden=true optIn=true searches=2")
+        } finally {
+            Net.lookup.configure(resolver)
+            ui.runOnIdle { model.privacy(false); model.store.put(FilmDiscovery.POPULAR,null) }
+        }
+    }
+
+    @Test fun queryAndSelectExactSource() {
+        loadFilms()
+        val before = counters()
+        val begin = SystemClock.elapsedRealtime()
+        ui.onNode(hasText("搜索") or hasContentDescription("搜索")).performClick()
+        ready { screen == Screen.Search }
+        ui.onNodeWithContentDescription("片名、演员或导演").performTextInput("灯塔")
+        ui.onNodeWithContentDescription("片名、演员或导演").performImeAction()
+        ready { search.results.size >= 2 && !search.loading }
+        val found = counters()
+        assertEquals(2,found.getInt("search") - before.getInt("search"))
+        val searchMs = SystemClock.elapsedRealtime() - begin
+        ui.waitUntil(3500) {
+            ui.runOnUiThread {
+                val view=ui.activity.window.decorView
+                androidx.core.view.ViewCompat.getRootWindowInsets(view)
+                    ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == false
+            }
+        }
+        val direct = ui.onAllNodesWithTag("direct-sources").fetchSemanticsNodes().isNotEmpty()
+        val target = if (direct) {
+            ui.onNode(hasAnyAncestor(hasTestTag("direct-sources")) and hasText("星海片库")).assertIsDisplayed()
+            ui.onNode(hasAnyAncestor(hasTestTag("direct-sources")) and hasText("银幕精选"))
+        } else {
+            ui.onAllNodesWithText("2 个源")[0].performClick()
+            ui.onNode(hasAnyAncestor(hasTestTag("search-choices")) and hasText("银幕精选"))
+        }
+        val open = SystemClock.elapsedRealtime()
+        target.performClick()
+        ready { screen == Screen.Detail && detail?.loading == false }
+        assertEquals("local-1",model.catalog.find(model.detail!!.film.site)?.key)
+        assertEquals("海的尽头是灯塔",model.detail!!.film.name)
+        assertEquals(1,model.detail!!.alternatives.size)
+        val first = model.detail!!.alternatives.single()
+        assertEquals("local-0",model.catalog.find(first.site)?.key)
+        val sparseMs = SystemClock.elapsedRealtime() - open
+        val partial = counters()
+        assertEquals(found.getInt("search"),partial.getInt("search"))
+        assertEquals(1,partial.getInt("detail") - before.getInt("detail"))
+        val swap = SystemClock.elapsedRealtime()
+        ui.runOnIdle { model.open(first,swap = true) }
+        ready { detail?.loading == false && detail?.film?.site == first.site }
+        assertEquals(1,model.detail!!.alternatives.size)
+        assertEquals(36,model.detail!!.film.lines.first().episodes.size)
+        val completeMs = SystemClock.elapsedRealtime() - swap
+        val next = counters()
+        assertEquals(found.getInt("search"),next.getInt("search"))
+        assertEquals(partial.getInt("detail"),next.getInt("detail"))
+        report("Aggregate UI searchMs=$searchMs searches=2 sparseMs=$sparseMs detail=1 switchMs=$completeMs repeatSearch=0 switchRequests=0")
+        ui.runOnIdle { model.back() }
+        ready { screen == Screen.Search }
+        ui.onAllNodesWithText("星海片库").onFirst().performClick()
+        ready { searchScope==first.site && !search.loading && search.results.size==1 }
+        ui.onNodeWithText("全部站点").performClick()
+        ready { searchScope.isEmpty() && !search.loading && search.results.size==2 }
+        assertEquals(found.getInt("search"),counters().getInt("search"))
+        ui.onNodeWithContentDescription("片名、演员或导演").performClick().performImeAction()
+        ready { !search.loading && search.results.size==2 }
+        assertEquals(2,counters().getInt("search")-found.getInt("search"))
+        report("All -> one site -> all reused cached responses, explicit submit refreshed 2 sites")
+        ui.onNodeWithContentDescription("清空输入").performClick()
+        ready { query.isEmpty() && search.results.isEmpty() }
+        ui.onNodeWithText("最近搜索").assertIsDisplayed()
+    }
+    @Test fun aggregatedPagingOnlyFetchesRequestedPages() {
+        loadFilms()
+        val before = counters().getInt("search")
+        ui.runOnIdle { model.go(Screen.Search); model.searchFor("灯塔") }
+        ready { search.results.size == 2 && !search.loading && search.next.size == 2 }
+        ui.onNodeWithText("加载更多结果").assertIsDisplayed()
+        assertEquals(2,counters().getInt("search")-before)
+        ui.onNodeWithText("加载更多结果").performClick()
+        ready { search.results.size == 4 && !search.loading }
+        ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed()
+        assertEquals(4,counters().getInt("search")-before)
+        ui.onNodeWithText("加载更多结果").performClick()
+        ready { search.results.size == 6 && !search.loading && search.next.isEmpty() }
+        ui.onNodeWithText("加载更多结果").assertDoesNotExist()
+        assertEquals(6,counters().getInt("search")-before)
+        report("Aggregate pagination requests=2+2+2, no empty probe")
+        ui.runOnIdle { model.clearSearch() }
+    }
+
+    @Test fun playCompleteSourceWithoutNewLookup() {
+        loadFilms()
+        ui.runOnIdle {
+            model.store.put("decoder","soft")
+            model.searchFor("灯塔","")
+        }
+        ready { !search.loading && search.results.size==2 }
+        val before=counters()
+        try {
+            if (ui.onAllNodesWithTag("direct-sources").fetchSemanticsNodes().isNotEmpty()) {
+                ui.onNodeWithContentDescription("播放 · 星海片库").assertIsDisplayed().performClick()
+            } else {
+                ui.onNodeWithText("2 个源").performClick()
+                ui.onNode(hasAnyAncestor(hasTestTag("search-choices")) and hasText("星海片库")).performClick()
+                ready { screen==Screen.Detail && detail?.loading==false }
+                ui.runOnIdle { model.play(model.currentPlayback(0)) }
+            }
+            ready { screen==Screen.Player && playback?.film?.name=="海的尽头是灯塔" }
+            ui.waitUntil(14000) {
+                ui.runOnUiThread { PlaybackService.instance.value?.player?.let { it.currentPosition>1000 && it.isPlaying }==true }
+            }
+            val service = checkNotNull(PlaybackService.instance.value)
+            assertEquals("local-0",model.catalog.find(service.current!!.film.site)?.key)
+            assertEquals(36,service.current?.film?.lines?.first()?.episodes?.size)
+            assertEquals(before.getInt("search"),counters().getInt("search"))
+            assertEquals(before.getInt("detail"),counters().getInt("detail"))
+            report("Complete source decoded >1s with 36 episodes, 0 further searches, 0 detail calls")
+        } finally {
+            ui.runOnIdle { PlaybackService.instance.value?.end(); model.go(Screen.Home) }
+        }
+    }
+
+    @Test fun filterAndPagePrivateResults() {
+        loadFilms()
+        val before=counters().getInt("search")
+        val history=model.store.string("searches")
+        try {
+            ui.runOnIdle { model.privacy(true); model.searchFor("灯塔","") }
+            ready { search.results.size==2 && !search.loading }
+            val site=model.catalog.sites().first { it.key=="local-1" }.hash
+            ui.runOnIdle { model.searchFor("灯塔",site) }
+            ready { search.results.size==1 && !search.loading }
+            assertEquals(site,model.search.results.single().site)
+            ui.runOnIdle { model.open(model.search.results.single()) }
+            ready { screen==Screen.Detail && detail?.loading==false }
+            assertEquals(1,model.detail?.alternatives?.size)
+            ui.runOnIdle { model.back(); model.searchFor("灯塔",site,append=true) }
+            ready { !search.loading && search.results.size==2 }
+            ui.runOnIdle { model.searchFor("灯塔","") }
+            ready { !search.loading && search.results.size==3 }
+            assertEquals(3,model.search.next[site])
+            assertEquals(3,counters().getInt("search")-before)
+            ui.runOnIdle { model.searchFor("灯塔","",append=true) }
+            ready { !search.loading && search.results.size==5 }
+            assertEquals(5,model.search.results.distinctBy { it.identity }.size)
+            assertEquals(5,counters().getInt("search")-before)
+            ui.runOnIdle { model.go(Screen.Home) }
+            assertTrue(model.query.isEmpty() && model.search.results.isEmpty() && model.searchScope.isEmpty())
+            ui.runOnIdle { model.searchFor("灯塔","") }
+            ready { search.results.size==2 && !search.loading }
+            assertEquals(7,counters().getInt("search")-before)
+            ui.runOnIdle { model.back() }
+            assertTrue(model.query.isEmpty() && model.search.results.isEmpty())
+            assertEquals(history,model.store.string("searches"))
+            report("Private scope changes and alternate retained, distinct pages 2+1+2, reopen +2, no in-memory or saved history")
+        } finally { ui.runOnIdle { model.privacy(false) } }
+    }
+
+    @Test fun privateSearchHasNoPriorHistory() {
+        val word = "不应显示的历史"
+        val original = model.store.string("searches")
+        try {
+            ui.runOnIdle {
+                model.clearSearch()
+                model.store.put("searches",org.json.JSONArray().put(word))
+                model.store.put("private",true)
+                model.go(Screen.Search)
+            }
+            ready { screen == Screen.Search }
+            ui.onNodeWithTag("search-list").assertExists()
+            ui.onNodeWithText(word).assertDoesNotExist()
+            ui.onNodeWithText("最近搜索").assertDoesNotExist()
+            ui.runOnIdle { model.store.put("private",false) }
+            ui.waitUntil(5000) { ui.onAllNodesWithText(word).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText(word).assertIsDisplayed()
+        } finally {
+            ui.runOnIdle {
+                model.store.put("searches",original.takeIf { it.isNotBlank() })
+                model.store.put("private",false)
+            }
+        }
+    }
+
+    @Test fun t4PlaybackAndLateResults() {
+        val origin = "http://10.0.2.2:41792"
+        ui.runOnIdle {
+            model.store.put("decoder","soft")
+            model.importSource(live,"""{"sites":[
+                {"key":"http4","name":"剧场","type":4,"api":"$origin/type4?seed=value","ext":"站点 4 + /"},
+                {"key":"fallback","type":1,"api":"$origin/foreign"},
+                {"key":"prefix","type":1,"api":"$origin/foreign","playUrl":"json:$origin/playprefix?vid="}
+            ]}""")
+        }
+        ready { selected?.key == "http4" && page.current.films.size == 1 && !page.loading }
+        val catalog = model.catalog
+        val initial = counters()
+        val sites = catalog.sites().associateBy { it.key }
+        val film = runBlocking {
+            val t4 = sites.getValue("http4")
+            val page = catalog.query(t4,CatalogRequest("category","1",1,mapOf("year" to "2026")))
+            assertEquals("电影",page.categories.single().name)
+            val third = catalog.query(sites.getValue("fallback"),CatalogRequest("detail","3")).films.single()
+            assertEquals("3",third.id)
+            assertEquals(2,counters().getInt("wrong") - initial.getInt("wrong"))
+            val prefix = sites.getValue("prefix")
+            val resolved = catalog.preparePlayback(Playback(singleFilm("标识","标识 &+址",prefix.hash)))
+            assertTrue(resolved.episode.url.endsWith("/prefix/cinema.mp4"))
+            page.films.single()
+        }
+        assertEquals(2,film.lines.single().episodes.size)
+        ui.runOnIdle { model.open(film) }
+        ready { detail?.loading == false && detail?.film?.id == "T4-1" }
+        ui.runOnIdle { model.play(model.currentPlayback(0)) }
+        ui.waitUntil(5000) { counters().getInt("play") > initial.getInt("play") }
+        ui.runOnIdle { model.play(model.currentPlayback(1)) }
+        ready { screen == Screen.Player && playback?.index == 1 && playback?.stream?.contains("t42") == true }
+        assertFalse(model.playback!!.headers.keys.any { it.equals("Cookie",true) })
+        assertEquals("Cinema test",model.playback!!.headers["User-Agent"])
+        ui.waitUntil(12000) {
+            var played = false
+            ui.runOnUiThread { played = PlaybackService.instance.value?.player?.currentPosition?.let { it > 1200 } == true }
+            played
+        }
+        val engine = checkNotNull(PlaybackService.instance.value)
+        val previous=ui.runOnIdle {
+            val item=checkNotNull(engine.current)
+            assertEquals(1,item.index)
+            assertEquals(listOf("高清原画","节省流量"),item.streams.map { it.name })
+            engine.player.pause()
+            engine.player.setPlaybackSpeed(1.5f)
+            item to engine.player.currentPosition
+        }
+        val beforeSwitch=counters().getInt("play")
+        ui.onNode(hasText("画质") or hasContentDescription("清晰度与音轨") or hasContentDescription("画质")).performScrollTo().performClick()
+        ui.onNodeWithText("节省流量").performScrollTo().performClick()
+        ui.waitUntil(12_000) {
+            ui.runOnUiThread {
+                engine.current?.episode?.url?.endsWith("/t42/v240.m3u8")==true && engine.player.playbackState==androidx.media3.common.Player.STATE_READY
+            }
+        }
+        ui.runOnIdle {
+            assertFalse(engine.player.playWhenReady)
+            assertEquals(1.5f,engine.player.playbackParameters.speed,.01f)
+            assertTrue(kotlin.math.abs(engine.player.currentPosition-previous.second)<1500)
+            engine.changeStream(previous.first,previous.first.streams.first())
+            assertTrue(engine.current?.episode?.url?.endsWith("/t42/v240.m3u8")==true)
+            engine.player.play()
+        }
+        ui.waitUntil(12000) { ui.runOnUiThread { engine.player.currentPosition>previous.second+750 && engine.player.isPlaying } }
+        assertEquals(beforeSwitch,counters().getInt("play"))
+        ui.runOnIdle {
+            assertEquals(1,engine.current?.index)
+            assertTrue(engine.advance(-1))
+        }
+        ready { engine.current?.index == 0 && engine.current?.episode?.url?.contains("t41") == true }
+        ui.waitUntil(10000) {
+            var progressed = false
+            ui.runOnUiThread { progressed = engine.player.currentPosition > 600 && engine.player.isPlaying }
+            progressed
+        }
+        assertEquals(3,counters().getInt("play") - initial.getInt("play"))
+        assertTrue(engine.current?.streams?.isEmpty()==true)
+        report("T4 typed ext/filter and prefix, paused quality switch, no duplicate lookup, EXO played 2 then 1")
+        ui.runOnIdle { engine.end(); model.back() }
+    }
+
+    @Test fun slowBrokenAndEmptySitesAreNotFirstLaunch() {
+        loadFilms()
+        fun switch(key: Int) = ui.runOnIdle { model.select(model.catalog.sites().single { it.key == "local-$key" }) }
+        switch(2)
+        ready { page.loading }
+        ui.onNodeWithTag("vod-empty").assertDoesNotExist()
+        switch(1)
+        ready { selected?.key == "local-1" && !page.loading && page.current.films.isNotEmpty() }
+        val expected = model.selected!!.hash
+        val afterOld = android.os.SystemClock.elapsedRealtime() + 3650
+        ui.waitUntil(timeoutMillis = 6500) { android.os.SystemClock.elapsedRealtime() >= afterOld }
+        assertTrue(model.page.current.films.all { it.site == expected })
+        switch(3)
+        ready { !page.loading && page.current.films.isEmpty() && page.problem.isBlank() }
+        ui.onNodeWithText("这个分类暂时没有影片").assertIsDisplayed()
+        ui.onNodeWithTag("vod-empty").assertDoesNotExist()
+        switch(4)
+        ready { !page.loading && page.problem.isNotBlank() }
+        ui.onNodeWithText("重试").assertIsDisplayed()
+        ui.onNodeWithText("切换站点").assertIsDisplayed()
+        switch(5)
+        ready { page.current.films.isNotEmpty() && !page.loading }
+        ui.onNodeWithTag("vod-featured").assertIsDisplayed()
+        assertTrue(model.page.current.films.all { it.picture.isEmpty() })
+        removeFixtures()
+        ready { selected == null }
+        ui.onNodeWithTag("vod-empty").assertIsDisplayed()
+    }
+    @Test fun sharedCloudLinkNeverImportsOrStartsWithoutConsent() {
+        val raw = "分享文件：https://pan.quark.cn/s/fixture 提取码：z9d2"
+        ui.runOnIdle { model.pendingShare = raw }
+        ready { pendingShare.isEmpty() && shareInput == raw }
+        ui.onNodeWithText("夸克网盘分享").assertIsDisplayed()
+        ui.onNodeWithText("查看分享文件").assertHasClickAction()
+        ui.onNodeWithText("导入分享的仓库").assertDoesNotExist()
+        ui.runOnIdle { model.shareInput = null; model.go(Screen.Cloud) }
+        ready { screen == Screen.Cloud }
+        ui.onNodeWithText("打开网盘分享").assertIsDisplayed().performClick()
+        ready { shareInput == "" }
+        ui.onNode(hasSetTextAction()).performTextInput("https://pan.baidu.com/s/1demo")
+        ready { shareInput != null }
+        ui.onNodeWithText("连接百度网盘").assertHasClickAction()
+        ui.runOnIdle {
+            model.shareInput = null
+            model.go(Screen.Home)
+            model.play(Playback(singleFilm("本地验收","https://drive.uc.cn/s/fixture","direct")))
+        }
+        ready { shareInput?.contains("drive.uc.cn") == true }
+        ui.onNodeWithText("UC 网盘分享").assertIsDisplayed()
+        assertTrue(model.catalog.entries.value.isEmpty())
+        assertNull(PlaybackService.instance.value?.current)
+        ui.runOnIdle { model.shareInput = null }
+        report("Cloud entry: system, cloud page and film all require confirmation, no import or playback")
+    }
+
+    @Test fun liveOnlyDoesNotEraseVideoCatalog() {
+        loadLive()
+        ui.onNodeWithTag("vod-live-only").assertIsDisplayed()
+        ui.onNodeWithText("前往直播").assertHasClickAction()
+        ui.onNodeWithText("添加点播").assertHasClickAction().performClick()
+        ready { screen == Screen.Sources }
+        ui.runOnIdle { model.back() }
+        ready { screen == Screen.Home }
+        loadFilms()
+        loadLive()
+        assertEquals("local-0",model.selected?.key)
+        assertTrue(model.page.current.films.isNotEmpty())
+        ui.onNodeWithTag("vod-featured").assertIsDisplayed()
+        ui.onNodeWithTag("vod-empty").assertDoesNotExist()
+    }
+}

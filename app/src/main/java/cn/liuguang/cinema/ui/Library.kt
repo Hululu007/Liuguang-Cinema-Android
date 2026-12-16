@@ -1,0 +1,380 @@
+package cn.liuguang.cinema.ui
+
+import android.net.Uri
+import androidx.core.net.toUri
+import androidx.activity.compose.BackHandler
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.platform.LocalDensity
+import kotlinx.coroutines.flow.drop
+import java.time.*
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.ui.*
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+import cn.liuguang.cinema.*
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.player.*
+import kotlinx.coroutines.*
+import org.json.JSONArray
+
+private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
+    item(key = key, span = { GridItemSpan(maxLineSpan) }) { content() }
+
+@Composable fun Library(model: CinemaModel,screen: Screen = model.screen) {
+    val context = LocalContext.current
+    val store = model.store
+    val resolver = context.contentResolver
+    val layout = LocalLayout.current
+    val revision by store.revision.collectAsState()
+    val service by PlaybackService.instance.collectAsState()
+    val scope = rememberCoroutineScope()
+    val tab = when (screen) { Screen.Music -> 3; Screen.Local -> 2; else -> model.libraryTab }
+    val tabs = listOf("历史", "收藏", "本地", "音乐", "在线服务")
+    val phone = screen == Screen.Library && !layout.rail
+    val key = if (tab == 0) "history" else "favorites"
+    var term by rememberSaveable { mutableStateOf("") }
+    var searching by rememberSaveable { mutableStateOf(false) }
+    var removing by remember { mutableStateOf<Film?>(null) }
+    var managing by remember(tab) { mutableStateOf(false) }
+    var chosen by remember(tab) { mutableStateOf(emptySet<String>()) }
+    var clear by remember(tab) { mutableStateOf(false) }
+    fun exitBatch() { managing = false; chosen = emptySet() }
+    fun choose(film: Film) {
+        managing = true
+        chosen = if (film.identity in chosen) chosen - film.identity else chosen + film.identity
+    }
+    var folder by remember { mutableStateOf("") }
+    var selected by rememberSaveable { mutableStateOf("") }
+    var busy by remember { mutableStateOf<Job?>(null) }
+    var sort by rememberSaveable { mutableIntStateOf(0) }
+    var filter by rememberSaveable { mutableIntStateOf(0) }
+    var localRev by remember { mutableLongStateOf(0) }
+    val folders = remember(localRev) { store.array("folders").strings() }
+    val singleIds = remember(localRev) { store.bookmarked("files").map { it.id }.toSet() }
+    val progress = remember(revision) { store.json("progress") }
+    val counts = remember(revision) { store.array("history").length() to store.array("favorites").length() }
+    val privateMode = remember(revision) { store.flag("private") }
+    val local = remember(localRev, selected) {
+        val files = store.bookmarked("files").takeIf { selected.isBlank() }.orEmpty()
+        val others = folders.filter { selected.isEmpty() || selected == it }.flatMap { store.bookmarked("folder." + it.sha256()) }
+        (files + others).distinctBy { it.identity }
+    }
+    val data = remember(revision, local, tab, filter) { when (tab) {
+        0, 1 -> store.bookmarked(key)
+        2 -> local.filter { filter == 0 || if (filter == 1) it.remark in setOf("视频","光盘镜像") else it.remark=="音乐" }
+        3 -> local.filter { it.remark == "音乐" }
+        else -> emptyList()
+    } }
+    val items = remember(data, term, sort) {
+        val matched = data.filter { it.name.contains(term, true) || it.actor.contains(term, true) }
+        when (sort) { 1 -> matched.sortedBy { it.name.lowercase() }; 2 -> matched.reversed(); else -> matched }
+    }
+    fun action(block: suspend () -> Unit) {
+        busy?.cancel()
+        busy = scope.launch {
+            try { block() } catch (ex: Exception) {
+                if (ex is CancellationException) throw ex
+                model.alert(ex.forUser())
+            } finally { if (isActive) busy = null }
+        }
+    }
+    fun scan(uri: Uri, add: Boolean) = action {
+        if (add && !LocalFiles.remember(resolver, uri)) throw UserProblem("请从系统文件选择器授权文件夹")
+        try {
+            val files = LocalFiles.scan(resolver, uri)
+            currentCoroutineContext().ensureActive()
+            val id = uri.toString()
+            LocalFiles.retain(store, "folder." + id.sha256(), files)
+            store.put("folders", JSONArray((listOf(id) + store.array("folders").strings()).distinct()))
+            localRev++
+            selected = id
+            model.alert("已索引 ${files.size} 个媒体文件")
+        } catch (ex: Exception) {
+            if (add && uri.toString() !in folders) LocalFiles.forget(resolver, uri.toString())
+            throw ex
+        }
+    }
+    fun addFiles(uris: List<Uri>) {
+        if (uris.isNotEmpty()) action {
+            val files = LocalFiles.selected(resolver, uris)
+            if (files.isEmpty()) throw UserProblem("所选文件中没有可识别的媒体")
+            val retained = withContext(Dispatchers.IO) {
+                files.map { it.id.toUri() }.distinct().filter { LocalFiles.remember(resolver,it) }.map { it.toString() }.toSet()
+            }
+            val permanent = files.filter { it.id in retained }
+            LocalFiles.retain(store, "files", permanent + store.bookmarked("files"))
+            localRev++
+            selected = ""
+            if (files.size == 1) {
+                if (permanent.isEmpty()) model.alert("本次授权只可临时播放")
+                model.open(files.first())
+            } else model.alert("已加入 ${permanent.size} 项" + if (permanent.size < files.size) "，另有 ${files.size-permanent.size} 项未获长期授权" else "")
+        }
+    }
+    val picker = rememberLauncherForActivityResult(ReadMedia(),{ addFiles(it) })
+    val album = rememberLauncherForActivityResult(ActivityResultContracts.PickMultipleVisualMedia(24)) { selected ->
+        addFiles(selected.mapNotNull { it.providerItem() }.distinct().take(24))
+    }
+    val tree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> uri.providerItem()?.let { scan(it,true) } }
+    fun pickVideos() {
+        runCatching { album.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
+            .onFailure { runCatching { picker.launch(arrayOf("video/*")) }.onFailure { model.alert("设备没有可用的视频选择器") } }
+    }
+    fun pickFiles() {
+        runCatching { picker.launch(arrayOf("video/*","audio/*","application/ogg","application/x-iso9660-image","application/x-iso-image","application/octet-stream")) }.onFailure { model.alert("设备没有提供文件选择器") }
+    }
+    fun pickFolder() {
+        runCatching { tree.launch(null) }.onFailure { model.alert("设备没有提供目录选择器") }
+    }
+    fun switch(index: Int) {
+        model.libraryTab = index
+        term = ""; searching = false; sort = 0
+        exitBatch()
+    }
+    val state = key(tab,term,selected,filter,sort) { rememberLazyGridState() }
+    LaunchedEffect(state) {
+        snapshotFlow { model.reselect }.drop(1).collect {
+            if (screen == Screen.Library) {
+                if (layout.reduce) state.scrollToItem(0) else state.animateScrollToItem(0)
+            }
+        }
+    }
+    BackHandler(searching || managing) {
+        if (managing) exitBatch() else { searching = false; term = "" }
+    }
+    val narrow = LocalDensity.current.fontScale >= 1.15f || layout.width < 345.dp
+    val dates = remember(items,sort,tab,progress) {
+        if (tab != 0 || sort == 1) emptyList() else {
+            val zone = ZoneId.systemDefault()
+            val today = LocalDate.now(zone)
+            items.map { dateGroup(progress.optJSONObject(it.identity)?.optLong("updated") ?: 0L,today,zone) }
+        }
+    }
+    Column(Modifier.fillMaxSize()) {
+        if (phone && !searching && !managing) {
+            RoomCover("archive","媒体库",if (privateMode) "无痕观看中" else if (counts.first == 0 && counts.second == 0) "观看记录和收藏会保存在这里" else
+                "${counts.first} 条记录  ·  ${counts.second} 部收藏",compact = items.isNotEmpty() || tab != 0,tools = {
+                LensButton(Icons.Outlined.Search,"查找媒体") { searching = true }
+                LensButton(Icons.Outlined.Download,"下载管理") { model.go(Screen.Downloads) }
+                LensButton(Icons.Outlined.AddLink,"打开链接或磁力") { model.promptStream = true }
+            })
+        } else if (managing) {
+            if (phone) Box(Modifier.fillMaxWidth().background(ink).windowInsetsTopHeight(WindowInsets.statusBars))
+            Box {
+                Row(Modifier.fillMaxWidth().padding(horizontal = layout.edge),verticalAlignment = Alignment.CenterVertically) {
+                    Tool(Icons.Outlined.Close,"退出管理") { exitBatch() }
+                    Text("已选 ${chosen.size}",Modifier.weight(1f),style = typography.titleMedium)
+                    val all = items.isNotEmpty() && items.all { it.identity in chosen }
+                    TextButton({ chosen = if (all) emptySet() else items.map { it.identity }.toSet() }) { Text(if (all) "取消全选" else "全选") }
+                    IconButton({ clear = true },enabled = chosen.isNotEmpty()) { Icon(Icons.Outlined.DeleteOutline,"移除所选",tint = palette.error) }
+                }
+            }
+        } else if (phone) {
+            LensBar("查找媒体",{ searching = false; term = "" })
+        } else Head(if (screen == Screen.Library) "媒体库" else screen.title,
+            if (screen == Screen.Library) null else ({ model.back() })) {
+            Tool(Icons.Outlined.Search, "查找媒体") { searching = !searching; term = "" }
+            Tool(Icons.Outlined.Download, "下载管理") { model.go(Screen.Downloads) }
+            Tool(Icons.Outlined.AddLink, "打开链接或磁力") { model.promptStream = true }
+        }
+        if (!managing && screen == Screen.Library) {
+            if (phone) CategoryStrip(tabs,tab,onSelect = { switch(it) })
+            else Box(Modifier.padding(horizontal = layout.edge)) { Tags(tabs,tab,{ switch(it) }) }
+        }
+        if (searching && !managing) Field("搜索标题或演员", term, Modifier.padding(horizontal = layout.edge), limit = 100) { term = it }
+        LazyVerticalGrid(if (phone && tab == 3) GridCells.Fixed(1) else if (phone && tab == 1) GridCells.Fixed(if (narrow) 2 else 3) else
+            GridCells.Adaptive(if (tab in 2..3) layout.minPoster * 1.3f else layout.minPoster),
+            modifier = Modifier.weight(1f), state = state,
+            contentPadding = PaddingValues(layout.edge,12.dp,layout.edge,if (screen == Screen.Library) phoneDockClearance else 16.dp),
+            horizontalArrangement = Arrangement.spacedBy(layout.gap), verticalArrangement = Arrangement.spacedBy(layout.gap)) {
+            if (!managing) service?.current?.takeUnless { it.audio && !layout.tv && screen == Screen.Library }?.let { playing ->
+                row("playing") {
+                    Panel { Entry(playing.title, if (service?.playing == true) "正在播放" else "继续播放", Icons.Outlined.GraphicEq) { model.play(playing) } }
+                }
+            }
+            if (tab == 4) {
+                row("services") { MediaServices(model) }
+            } else {
+                if (tab in 2..3) {
+                    row("buttons") {
+                        Buttons {
+                            if (tab == 2 && !layout.tv) Action("相册视频",Icons.Outlined.VideoLibrary,true) { pickVideos() }
+                            Action("选择文件", Icons.Outlined.FileOpen, tab == 3 || layout.tv) { pickFiles() }
+                            Action("添加文件夹", Icons.Outlined.CreateNewFolder) { pickFolder() }
+                            Action("媒体链接", Icons.Outlined.Link) { model.promptStream = true }
+                        }
+                    }
+                    if (busy != null) row("progress") {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            LinearProgressIndicator(Modifier.weight(1f))
+                            TextButton({ busy?.cancel(); busy = null }) { Text("取消") }
+                        }
+                    }
+                    if (folders.isNotEmpty()) row("folders") {
+                        Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                            Tags(listOf("所有文件") + folders.map { it.toUri().lastPathSegment?.substringAfterLast('/')?.substringAfterLast(':') ?: "已授权" },
+                                folders.indexOf(selected) + 1) { selected = folders.getOrNull(it - 1).orEmpty() }
+                            if (selected.isNotEmpty()) Buttons {
+                                Action("重新扫描", Icons.Outlined.Refresh, enabled = busy == null) { scan(selected.toUri(), false) }
+                                Action("移除目录", Icons.Outlined.FolderOff, enabled = busy == null) { folder = selected }
+                            }
+                        }
+                    }
+                    if (tab == 2) row("kind") { Tags(listOf("全部", "视频", "音乐"), filter) { filter = it } }
+                }
+                if (tab == 3 && items.isNotEmpty()) row("playMusic") {
+                    Buttons {
+                        Action("播放全部", Icons.Outlined.PlayArrow,true) { model.playMusic(items,items.first()) }
+                        if (items.size > 1) Action("随机播放",Icons.Outlined.Shuffle) { model.playMusic(items,items.random(),true) }
+                    }
+                }
+                if (items.isNotEmpty() && !managing) row("count") {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(when(tab) {
+                            0 -> "观看记录"
+                            1 -> "我的收藏"
+                            else -> "${items.size} 项"
+                        }, Modifier.weight(1f), style = typography.titleMedium,fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                        TextButton({ sort = (sort + 1) % 3 }) { Text(listOf("默认顺序", "按名称", "倒序")[sort]) }
+                        if (tab in 0..1) TextButton({ managing = true }) { Text("管理") }
+                    }
+                }
+                if (items.isEmpty() && busy == null) row("empty") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        when {
+                            term.isNotBlank() -> Hint("没有符合条件的媒体。", "清空搜索") { term = "" }
+                            tab == 0 -> MediaGateways(model,{ pickFiles() },{ pickFolder() })
+                            tab == 1 -> Hint("在详情页点收藏图标，影片就会出现在这里。", "去点播") { model.go(Screen.Home) }
+                            else -> Hint("选择视频、音乐或一个媒体文件夹。扫描只读取授权的目录，也会识别同名封面、字幕和歌词。")
+                        }
+                    }
+                }
+                if (tab == 0) {
+                    items.forEachIndexed { index, film ->
+                        val day = dates.getOrNull(index)
+                        if (day != null && day != dates.getOrNull(index-1)) row("day.$index") {
+                            Text(day,style = typography.labelLarge,color = palette.onSurfaceVariant)
+                        }
+                        row(film.identity) {
+                            val resume = Resume.read(progress.optJSONObject(film.identity))
+                            HistoryRow(model,film,resume,managing,film.identity in chosen,{ choose(film) },{ removing = film })
+                        }
+                    }
+                } else items(items, key = { it.identity }) { film ->
+                    val resume = Resume.read(progress.optJSONObject(film.identity))
+                    if (tab == 3 && phone) {
+                        RoomEntry(film.name,film.actor.ifBlank { "本地音乐" }, Icons.Outlined.MusicNote, palette.primary) {
+                            model.playMusic(items,film)
+                        }
+                    } else if (tab == 1 && !managing && phone) {
+                        Column {
+                            CatalogPoster(model,film)
+                            val site = model.catalog.find(film.site)?.name.orEmpty()
+                            if (site.isNotBlank()) Text(site,style = typography.bodySmall,color = palette.onSurfaceVariant,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                        }
+                    } else Column {
+                        Poster(film, wide = tab == 2, progress = resume.progress,
+                            site = model.catalog.find(film.site)?.name.orEmpty()) { if (managing) choose(film) else if (tab == 3 || tab == 2 && film.remark == "音乐") model.playMusic(items,film) else model.open(film) }
+                        if (managing) Checkbox(film.identity in chosen,{ choose(film) })
+                        else Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text(if (resume.finished) "已看完" else if (resume.position > 0) formatTime(resume.position) else film.subtitle,
+                                Modifier.weight(1f), style = typography.labelMedium, color = palette.onSurfaceVariant, maxLines = 1)
+                            if (tab in 0..1 || selected.isEmpty() && film.id in singleIds)
+                                Tool(Icons.Outlined.RemoveCircleOutline, "从列表移除") { removing = film }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (clear) Confirm("移除 ${chosen.size} 条${tabs[tab]}？", if (tab == 0) "所选影片的各集续播进度也会清除。原文件保留。" else "原文件和观看进度会保留。", "移除", { clear = false }) {
+        store.removeBookmarks(key,chosen)
+        clear = false
+        exitBatch()
+    }
+    removing?.let { film ->
+        Confirm("从列表移除？", "${film.name} · 保留原文件" + if (tab == 0) "，同时清除各集进度" else "", "移除", { removing = null }) {
+            if (tab in 0..1) {
+                store.removeBookmarks(key,setOf(film.identity))
+            } else {
+                LocalFiles.retain(store, "files", store.bookmarked("files").filterNot { it.id == film.id })
+                LocalFiles.forget(resolver, film.id)
+                localRev++
+            }
+            removing = null
+        }
+    }
+    if (folder.isNotBlank()) Confirm("移除文件夹？", "将清除这个目录的索引并撤销读取权限。原文件会保留。", "移除", { folder = "" }) {
+        LocalFiles.forget(resolver, folder)
+        store.put("folders", JSONArray(folders.filterNot { it == folder }))
+        store.put("folder." + folder.sha256(), null)
+        folder = ""; selected = ""; localRev++
+    }
+}
+
+@Composable internal fun MediaServices(model: CinemaModel) {
+    Panel {
+        RoomEntry("哔哩哔哩","收藏夹、追番、追剧",Icons.Outlined.SmartDisplay,palette.tertiary) { model.go(Screen.Bili) }
+        RoomEntry("云盘","账号与个人文件",Icons.Outlined.Cloud,LocalPositive.current) { model.go(Screen.Cloud) }
+        RoomEntry("媒体服务器","WebDAV、Jellyfin 和 Emby",Icons.Outlined.Dns,palette.secondary) { model.go(Screen.Server) }
+        RoomEntry("下载管理","下载进度与离线内容",Icons.Outlined.Download,palette.secondary) { model.go(Screen.Downloads) }
+        RoomEntry("投屏","在另一块屏幕上继续播放",Icons.Outlined.Cast,palette.tertiary,true) { model.go(Screen.Cast) }
+    }
+}
+
+@Composable fun OpenStream(model: CinemaModel, initial: String = "") {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var address by remember { mutableStateOf(initial) }
+    var title by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var job by remember { mutableStateOf<Job?>(null) }
+    val raw = address.trim()
+    val magnet = raw.startsWith("magnet:", true)
+    val share = remember(raw) { CloudShare.parse(raw) }
+    val valid = raw.web() || raw.startsWith("rtsp://") || magnet || share != null
+    fun close() { job?.cancel(); model.promptStream = false; model.pendingShare = "" }
+    Form(if (magnet) "确认连接节点" else "打开媒体链接", { close() }) {
+        val network = !LocalNetwork.address(raw) || localAccess("播放家庭网络中的媒体需要本地网络权限。")
+        Field("媒体、网盘分享或 magnet 链接", address, limit = 8192,paste = true) { address = it; error = "" }
+        if (magnet) Text("只播放有权使用的内容。节点会看到本机网络地址，播放会消耗流量并上传已有分片。默认选择最大的媒体，结束后清理缓存。", style = typography.bodyMedium)
+        else if (share != null) Hint("已识别${share.provider.label}分享，确认后可选择文件")
+        else Field("片名（选填）", title, limit = 100) { title = it }
+        if (error.isNotBlank()) Text(error, color = palette.error)
+        if (job != null) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text("正在获取元数据，最长等待 80 秒。")
+            Action("取消连接") { close() }
+        } else Action(if (magnet) "同意并连接" else if (share != null) "打开分享" else "开始播放", Icons.Outlined.PlayArrow, true, valid && network) {
+            if (share != null) { close(); model.shareInput = raw }
+            else if (magnet) job = scope.launch {
+                try {
+                    val result = MagnetStream.open(context, raw)
+                    ensureActive()
+                    model.play(result)
+                    model.promptStream = false
+                    model.pendingShare = ""
+                } catch (ex: Exception) { if (ex !is CancellationException) error = ex.forUser() }
+                finally { job = null }
+            }
+            else {
+                val private = raw.contains('?') || raw.contains('#') || !raw.web()
+                val film = singleFilm(title.ifBlank { raw.label() }, raw, if (private) "ephemeral:direct" else "direct")
+                close()
+                val audio = raw.substringBefore('?').substringAfterLast('.').lowercase() in setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "wav")
+                model.play(Playback(film.copy(remark = if (audio) "音乐" else "视频"), audio = audio))
+            }
+        }
+    }
+}

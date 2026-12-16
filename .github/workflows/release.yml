@@ -1,0 +1,73 @@
+name: Android build and release checks
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  draft:
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check that this release has an empty stable draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^v[1-9][0-9]*\.[0-9]+(\.[0-9]+)?$ ]]
+          gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json isDraft,isPrerelease,assets |
+            jq -e '.isDraft and (.isPrerelease | not) and (.assets | length == 0)'
+
+  android:
+    needs: draft
+    if: always() && (needs.draft.result == 'success' || needs.draft.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout release source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - name: Setup OpenJDK
+        uses: actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install platform and verify Gradle
+        run: |
+          set -euo pipefail
+          echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
+      - name: Verify public font, licence and paste widget
+        shell: pwsh
+        run: |
+          ./scripts/Get-MiSans.ps1
+          ./scripts/Get-SecurityPasteView.ps1
+      - name: Unit tests, lint and compilation
+        run: ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleDebugAndroidTest :app:assembleRelease
+      - name: Check application, launchers and native libraries
+        shell: pwsh
+        run: |
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v3.0' }
+          $apk = 'app/build/outputs/apk/release/app-release-unsigned.apk'
+          ./scripts/Test-ReleaseApk.ps1 -Apk $apk -Tag $tag
+          New-Item -ItemType Directory -Path build/verified -Force | Out-Null
+          Copy-Item -LiteralPath $apk -Destination build/verified
+          $hash = (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash
+          "$hash  app-release-unsigned.apk" | Set-Content build/verified/app-release-unsigned.apk.sha256 -Encoding ascii
+          "$env:GITHUB_SHA" | Set-Content build/verified/commit.txt -Encoding ascii
+      - name: Archive verified unsigned APK for offline signing
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: Android-verified-${{ github.sha }}
+          path: build/verified/*
+          retention-days: 3
+          if-no-files-found: error
+          compression-level: 0

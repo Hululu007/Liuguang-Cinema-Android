@@ -1,0 +1,151 @@
+package cn.liuguang.cinema.data
+
+import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.AtomicFile
+import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.MutableStateFlow
+import org.json.JSONArray
+import org.json.JSONObject
+
+/** The cache is read synchronously after initialization. A single writer serializes durable updates. */
+class Vault(context: Context) {
+    private val directory = File(context.noBackupFilesDir, "vault").apply { mkdirs() }
+    private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private data class Write(val name: String, val value: String, val barrier: CompletableDeferred<Unit>? = null)
+    private val requests = Channel<Write>(Channel.UNLIMITED)
+    val syncChanges = MutableStateFlow(0L)
+    val syncedPreferences = MutableStateFlow(0L)
+    private val memory = mutableMapOf<String, String>()
+    val errors = MutableStateFlow("")
+    val revision = MutableStateFlow(0L)
+    private val key: SecretKey by lazy {
+        val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
+        (store.getKey("liuguang.v1", null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
+            init(KeyGenParameterSpec.Builder("liuguang.v1", KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT)
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM).setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256).build())
+        }.generateKey()
+    }
+    init {
+        io.launch {
+            val failed = mutableSetOf<String>()
+            for ((name, value, barrier) in requests) {
+                if (barrier != null) {
+                    if (failed.isEmpty()) barrier.complete(Unit)
+                    else barrier.completeExceptionally(UserProblem("无法保存本机数据，请在重试前检查存储空间与设备密钥"))
+                    continue
+                }
+                try { save(name, value); failed -= name }
+                catch (_: Exception) {
+                    failed += name
+                    errors.value = "无法保存本机数据，请检查存储空间与设备密钥"
+                }
+            }
+        }
+    }
+    suspend fun flush() {
+        val result = CompletableDeferred<Unit>()
+        requests.send(Write("", "", result))
+        result.await()
+    }
+    private fun file(name: String) = AtomicFile(File(directory, name.sha256()))
+    private fun read(name: String): String {
+        val bytes = try { file(name).readFully() } catch (_: java.io.FileNotFoundException) { return "" }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        cipher.updateAAD(name.toByteArray())
+        return String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+    }
+    private fun save(name: String, value: String) {
+        val file = file(name)
+        if (value.isEmpty()) { file.delete(); return }
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, key)
+        cipher.updateAAD(name.toByteArray())
+        val bytes = cipher.doFinal(value.toByteArray())
+        val stream = file.startWrite()
+        try {
+            stream.write(cipher.iv)
+            stream.write(bytes)
+            file.finishWrite(stream)
+        } catch (ex: Exception) { file.failWrite(stream); throw ex }
+    }
+
+    @Synchronized fun string(name: String, fallback: String = ""): String = memory.getOrPut(name) {
+        try { read(name) } catch (_: Exception) { errors.value = "无法读取本机加密数据，请核对系统密钥"; "" }
+    }.ifEmpty { fallback }
+    @Synchronized fun put(name: String, value: Any?) {
+        val text = value?.toString().orEmpty()
+        if (name in preferences && string(name) != text) {
+            stage(name, text)
+            stage("link.at." + name, System.currentTimeMillis().toString())
+            syncChanges.value++
+        } else {
+            stage(name,text)
+            if (name in setOf("history","favorites","repos")) syncChanges.value++
+        }
+    }
+    @Synchronized internal fun stage(name: String, text: String) {
+        memory[name] = text
+        check(requests.trySend(Write(name,text)).isSuccess)
+        revision.value++
+    }
+    companion object {
+        val preferences = setOf("theme", "scale", "motion", "next", "resume", "awake", "adaptive")
+    }
+    fun flag(name: String, fallback: Boolean = false) = string(name, fallback.toString()).toBoolean()
+    fun json(name: String) = JSONObject(string(name, "{}"))
+    fun array(name: String) = JSONArray(string(name, "[]"))
+    @Synchronized fun update(name: String, action: (JSONObject) -> Unit) = put(name, json(name).also(action))
+    fun resume(film: Film, episode: String = "") = Resume.read(json("progress").optJSONObject(
+        film.identity + if (episode.isEmpty()) "" else ":" + episode.sha256()))
+    @Synchronized fun record(play: Playback, position: Long, duration: Long) {
+        if (play.live || position < 0 || play.film.site.startsWith("ephemeral:") || flag("private")) return
+        val key = play.film.identity
+        val now = System.currentTimeMillis()
+        val last = Resume(play.currentLine.name, play.episode.name, position, duration.coerceAtLeast(0)).json().put("updated",now)
+        update("progress") { progress ->
+            progress.put(key, last).put(play.historyKey, last)
+            if (progress.length() > 2200) progress.keys().asSequence().take(100).toList().forEach { progress.remove(it) }
+        }
+        val history = array("history").objects().filterNot { it.text("identity") == key }.take(299)
+        put("history", JSONArray(listOf(play.film.bookmark().put("identity", key).put("updated",now)) + history))
+    }
+    @Synchronized fun removeBookmarks(key: String, ids: Set<String>) {
+        require(key == "history" || key == "favorites")
+        if (ids.isEmpty()) return
+        if (key == "history") update("progress") { p ->
+            p.keys().asSequence().filter { it.substringBefore(':') in ids }.toList().forEach { p.remove(it) }
+        }
+        put(key, JSONArray(array(key).objects().filterNot { it.text("identity") in ids }))
+    }
+    @Synchronized fun toggleFavorite(film: Film) {
+        val items = array("favorites").objects().toMutableList()
+        if (!items.removeAll { it.text("identity") == film.identity })
+            items.add(0, film.bookmark().put("identity", film.identity).put("updated",System.currentTimeMillis()))
+        put("favorites", JSONArray(items))
+    }
+    fun bookmarked(name: String) = array(name).objects().mapNotNull { CatalogCodec.film(it, it.text("site")) }
+}
+
+object CinemaData {
+    lateinit var vault: Vault
+        private set
+    lateinit var catalog: Catalog
+        private set
+    @Synchronized fun initialize(context: Context) {
+        if (::vault.isInitialized) return
+        vault = Vault(context.applicationContext)
+        Net.lookup.configure(vault.string(PublicLookup.KEY))
+        catalog = Catalog(context.applicationContext, vault)
+    }
+}

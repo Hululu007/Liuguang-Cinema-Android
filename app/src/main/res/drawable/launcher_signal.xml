@@ -1,0 +1,13 @@
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+    <!-- Keep the playhead, projection and signal within the central safe circle. -->
+    <path android:fillColor="#FFF8F6F1" android:pathData="M35,34a3,3 0,0 1,3 3V71a3,3 0,0 1,-6 0V37a3,3 0,0 1,3 -3Z" />
+    <path android:pathData="M44,36.5Q44,34 46.7,35.25L73,52.4Q75.3,54 73,55.6L46.7,72.75Q44,74 44,71.5Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="46" android:startY="45" android:endX="66" android:endY="65"
+                android:startColor="#FFFEFB" android:endColor="#E3DED6" />
+        </aapt:attr>
+    </path>
+    <path android:fillColor="#FF624F" android:pathData="M68,35.5a4,4 0,1 0,8 0a4,4 0,1 0,-8 0Z" />
+</vector>

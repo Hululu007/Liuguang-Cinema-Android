@@ -1,0 +1,90 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+android {
+    namespace = 'cn.liuguang.cinema'
+    compileSdk = 37
+
+    defaultConfig {
+        applicationId = 'cn.liuguang.cinema'
+        minSdk = 26
+        targetSdk = 37
+        versionCode = 30000
+        versionName = '3.0'
+        ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64' }
+        testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
+    }
+    buildFeatures {
+        compose = true
+        buildConfig = true
+        aidl = true
+    }
+    buildTypes {
+        debug { applicationIdSuffix = '.debug' }
+        release { minifyEnabled = false }
+    }
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+    packaging {
+        resources.excludes += ["META-INF/LICENSE.md", "META-INF/LICENSE-notice.md"]
+        // Keep the published IJK ELF binaries byte-identical on hosts with and without the NDK.
+        jniLibs.keepDebugSymbols += ["**/libijk*.so"]
+    }
+    testOptions { unitTests.includeAndroidResources = true }
+}
+def pasteWidget = file('libs/SecurityPasteView.aar')
+if (pasteWidget.exists()) {
+    def digest = java.security.MessageDigest.getInstance('SHA-256').digest(pasteWidget.bytes).encodeHex().toString()
+    if (digest != 'd93fdb599c22180141bca364470ba3e475936a6fc7ed91b859e808f6c349875c')
+        throw new GradleException('SecurityPasteView checksum mismatch. Run scripts/Get-SecurityPasteView.ps1.')
+}
+
+dependencies {
+    implementation files(pasteWidget)
+    implementation 'androidx.window:window:1.5.1'
+    def composeBom = platform('androidx.compose:compose-bom:2026.03.00')
+    implementation composeBom
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.foundation:foundation'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-extended:1.7.8'
+    implementation 'androidx.activity:activity-compose:1.12.4'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.10.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0'
+    implementation 'androidx.core:core-ktx:1.17.0'
+    implementation 'androidx.javascriptengine:javascriptengine:1.0.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0'
+    implementation 'com.google.re2j:re2j:1.8'
+    implementation 'org.libtorrent4j:libtorrent4j:2.1.0-39'
+    ['arm', 'arm64', 'x86_64'].each {
+        runtimeOnly "org.libtorrent4j:libtorrent4j-android-${it}:2.1.0-39"
+    }
+    implementation 'io.coil-kt.coil3:coil-compose:3.3.0'
+    implementation 'io.coil-kt.coil3:coil-network-okhttp:3.3.0'
+    implementation 'io.coil-kt.coil3:coil-svg:3.3.0'
+    implementation 'com.journeyapps:zxing-android-embedded:4.3.0'
+    implementation 'io.github.carguo:gsyijkjava:1.0.0'
+    implementation 'io.github.carguo:gsyvideoplayer-ex_so:15.0.0'
+    def media3 = '1.9.3'
+    ['exoplayer', 'exoplayer-hls', 'exoplayer-dash', 'exoplayer-rtsp', 'ui', 'session', 'datasource-okhttp'].each {
+        implementation "androidx.media3:media3-${it}:${media3}"
+    }
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20250517'
+    testImplementation 'com.squareup.okhttp3:mockwebserver:4.12.0'
+    androidTestImplementation composeBom
+    androidTestImplementation 'com.squareup.okhttp3:okhttp-tls:4.12.0'
+    androidTestImplementation 'androidx.window:window-testing:1.5.1'
+    androidTestImplementation 'androidx.test.ext:junit:1.3.0'
+    androidTestImplementation 'androidx.test:runner:1.7.0'
+    // Older transitive Espresso reflects InputManager.getInstance(), removed on API 37.
+    androidTestImplementation 'androidx.test.espresso:espresso-core:3.7.0'
+    androidTestImplementation 'androidx.compose.ui:ui-test-junit4'
+    debugImplementation 'androidx.compose.ui:ui-test-manifest'
+}

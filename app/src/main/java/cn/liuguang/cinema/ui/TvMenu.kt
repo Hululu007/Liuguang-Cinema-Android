@@ -1,0 +1,168 @@
+package cn.liuguang.cinema.ui
+
+import android.view.KeyEvent as NativeKey
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.*
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.*
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.*
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import cn.liuguang.cinema.data.*
+
+private data class Shortcut(val page: Drawer, val title: String, val icon: ImageVector)
+
+@Composable internal fun TvQuickChoices(state: Overlay, item: Playback) {
+    val buttons = buildList {
+        add(Shortcut(Drawer.Tracks, if (item.audio) "音轨" else "清晰度", Icons.Outlined.Tune))
+        if (!item.live) add(Shortcut(Drawer.Speed,"倍速",Icons.Outlined.Speed))
+        if (item.hasChoices) add(Shortcut(Drawer.Episodes,if(item.live) "频道" else "选集",Icons.AutoMirrored.Outlined.PlaylistPlay))
+        add(Shortcut(Drawer.Text,if (item.audio) "歌词" else "字幕弹幕",Icons.Outlined.ClosedCaption))
+        if (state.canSwitch(item)) add(Shortcut(Drawer.Sources,"换源",Icons.Outlined.SwapHoriz))
+        add(Shortcut(Drawer.Schedule,"定时循环",Icons.Outlined.Bedtime))
+    }
+    val entry = remember { FocusRequester() }
+    val page = buttons.firstOrNull { it.page == state.menuReturn }?.page ?: Drawer.Tracks
+    LaunchedEffect(page) {
+        if (state.drawer == Drawer.More) entry.requestFocus()
+    }
+    Column(Modifier.fillMaxWidth().testTag("tv-options"), verticalArrangement=Arrangement.spacedBy(9.dp)) {
+        buttons.chunked(2).forEach { pair ->
+            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(9.dp)) {
+                for (button in pair) {
+                    var active by remember { mutableStateOf(false) }
+                    val fill by animateColorAsState(if (active) palette.primary else palette.primaryContainer,
+                        tween(if(LocalLayout.current.reduce) 0 else 105),label="快捷菜单")
+                    val color = if(active) palette.onPrimary else palette.onPrimaryContainer
+                    Row(Modifier.weight(1f).heightIn(min=57.dp)
+                        .then(if (page == button.page) Modifier.focusRequester(entry) else Modifier)
+                        .onFocusChanged { active=it.isFocused }.focusRing(controlRadius,Optic.Cinema)
+                        .clip(controlRadius).background(fill)
+                        .clickable(role=Role.Button) {
+                            if (button.page == Drawer.Text) state.captions() else state.drawer=button.page
+                        }.padding(9.dp), horizontalArrangement=Arrangement.spacedBy(8.dp,Alignment.CenterHorizontally),
+                        verticalAlignment=Alignment.CenterVertically) {
+                        Icon(button.icon,null,Modifier.size(23.dp),tint=color)
+                        Text(button.title,style=typography.titleMedium,color=color,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    }
+                }
+                if (pair.size==1) Spacer(Modifier.weight(1f))
+            }
+        }
+    }
+}
+
+/** Give the playing entry initial focus even in a list of hundreds. A page move only
+ * changes the highlighted entry. Switching playback always requires an explicit OK. */
+@Composable internal fun TvEpisodeChoices(state: Overlay,item: Playback) {
+    val model = state.model
+    val channels = item.live && item.stations.size > 1
+    var line by remember(item) { mutableIntStateOf(item.line) }
+    val episodes = item.film.lines[line].episodes
+    val selected = when {
+        channels -> item.stationIndex
+        line == item.line -> item.index
+        else -> episodes.indices.singleOrNull { episodes[it].name == item.episode.name } ?: 0
+    }
+    val fields = if(channels) item.stations.size else episodes.size
+    var search by remember(item) { mutableStateOf(false) }
+    var term by remember(item) { mutableStateOf("") }
+    val entries = remember(term,line,item,channels) {
+        (0 until fields).filter { i ->
+            term.isBlank() || (i+1).toString() == term ||
+                if(channels) item.stations[i].let { it.name.contains(term,true) || it.group.contains(term,true) }
+                else episodes[i].name.contains(term,true)
+        }
+    }
+    var target by remember(item,line,entries) { mutableIntStateOf(entries.indexOf(selected).coerceAtLeast(0)) }
+    val list = rememberLazyListState(target)
+    val anchor = remember { FocusRequester() }
+    val edit = remember { FocusRequester() }
+    var jump by remember { mutableIntStateOf(0) }
+    val initial = remember { FocusRequester() }
+    val density = LocalDensity.current
+    LaunchedEffect(line,entries,jump,search) {
+        if (state.drawer != Drawer.Episodes) return@LaunchedEffect
+        if (search && jump == 0) { edit.requestFocus(); return@LaunchedEffect }
+        if (entries.isEmpty()) { initial.requestFocus(); return@LaunchedEffect }
+        val viewport = list.layoutInfo.viewportSize.height
+        val step = with(density) { 58.dp.roundToPx() }
+        if (target != 0 || list.firstVisibleItemIndex != 0)
+            list.scrollToItem(target, -((viewport-step)/2).coerceIn(0,2*step))
+        withFrameNanos { }
+        if(state.drawer == Drawer.Episodes && !runCatching { anchor.requestFocus() }.getOrDefault(false))
+            initial.requestFocus()
+    }
+    Column(Modifier.fillMaxSize().padding(horizontal=10.dp).testTag("tv-episodes"),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+        if (item.film.lines.size>1) Tags(item.film.lines.map { it.name },line) { next ->
+            if (channels && next!=line) state.chooseEpisode(item,next,0)
+            else if (line!=next) { line=next; term=""; search=false }
+        }
+        Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            if (search) OutlinedTextField(term,{ term=it.take(60); jump=0 },
+                Modifier.weight(1f).focusRequester(edit),singleLine=true,
+                label={ Text(if(channels) "频道或分组" else "集名或编号") })
+            else Text(if (entries.isEmpty()) "没有符合条件的项目" else "${target+1} / ${entries.size}     ← → 翻页",
+                Modifier.weight(1f),style=typography.bodyMedium,color=palette.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            IconButton({ search=!search; term=""; jump=0 },Modifier.focusRequester(initial).focusRing()) {
+                Icon(if(search) Icons.Outlined.Close else Icons.Outlined.Search,if(search) "取消筛选" else "筛选")
+            }
+        }
+        if(entries.isEmpty()) Text("没有找到匹配的内容",color=palette.onSurfaceVariant)
+        LazyColumn(Modifier.weight(1f).onPreviewKeyEvent { event ->
+            val direction = when(event.nativeKeyEvent.keyCode) {
+                NativeKey.KEYCODE_DPAD_LEFT,NativeKey.KEYCODE_PAGE_UP,NativeKey.KEYCODE_CHANNEL_DOWN -> -1
+                NativeKey.KEYCODE_DPAD_RIGHT,NativeKey.KEYCODE_PAGE_DOWN,NativeKey.KEYCODE_CHANNEL_UP -> 1
+                else -> return@onPreviewKeyEvent false
+            }
+            if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount % 3 == 0 && entries.isNotEmpty()) {
+                val n = list.layoutInfo.visibleItemsInfo.count { it.offset >= 0 && it.offset+it.size<=list.layoutInfo.viewportEndOffset }
+                target = (target + direction*n.coerceAtLeast(1)).coerceIn(entries.indices)
+                jump++
+            }
+            true
+        },state=list,contentPadding=PaddingValues(vertical=6.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+            itemsIndexed(entries,key={ _,i -> i }) { pos,i ->
+                val playing = selected==i && (channels || line==item.line)
+                val title = if(channels) item.stations[i].name else episodes[i].name
+                val label = if(channels) item.stations[i].group else ""
+                var highlighted by remember { mutableStateOf(false) }
+                val tint = if(highlighted) palette.onPrimary else if(playing) palette.onPrimaryContainer else palette.onSurface
+                Row(Modifier.fillMaxWidth().heightIn(min=55.dp)
+                    .then(if (target==pos) Modifier.focusRequester(anchor) else Modifier)
+                    .onFocusChanged { highlighted=it.isFocused; if(highlighted) target=pos }
+                    .semantics { this.selected=playing }.focusRing(controlRadius,Optic.Cinema).clip(controlRadius)
+                    .background(if (highlighted) palette.primary else if(playing) palette.primaryContainer else palette.surfaceVariant.copy(.34f))
+                    .clickable(role=Role.Button) {
+                        if (state.engine.current !== item) return@clickable
+                        if (channels) {
+                            if (!playing) model.play(LiveCodec.tune(item,i))
+                            state.dismissDrawer()
+                        } else state.chooseEpisode(item,line,i)
+                    }.padding(horizontal=13.dp,vertical=9.dp),
+                    verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
+                    if (playing) Icon(Icons.Outlined.GraphicEq,"正在播放",Modifier.size(23.dp),tint=tint)
+                    else if (channels || title != "第${i+1}集") Text((i+1).toString(),color=tint.copy(.73f),style=typography.labelLarge)
+                    Text(title,Modifier.weight(1f),style=typography.titleMedium,fontWeight=if(playing) FontWeight.Bold else FontWeight.Normal,
+                        color=tint,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    if (label.isNotBlank()) Text(label,Modifier.widthIn(max=86.dp),color=tint.copy(.8f),style=typography.labelMedium,
+                        maxLines=1,overflow=TextOverflow.Ellipsis)
+                }
+            }
+        }
+    }
+}

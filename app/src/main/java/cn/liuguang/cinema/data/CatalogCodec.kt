@@ -1,0 +1,260 @@
+package cn.liuguang.cinema.data
+
+import org.json.JSONArray
+import org.json.JSONObject
+import org.xml.sax.Attributes
+import org.xml.sax.helpers.DefaultHandler
+import javax.xml.parsers.SAXParserFactory
+import java.io.ByteArrayInputStream
+import java.util.Base64
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+
+object CatalogCodec {
+    fun clean(raw: String): String = RepositoryInput.clean(raw)
+
+    fun repository(origin: String, label: String, doc: JSONObject, fromPeer: Boolean = false, address: String = origin): Repository {
+        if (doc.text("msg").isNotBlank() && (!doc.has("sites") && !doc.has("lives") || doc.optInt("code", 1) < 0)) throw UserProblem("仓库拒绝了当前请求，请检查授权或地址")
+        val base = if (address.web()) address else ""
+        fun resolve(value: String) = if (base.isBlank()) value else absolute(base, value)
+        fun jar(value: String): String {
+            val path = value.substringBefore(';')
+            return if (value.isBlank()) "" else resolve(path) + value.drop(path.length)
+        }
+        fun extension(value: Any?, address: Boolean): Any? = when (value) {
+            is String -> {
+                val delimiter = listOf("$$$", "|", ",").firstOrNull { value.contains(it) && (address || it == "$$$") }
+                val pieces = if (delimiter == null) listOf(value) else value.split(delimiter)
+                pieces.joinToString(delimiter ?: "") {
+                    val s = it.trim()
+                    if (s.startsWith("./") || s.startsWith("../") || address && s.startsWith("/")) resolve(s) else it
+                }
+            }
+            is JSONArray -> JSONArray((0 until value.length()).map { extension(value.opt(it), address) })
+            is JSONObject -> JSONObject().also { out ->
+                value.keys().forEach { key -> out.put(key, extension(value.opt(key), key.lowercase() in setOf(
+                    "site", "sites", "siteurl", "siteurls", "site_url", "site_urls", "apidomain", "host", "hosts", "url", "urls",
+                    "baseurl", "homeurl", "endpoint"))) }
+            }
+            else -> value
+        }
+        val sites = doc.objects("sites").take(2048).map { row ->
+            val raw = row.text("api")
+            val type = row.optInt("type", if (raw.startsWith("csp_")) 3 else 0)
+            val api = if (type in listOf(0, 1, 4) || raw.startsWith(".") || raw.startsWith("/")) resolve(raw) else raw
+            val name = row.text("name")
+            val key = row.text("key").ifEmpty { "repo-" + (api + "\n" + name).sha256().take(12) }
+            Site(origin, key, name.ifEmpty { key }, type, api,
+                jar(row.text("jar").ifEmpty { doc.text("spider") }), extension(row.opt("ext"), true),
+                row.opt("header"), row.text("playUrl"), row.enabled("searchable"), row.enabled("filterable"), row.enabled("changeable"),
+                fromPeer,row.optJSONArray("categories")?.strings().orEmpty().take(256))
+        }
+        val source = if (origin.web()) origin else "local:" + sites.map { it.digest("file") }.sorted().joinToString("").sha256()
+        val liveRows = doc.optJSONArray("lives") ?: JSONArray()
+        val lives = (0 until minOf(512, liveRows.length())).mapNotNull { i ->
+            val row = liveRows.optJSONObject(i) ?: (liveRows.opt(i) as? String)?.let { JSONObject().put("url",it) } ?: return@mapNotNull null
+            val channels = row.objects("channels")
+            // Legacy TVBox lists sometimes wrap one playlist URL as proxy://do=live. Only
+            // extract an explicit public HTTP(S) address. No request goes to a local proxy.
+            val legacy = channels.singleOrNull()?.optJSONArray("urls")?.optString(0).orEmpty()
+            val address = row.text("url").ifEmpty { legacy.takeIf { it.startsWith("proxy://do=live") }.orEmpty() }
+            val url = if (address.startsWith("proxy://do=live")) {
+                val payload = address.substringAfter("ext=","").substringBefore('&')
+                val value = if (payload.web()) payload else runCatching {
+                    val b64 = java.net.URLDecoder.decode(payload.replace("+","%2B"),"UTF-8")
+                    if (b64.web()) b64 else String(Base64.getDecoder().decode(b64.replace('-','+').replace('_','/')),Charsets.UTF_8)
+                }.getOrDefault("")
+                value.takeIf { it.toHttpUrlOrNull()?.let(Net::publicTarget) == true }.orEmpty()
+            } else resolve(address).takeIf(String::web).orEmpty()
+            val inline = row.text("inline").ifBlank {
+                if (legacy.startsWith("proxy://")) "" else channels.joinToString("\n") {
+                    val values = it.optJSONArray("urls")?.strings() ?: listOf(it.text("url"))
+                    it.text("name") + "," + values.joinToString("#") { entry -> resolve(entry) }
+                }
+            }
+            if (url.isBlank() && inline.isBlank()) null else LiveSource(row.text("name", "直播"),url,
+                resolve(row.text("epg").ifEmpty { doc.text("epg") }),inline,fromPeer)
+        }
+        return Repository(origin, label.ifBlank { origin.label() }, doc, sites.map { it.copy(source = source) }, lives,fromPeer, address)
+    }
+
+    private fun JSONObject.enabled(name: String) = text(name, "1").lowercase() !in listOf("false", "0")
+
+    private val callback=Regex("""[A-Za-z_$][A-Za-z0-9_$.]{0,95}""")
+    private fun unwrap(raw:String):String {
+        val text=raw.trimStart('\uFEFF',' ','\r','\n','\t').trimEnd()
+        if (text.firstOrNull() in listOf('{','[','<','/')) return text
+        val at=text.indexOf('(')
+        val end=text.trimEnd(';').trimEnd()
+        if (at in 1..96 && end.endsWith(')') && callback.matches(text.substring(0,at).trim())) {
+            val payload=end.substring(at+1,end.lastIndex).trim()
+            if (payload.startsWith('{') && payload.endsWith('}') || payload.startsWith('[') && payload.endsWith(']'))
+                return payload
+        }
+        return text
+    }
+    private fun verifyStatus(row:JSONObject) {
+        val code=row.text("code").toIntOrNull()
+        if(row.text("success").equals("false",true) || row.text("status").lowercase() in setOf("failed","error","denied") ||
+            code!=null && (code<0 || code in 400..599) || row.text("code").lowercase() in setOf("error","fail","denied"))
+            throw UserProblem("站点拒绝或无法完成请求，请检查登录状态和站点地址")
+    }
+    private fun JSONObject.rows(vararg keys:String)=keys.firstNotNullOfOrNull { optJSONArray(it) }
+    private fun JSONObject.number(vararg keys:String)=keys.firstNotNullOfOrNull { text(it).toIntOrNull()?.takeIf { n -> n>0 } }
+
+    fun parse(raw: String, hash: String, page: Int = 1, base: String = ""): CatalogPage {
+        val text=unwrap(raw)
+        val doc=when {
+            text.startsWith("<") -> parseXml(text)
+            text.startsWith("[") -> JSONObject().put("list", JSONArray(RepositoryInput.normalizeJson(text)))
+            else -> JSONObject(RepositoryInput.normalizeJson(text))
+        }
+        verifyStatus(doc)
+        val data=(doc.optJSONObject("data") ?: doc.optJSONObject("result"))?.takeIf {
+            it.rows("list","data","videos","vod_list","search_list","class","classes","type_list")!=null ||
+                it.has("vod_id") || it.has("vod") || it.has("vod_play_url") || it.has("vod_play_list")
+        } ?: doc
+        if(data!==doc) verifyStatus(data)
+        val detail=data.optJSONObject("vod") ?: data
+        val rows=data.rows("list","data","videos","vod_list","search_list")
+        val classes=data.rows("class","classes","type_list") ?: doc.rows("class","classes","type_list")
+        if(rows==null && (detail.has("vod_id") || detail!==data || detail.has("id") &&
+                (data.has("vod_play_list") || data.has("vod_play_url")))) {
+            val single=film(detail,hash,base,data.optJSONArray("vod_play_list") ?: doc.optJSONArray("vod_play_list"))
+                ?: throw UserProblem("作品信息不完整")
+            return CatalogPage(films=listOf(single))
+        }
+        if(rows==null && classes==null) throw UserProblem("没有读取到可用目录，请检查登录或接口类型")
+        val categories=classes?.objects().orEmpty().mapNotNull {
+            val id = it.text("type_id").ifEmpty { it.text("id") }
+            val name = it.text("type_name").ifEmpty { it.text("name") }.plain()
+            if (id.isBlank() || name.isBlank()) null else Category(id, name)
+        }.distinctBy { it.id }
+        val items=rows?.objects().orEmpty().mapNotNull { film(it,hash,base) }.distinctBy { it.id }
+        if(rows!=null && rows.length()>0 && items.isEmpty() && categories.isEmpty())
+            throw UserProblem("片单中没有可识别的作品，请检查接口类型")
+        fun positive(vararg keys:String)=data.number(*keys) ?: doc.number(*keys)
+        val total=positive("total","total_count","totalCount")
+        val limit=positive("limit","pageSize","page_size","pagesize","per_page")
+        val current=positive("page","current_page","pageIndex","page_index") ?: page.coerceAtLeast(1)
+        val pages=positive("pagecount","pageCount","page_count","last_page","total_page","totalPage","pages")
+            ?: if(limit!=null && total!=null) (total-1)/limit+1
+            else if(items.size>=20 && current<Int.MAX_VALUE) current+1 else current
+        return CatalogPage(categories,items,current,pages.coerceAtLeast(current),
+            data.optJSONObject("filters") ?: doc.optJSONObject("filters"))
+    }
+
+    fun film(row: JSONObject, hash: String, base: String = "", outer:JSONArray?=null): Film? {
+        val id = row.text("vod_id").ifEmpty { row.text("id") }
+        val name = row.text("vod_name").ifEmpty { row.text("name") }.plain()
+        if (id.isBlank() || name.isBlank() || name.length > 512) return null
+        fun address(raw: String): String {
+            val it = raw.trim()
+            return if (base.web() && (it.startsWith("/") || it.startsWith("./") || it.startsWith("../"))) absolute(base,it) else it
+        }
+        fun episode(i: Int, entry: String): Episode? {
+            val split = if (entry.startsWith("http://", true) || entry.startsWith("https://", true)) -1 else entry.indexOf('$')
+            val url = address(if (split >= 0) entry.drop(split + 1) else entry)
+            val label = if (split > 0) entry.take(split).trim() else "第 ${i + 1} 集"
+            return if (url.isEmpty() || url.length > 16384 || url.any(Char::isISOControl)) null else Episode(label.take(256),url)
+        }
+        fun parseEpisodes(text: String) = text.splitToSequence('#').map { it.trim() }.filter(String::isNotEmpty)
+            .take(5000).mapIndexedNotNull(::episode).toList()
+        val sourceRows=row.optJSONArray("vod_play_from")
+        val sources=if(sourceRows==null) row.text("vod_play_from").split("$$$",limit=65) else
+            (0 until minOf(64,sourceRows.length())).map { sourceRows.optString(it) }
+        fun lineTitle(i:Int)=sources.getOrNull(i).orEmpty().ifBlank { "线路 ${i+1}" }.take(256)
+        fun episodeRows(values:JSONArray)=(0 until minOf(5000,values.length())).mapNotNull { i ->
+            val data=values.optJSONObject(i)
+            if(data==null) {
+                val string=values.opt(i) as? String ?: return@mapNotNull null
+                return@mapNotNull episode(i,string)
+            }
+            val raw=address(data.text("url").ifBlank { data.text("play_url") })
+            if(raw.length !in 1..16384 || raw.any(Char::isISOControl)) null else
+                Episode(data.text("name").ifBlank { data.text("title") }.ifBlank { data.text("episode") }
+                    .ifBlank { "第 ${i+1} 集" }.take(256),raw)
+        }
+        fun structuredLine(index:Int,source:JSONObject):Line? {
+            val info=source.optJSONObject("player_info")
+            val nameOfLine=source.text("from").ifBlank { source.text("name") }
+                .ifBlank { info?.text("show").orEmpty() }.ifBlank { info?.text("name").orEmpty() }
+                .ifBlank { lineTitle(index) }.take(256)
+            val urls=source.rows("urls","episodes","list","url")
+            val episodes=if(urls==null) parseEpisodes(source.text("url").ifBlank { source.text("urls") })
+                else episodeRows(urls)
+            return if(episodes.isEmpty()) null else Line(nameOfLine,episodes)
+        }
+        val groups=row.optJSONArray("vod_play_list")?.takeIf { it.length()>0 }
+            ?: outer?.takeIf { it.length()>0 } ?: row.optJSONArray("vod_play_url")
+        val lines=when {
+            groups==null->row.text("vod_play_url").split("$$$",limit=65).take(64).mapIndexedNotNull { index,urls ->
+                parseEpisodes(urls).takeIf { it.isNotEmpty() }?.let { Line(lineTitle(index),it) }
+            }
+            groups.length()>0 && sources.size<=1 && (0 until minOf(groups.length(),5000)).all { index ->
+                groups.optJSONObject(index)?.let { group -> group.opt("url") is String && !group.has("from") &&
+                    !group.has("player_info") && !group.has("episodes") && !group.has("urls") }==true
+            } -> listOfNotNull(episodeRows(groups).takeIf { it.isNotEmpty() }?.let { Line(lineTitle(0),it) })
+            else->(0 until minOf(64,groups.length())).mapNotNull { i ->
+                when(val value=groups.opt(i)) {
+                    is JSONObject->structuredLine(i,value)
+                    is JSONArray->episodeRows(value).takeIf { it.isNotEmpty() }?.let { Line(lineTitle(i),it) }
+                    is String->parseEpisodes(value).takeIf { it.isNotEmpty() }?.let { Line(lineTitle(i),it) }
+                    else->null
+                }
+            }
+        }
+        fun image(field: String): String {
+            val url = row.text(field).ifEmpty { if (field == "vod_pic") row.text("pic") else "" }
+            return if (base.web()) absolute(base, url).takeIf(String::web).orEmpty() else url
+        }
+        return Film(hash, id, name, image("vod_pic"), image("vod_pic_slide"), row.text("vod_remarks").plain(),
+            row.text("vod_year"), row.text("vod_area"), row.text("vod_score"), row.text("vod_actor").plain(),
+            row.text("vod_director").plain(), row.text("vod_content").ifBlank { row.text("vod_blurb") }.plain(),
+            lines, row.text("vod_lyrics"), row.text("web"), if (hash == "local") row.text("sidecar") else "",
+            publicOnly = row.optBoolean("publicOnly"))
+    }
+
+    fun String.plain() = replace(Regex("<[^>]{0,2000}>"), "").replace("&nbsp;", " ").replace("&amp;", "&").trim()
+
+    private fun parseXml(text: String): JSONObject {
+        val result = JSONObject()
+        val types = JSONArray()
+        val list = JSONArray()
+        val fields = mapOf("id" to "vod_id", "name" to "vod_name", "pic" to "vod_pic", "note" to "vod_remarks",
+            "year" to "vod_year", "area" to "vod_area", "actor" to "vod_actor", "director" to "vod_director", "des" to "vod_content")
+        secureXml(text, object : DefaultHandler() {
+            var film: JSONObject? = null
+            var id = ""
+            val flags = mutableListOf<String>()
+            val urls = mutableListOf<String>()
+            val chars = StringBuilder()
+            override fun startElement(uri: String, local: String, tag: String, attrs: Attributes) {
+                chars.setLength(0)
+                when (tag) {
+                    "list" -> listOf("page", "pagecount", "total").forEach { result.put(it, attrs.getValue(it)?.toIntOrNull()) }
+                    "ty" -> id = attrs.getValue("id").orEmpty()
+                    "video" -> { film = JSONObject(); flags.clear(); urls.clear() }
+                    "dd" -> flags.add(attrs.getValue("flag").orEmpty())
+                }
+            }
+            override fun characters(ch: CharArray, start: Int, length: Int) { chars.append(ch, start, length) }
+            override fun endElement(uri: String, local: String, tag: String) {
+                val v = chars.toString().trim()
+                when (tag) {
+                    "ty" -> types.put(JSONObject().put("type_id", id).put("type_name", v))
+                    "dd" -> urls.add(v)
+                    "video" -> { list.put(film?.put("vod_play_from", flags.joinToString("$$$"))?.put("vod_play_url", urls.joinToString("$$$"))); film = null }
+                    else -> fields[tag]?.let { film?.put(it, v) }
+                }
+            }
+        })
+        return result.put("class", types).put("list", list)
+    }
+
+    fun secureXml(text: String, handler: DefaultHandler) {
+        if (Regex("<!(DOCTYPE|ENTITY)", RegexOption.IGNORE_CASE).containsMatchIn(text))
+            throw UserProblem("不接受带外部实体的 XML")
+        val parser = SAXParserFactory.newInstance().apply { isNamespaceAware = false; isValidating = false }.newSAXParser()
+        parser.parse(ByteArrayInputStream(text.toByteArray()), handler)
+    }
+}

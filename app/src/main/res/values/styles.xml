@@ -1,0 +1,10 @@
+<resources>
+    <string name="app_name">流光影院</string>
+    <style name="Theme.Cinema" parent="Theme.Cinema.Base" />
+    <style name="Theme.Cinema.Base" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">#0C1322</item>
+        <item name="android:colorAccent">#FF5971</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+</resources>

@@ -76,7 +76,7 @@ class Catalog(context: Context, private val store: Vault) {
                     // Only addresses explicitly supplied by this user are roots. Documents
                     // discovered in a collection are always restricted to public destinations.
                     val linked = item.fromPeer || address in linkedOrigins
-                    val reply = if (inline == null) RepositoryTransport.fetch(address,publicOnly = linked || item.input == 0) else null
+                    val reply = if (inline == null) RepositoryTransport.fetchImport(address,publicOnly = linked || item.input == 0) else null
                     val base = reply?.url ?: address
                     val doc = RepositoryInput.document(inline ?: RepositoryTransport.content(requireNotNull(reply)),base)
                     val old = originals[address]
@@ -119,6 +119,8 @@ class Catalog(context: Context, private val store: Vault) {
                 throw UserProblem("已超过仓库容量，请先移除不再使用的来源")
             accepted.forEach { entry -> originals[entry.origin]?.let { keepChoices(it,entry) } }
             replace(next)
+            // Confirm the queued atomic write before reporting a completed import.
+            store.flush("repos")
         }
         ImportResult(accepted,failed,unread)
     }

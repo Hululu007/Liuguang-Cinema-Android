@@ -155,7 +155,7 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
             Box(Modifier.fillMaxWidth().background(ink)) {
                 Backdrop("archive",Modifier.matchParentSize(),Alignment.CenterEnd)
                 Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(ink,ink.copy(.85f),ink.copy(.36f)))))
-                Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+                Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                     .padding(horizontal = 10.dp,vertical = 7.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         LensButton(Icons.AutoMirrored.Outlined.ArrowBack,"返回") { model.back() }

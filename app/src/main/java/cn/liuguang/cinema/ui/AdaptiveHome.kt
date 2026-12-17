@@ -74,8 +74,18 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     val page = model.page
     val site = model.selected
     val trust = site != null && !model.catalog.authorized(site)
-    if (page.problem.isNotBlank()) Hint(page.problem, if (trust) "核对片源" else "重试") {
-        if (trust) model.go(Screen.Sources) else model.load(more = page.more)
+    if (page.problem.isNotBlank()) {
+        val label = if (trust) "核对片源" else "重试"
+        val retry: () -> Unit = { if (trust) model.go(Screen.Sources) else model.load(more = page.more) }
+        if (LocalLayout.current.compactCatalog) {
+            Column(Modifier.fillMaxWidth().padding(vertical=8.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+                Text(page.problem,style=typography.bodyMedium,color=palette.onSurfaceVariant)
+                FlowRow(horizontalArrangement=Arrangement.spacedBy(8.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                    Action(label,primary=true,onClick=retry)
+                    Action("切换站点",Icons.Outlined.Layers) { model.picker = true }
+                }
+            }
+        } else Hint(page.problem,label,retry)
     } else if (site != null && page.current.films.isEmpty() && !page.loading) {
         val filtered = page.filters.isNotEmpty()
         Hint(if (filtered) "没有符合条件的影片" else "这个分类暂时没有影片",
@@ -174,12 +184,21 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
         else -> 2
     }
     NextCatalog(model,state,films.size)
+    // Keep filters reachable during a long portrait scroll. Short landscape windows
+    // need that row back for the list, so they scroll it together with the films.
+    val pinTabs = site != null && !horizontal && layout.height >= 530.dp
+    val tabs = @Composable {
+        if (site != null) CatalogTabs(model) {
+            LayoutSelector(view) { view = it; model.store.put("catalogLayout.small."+site.hash,it.name) }
+        }
+    }
     Column(Modifier.fillMaxSize().testTag("compact-home")) {
         Box(Modifier.padding(horizontal = margin)) {
             CatalogBar(model) {
                 if (horizontal && site != null) Tool(Icons.Outlined.Refresh,"刷新片单") { model.load() }
             }
         }
+        if (pinTabs) Box(Modifier.padding(horizontal=margin)) { tabs() }
         if (page.loading && films.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
         LazyVerticalGrid(GridCells.Fixed(count),state = state,
             modifier = Modifier.fillMaxSize().testTag("vod-list"),
@@ -196,11 +215,7 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
                 if (recent.isNotEmpty()) full("resume") { ResumeRail(model,recent) }
                 full("computer") { LinkCard(model) }
             } else {
-                full("tabs") {
-                    CatalogTabs(model) {
-                        LayoutSelector(view) { view = it; model.store.put("catalogLayout.small."+site.hash,it.name) }
-                    }
-                }
+                if (!pinTabs) full("tabs") { tabs() }
                 val banner = page.category.isBlank() && films.size > 2 && !horizontal
                 val last = if (page.category.isBlank() && model.store.flag("resume",true)) recent.firstOrNull { candidate ->
                     (!banner || candidate.identity!=films.first().identity) &&

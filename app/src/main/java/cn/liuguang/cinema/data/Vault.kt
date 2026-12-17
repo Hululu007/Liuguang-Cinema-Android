@@ -40,7 +40,7 @@ class Vault(context: Context) {
             val failed = mutableSetOf<String>()
             for ((name, value, barrier) in requests) {
                 if (barrier != null) {
-                    if (failed.isEmpty()) barrier.complete(Unit)
+                    if (failed.isEmpty() || name.isNotEmpty() && name !in failed) barrier.complete(Unit)
                     else barrier.completeExceptionally(UserProblem("无法保存本机数据，请在重试前检查存储空间与设备密钥"))
                     continue
                 }
@@ -52,18 +52,40 @@ class Vault(context: Context) {
             }
         }
     }
-    suspend fun flush() {
+    suspend fun flush(name: String = "") {
         val result = CompletableDeferred<Unit>()
-        requests.send(Write("", "", result))
+        requests.send(Write(name, "", result))
         result.await()
     }
     private fun file(name: String) = AtomicFile(File(directory, name.sha256()))
+    /** On Android 8 a large one-shot Keystore operation can lose data. Feed one GCM
+     * record in bounded calls. The v1 key, IV, associated data and single tag stay unchanged.
+     * Never expose any plaintext until doFinal has authenticated the entire record. */
+    private fun transform(cipher: Cipher, input: ByteArray, start: Int, expected: Int): ByteArray {
+        val chunk = 16 * 1024
+        var cursor = start
+        var written = 0
+        var output: ByteArray? = null
+        while (input.size - cursor > chunk) {
+            val block = cipher.update(input,cursor,chunk)
+            if (block != null && block.isNotEmpty()) {
+                if (output == null) output = ByteArray(expected)
+                block.copyInto(output,written)
+                written += block.size
+            }
+            cursor += chunk
+        }
+        val last = cipher.doFinal(input,cursor,input.size - cursor)
+        check(written + last.size == expected) { "Incomplete authenticated record" }
+        return if (output == null) last else last.copyInto(output,written)
+    }
     private fun read(name: String): String {
         val bytes = try { file(name).readFully() } catch (_: java.io.FileNotFoundException) { return "" }
+        require(bytes.size >= IV_BYTES + TAG_BYTES)
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
-        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, bytes.copyOfRange(0, 12)))
+        cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, bytes.copyOfRange(0,IV_BYTES)))
         cipher.updateAAD(name.toByteArray())
-        return String(cipher.doFinal(bytes, 12, bytes.size - 12), Charsets.UTF_8)
+        return String(transform(cipher,bytes,IV_BYTES,bytes.size - IV_BYTES - TAG_BYTES), Charsets.UTF_8)
     }
     private fun save(name: String, value: String) {
         val file = file(name)
@@ -71,7 +93,9 @@ class Vault(context: Context) {
         val cipher = Cipher.getInstance("AES/GCM/NoPadding")
         cipher.init(Cipher.ENCRYPT_MODE, key)
         cipher.updateAAD(name.toByteArray())
-        val bytes = cipher.doFinal(value.toByteArray())
+        val input = value.toByteArray()
+        val bytes = transform(cipher,input,0,input.size + TAG_BYTES)
+        check(cipher.iv.size == IV_BYTES)
         val stream = file.startWrite()
         try {
             stream.write(cipher.iv)
@@ -100,6 +124,8 @@ class Vault(context: Context) {
         revision.value++
     }
     companion object {
+        private const val IV_BYTES = 12
+        private const val TAG_BYTES = 16
         val preferences = setOf("theme", "scale", "motion", "next", "resume", "awake", "adaptive")
     }
     fun flag(name: String, fallback: Boolean = false) = string(name, fallback.toString()).toBoolean()

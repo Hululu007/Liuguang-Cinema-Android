@@ -27,12 +27,24 @@ import cn.liuguang.cinema.*
 import coil3.compose.AsyncImage
 import cn.liuguang.cinema.player.PlaybackService
 
+// Active page only. Exiting compositions must never override the new page's status icons.
+internal val LocalHeaderSurface = compositionLocalOf<MutableState<Boolean>?> { null }
+@Composable internal fun FollowHeader(model: CinemaModel, page: Screen, onCanvas: Boolean) {
+    val target = LocalHeaderSurface.current ?: return
+    SideEffect { if (model.screen == page) target.value = onCanvas }
+}
+
+internal val phoneBottom: WindowInsets
+    @Composable get() = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
+        .union(WindowInsets.mandatorySystemGestures).only(WindowInsetsSides.Bottom)
+
 internal val phoneDockClearance: Dp
     @Composable get() {
         val service by PlaybackService.instance.collectAsState()
         val layout=LocalLayout.current
         return if(layout.rail) { if(layout.tv) 22.dp else 7.dp }
-            else if (service?.current?.audio == true) 164.dp else 100.dp
+            else phoneBottom.asPaddingValues().calculateBottomPadding() +
+                if (service?.current?.audio == true) 164.dp else 100.dp
     }
 internal val ink = Color(0xff08151d)
 internal val pearl = Color(0xfffff9f2)
@@ -68,13 +80,20 @@ internal fun Screen.underStatusBar(layout: Layout) = !layout.rail && when (this)
     }
 }
 
-@Composable internal fun LensButton(icon: ImageVector,label: String,selected: Boolean = false, action: () -> Unit) {
+@Composable internal fun LensButton(icon: ImageVector,label: String,selected: Boolean = false,
+                                    onCanvas: Boolean = false, action: () -> Unit) {
     val sky = LocalDaylight.current
-    Box(Modifier.size(48.dp).focusRing(CircleShape,Optic.Cinema).clip(CircleShape)
+    val optic = if (onCanvas) Optic.Control else Optic.Cinema
+    val fill = when {
+        selected -> sky.choice
+        onCanvas -> palette.surfaceContainerHigh.copy(.72f)
+        else -> sky.cinemaFill.copy(if (LocalCinema.current) .64f else .48f)
+    }
+    Box(Modifier.size(48.dp).focusRing(CircleShape,optic).clip(CircleShape)
         .clickable(role = Role.Button,onClick = action),contentAlignment = Alignment.Center) {
-        Box(Modifier.size(40.dp).glass(CircleShape,Optic.Cinema,if (selected) sky.choice else sky.cinemaFill.copy(if (LocalCinema.current) .64f else .48f)),
+        Box(Modifier.size(40.dp).glass(CircleShape,optic,fill),
             contentAlignment = Alignment.Center) {
-            Icon(icon,label,Modifier.size(21.dp),tint = if (selected) sky.onChoice else pearl)
+            Icon(icon,label,Modifier.size(21.dp),tint = if (selected) sky.onChoice else if (onCanvas) palette.onSurface else pearl)
         }
     }
 }
@@ -109,7 +128,13 @@ private val destinations = listOf(
     val selectedTab = destinations.indexOfFirst { it.screen == model.root }.coerceAtLeast(0)
     val progress by animateFloatAsState(selectedTab.toFloat(),tween(if (layout.reduce) 0 else 290,easing = glide), label = "当前入口")
     val inset = if (layout.small) 10.dp else if (layout.width < 360.dp) 12.dp else 18.dp
-    val base = if (layout.small) 6.dp else 10.dp
+    val navigation = phoneBottom.asPaddingValues().calculateBottomPadding()
+    val base = when {
+        layout.rail -> 10.dp
+        navigation > 0.dp && navigation <= 32.dp -> 3.dp
+        navigation > 32.dp || layout.small -> 6.dp
+        else -> 10.dp
+    }
     val bg = palette.background
     val sunlight = LocalDaylight.current
     val lens = if (light) Color.White else if (sunlight.summer) Color(0xff253f62) else Color(0xff3c454f)
@@ -134,7 +159,14 @@ private val destinations = listOf(
     val iconsOnly = layout.height < 355.dp || layout.width.value / scale < 193f
     val pad = layout.tablet && layout.rail
     val horizontal = pad && scale <= 1.28f && layout.width >= 490.dp * scale
-    Box(Modifier.fillMaxWidth().then(if(pad) Modifier else Modifier.background(Brush.verticalGradient(listOf(Color.Transparent,bg.copy(.84f)))))
+    val edge = phoneBottom
+    Box(Modifier.fillMaxWidth().then(if(pad) Modifier else Modifier
+        .drawWithCache {
+            val bottom = (size.height - edge.getBottom(this)).coerceAtLeast(1f)
+            val fade = Brush.verticalGradient(0f to bg.copy(0f),.44f to bg.copy(.68f),
+                .85f to bg.copy(.96f),1f to bg,endY = bottom)
+            onDrawBehind { drawRect(fade) }
+        }.windowInsetsPadding(edge))
         .padding(start = inset,end = inset,bottom = base,top = 8.dp)) {
         Box(Modifier.fillMaxWidth().shadow(if (light) 9.dp else 4.dp,glassPill,clip = false,
                 ambientColor = Color.Black.copy(.24f),spotColor = Color.Black.copy(.19f))

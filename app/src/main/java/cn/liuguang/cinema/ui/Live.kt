@@ -162,6 +162,7 @@ import androidx.compose.ui.platform.testTag
         if (!dual && selected != null) pick = "" else { search = false; query = ""; pick = ""; jump = null }
     }
     if (!layout.rail && source == null) {
+        FollowHeader(model,Screen.Live,false)
         LazyColumn(Modifier.fillMaxSize(),contentPadding = PaddingValues(bottom = phoneDockClearance)) {
             item {
                 RoomCover("television","电视直播","M3U  ·  TXT  ·  XMLTV",
@@ -195,25 +196,28 @@ import androidx.compose.ui.platform.testTag
             val index = if (atTop || search || compact) 0 else 1
             if (layout.reduce) state.scrollToItem(index) else state.animateScrollToItem(index)
         }
+        val onCanvas = selected != null || search || compact || !atTop
+        FollowHeader(model,Screen.Live,onCanvas)
         Column(Modifier.fillMaxSize()) {
             if (selected != null || search) {
-                Row(Modifier.fillMaxWidth().background(ink).windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+                Row(Modifier.fillMaxWidth().background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                     .padding(horizontal = 10.dp,vertical = 4.dp),verticalAlignment = Alignment.CenterVertically) {
-                    LensButton(Icons.Outlined.ChevronLeft,"返回") { if (selected != null) pick = "" else { search = false; query = "" } }
+                    LensButton(Icons.Outlined.ChevronLeft,"返回",onCanvas=true) { if (selected != null) pick = "" else { search = false; query = "" } }
                     Text(if (selected == null) "搜索直播" else "节目单与线路",Modifier.weight(1f).padding(start = 12.dp),
-                        style = typography.titleMedium,color = pearl)
-                    LensButton(Icons.Outlined.EditCalendar,"设置节目单",action = openGuide)
+                        style = typography.titleMedium,color = palette.onSurface)
+                    LensButton(Icons.Outlined.EditCalendar,"设置节目单",onCanvas=true,action = openGuide)
                 }
             } else if (compact) CompactStationBar(source.name,{ manage=true },{ group="全部"; search=true },
                 { force++ },{ validation=""; adding=true })
-            else Spacer(Modifier.fillMaxWidth().background(ink).windowInsetsTopHeight(WindowInsets.statusBars))
+            else Spacer(Modifier.fillMaxWidth().background(if (onCanvas) palette.background else ink)
+                .windowInsetsTopHeight(WindowInsets.safeDrawing))
             if (search && selected == null) QuickSearch(query,"频道名或节目名",
                 Modifier.padding(horizontal = layout.edge,vertical = 10.dp).fillMaxWidth().focusRequester(focus)) {
                 query = it
                 scope.launch { state.scrollToItem(0) }
             }
             if (selected != null) ProgrammeGuide(model,selected,programmes(selected),now,jump,openGuide) { tune(selected,it) }
-            else LazyColumn(Modifier.fillMaxSize().consumeWindowInsets(WindowInsets.statusBars),state,
+            else LazyColumn(Modifier.fillMaxSize().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),state,
                 contentPadding = PaddingValues(bottom = phoneDockClearance)) {
                 if (!search && !compact) item("cover") {
                     RoomCover("television",prior?.name ?: "电视直播", when {

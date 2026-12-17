@@ -41,7 +41,7 @@ import kotlinx.coroutines.flow.drop
         RoomPhoto(model,Modifier.matchParentSize())
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to ink.copy(.63f),.45f to Color.Transparent,.95f to ink.copy(.38f))))
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(0f to ink.copy(.94f),.45f to ink.copy(.54f),1f to Color.Transparent)))
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .padding(start = 16.dp,end = 16.dp,top = 4.dp,bottom = if(insetCard) 17.dp else 38.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 RoomBrand()
@@ -145,10 +145,14 @@ import kotlinx.coroutines.flow.drop
                 }
             }
         }
-        if (scrolled) Row(Modifier.fillMaxWidth().background(ink).statusBarsPadding().padding(start = 18.dp,end = 8.dp)
-            .heightIn(min = 56.dp),verticalAlignment = Alignment.CenterVertically) {
-            Text("我的放映室",Modifier.weight(1f),style = typography.titleLarge,color = pearl)
-            LensButton(Icons.Outlined.Search,"查找设置") { search = true }
+        val header by animateFloatAsState(if (scrolled) 1f else 0f,
+            tween(if (reduce) 0 else 150,easing=glide),label="我的标题栏")
+        FollowHeader(model,Screen.Mine,header > .62f)
+        if (header > 0f) Row(Modifier.fillMaxWidth().graphicsLayer { alpha = header }
+            .background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+            .padding(start = 18.dp,end = 8.dp).heightIn(min = 56.dp),verticalAlignment = Alignment.CenterVertically) {
+            Text("我的放映室",Modifier.weight(1f),style = typography.titleLarge,color = palette.onSurface)
+            LensButton(Icons.Outlined.Search,"查找设置",onCanvas=true) { search = true }
         }
     }
     if (search) CinemaSheet("查找设置",{ search = false; query = "" }) {

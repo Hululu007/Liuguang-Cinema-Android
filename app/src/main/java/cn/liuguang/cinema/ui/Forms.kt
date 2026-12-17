@@ -85,7 +85,9 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
         scrimColor = Color(0x8206111b)) {
         Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,palette.surface.copy(.985f))
-            .navigationBarsPadding().imePadding().padding(horizontal = 18.dp).padding(bottom = 16.dp),
+            .windowInsetsPadding(WindowInsets.safeDrawing.union(phoneBottom)
+                .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
+            .imePadding().padding(horizontal = 18.dp).padding(bottom = 16.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 9.dp)
                 .size(36.dp,4.dp).background(palette.outline.copy(.44f),glassPill))

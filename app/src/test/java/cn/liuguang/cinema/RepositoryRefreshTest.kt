@@ -64,6 +64,31 @@ class RepositoryRefreshTest {
         }
     }
 
+    @Test fun manualImportRetriesDisconnectOnceButNeverRetriesHttpOrCancelledCalls() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            val address = server.url("/config").toString()
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AT_START))
+            server.enqueue(MockResponse().setBody(text))
+            val response = RepositoryTransport.fetchImport(address,false)
+            assertEquals(text,RepositoryTransport.content(response))
+            assertEquals(2,server.requestCount)
+            repeat(2) { server.takeRequest() }
+            for (code in listOf(401,403,429,503)) {
+                server.enqueue(MockResponse().setResponseCode(code))
+                val error = runCatching { RepositoryTransport.fetchImport(address,false) }.exceptionOrNull()
+                assertTrue(error is UserProblem)
+                assertNotNull(server.takeRequest(1,TimeUnit.SECONDS))
+            }
+            server.enqueue(MockResponse().setSocketPolicy(SocketPolicy.NO_RESPONSE))
+            val call = launch(Dispatchers.IO) { RepositoryTransport.fetchImport(address,false) }
+            assertNotNull(server.takeRequest(4,TimeUnit.SECONDS))
+            call.cancelAndJoin()
+            assertTrue(call.isCancelled)
+            assertEquals(7,server.requestCount)
+        }
+    }
+
     @Test fun cancellationDoesNotStartBackup() = runBlocking {
         MockWebServer().use { server ->
             server.start()

@@ -42,7 +42,7 @@ import java.time.format.DateTimeFormatter
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
             0f to ink.copy(.86f), .38f to ink.copy(.65f), .80f to ink.copy(.08f),1f to Color.Transparent)))
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(ink.copy(.48f),Color.Transparent,ink.copy(.55f)))))
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .padding(start = 19.dp,end = 12.dp,top = 4.dp,bottom = if (landscape) 24.dp else 36.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f),verticalAlignment = Alignment.CenterVertically,

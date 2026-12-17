@@ -81,8 +81,9 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
     } else 0.dp
     // Each destination owns its top inset while the outgoing page is still visible.
     // Moving the entire shell here made the source jump by the height of the status bar.
-    val insets = if (!layout.rail)
-        WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) else WindowInsets.safeDrawing
+    // Root lists extend behind the floating dock and the gesture handle. Child pages
+    // own their bottom inset so navigating never changes the exiting list's height.
+    val insets = if (!layout.rail) WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal) else WindowInsets.safeDrawing
     val returnFromPlayer = remember { Animatable(1f) }
     LaunchedEffect(player,layout.reduce,theatre) {
         when {
@@ -143,7 +144,9 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
                         holder.SaveableStateProvider(screen.name) {
                             val status = if (layout.rail || screen.underStatusBar(layout)) Modifier
                                 else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-                            Box(Modifier.fillMaxSize().then(status)) {
+                            val bottom = if (!layout.rail && (destination.depth > 1 || screen !in Screen.primary))
+                                Modifier.windowInsetsPadding(phoneBottom) else Modifier
+                            Box(Modifier.fillMaxSize().then(status).then(bottom)) {
                             when (screen) {
                                 Screen.Home -> CompositionLocalProvider(LocalCatalogNotice provides if (headerNotice) notices else null) { Home(model) }
                                 Screen.Sources -> Sources(model)
@@ -222,7 +225,8 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
         if (!activity.inPip && !headerNotice) {
             if(tvHome) SnackbarHost(notices,Modifier.align(Alignment.CenterEnd).padding(end=layout.safeTv)
                 .widthIn(max=layout.width*.42f))
-            else SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).padding(bottom = if (dock) 85.dp else 12.dp))
+            else SnackbarHost(notices, Modifier.align(Alignment.BottomCenter).windowInsetsPadding(phoneBottom)
+                .padding(bottom = if (dock) 85.dp else 12.dp))
         }
     }
 }

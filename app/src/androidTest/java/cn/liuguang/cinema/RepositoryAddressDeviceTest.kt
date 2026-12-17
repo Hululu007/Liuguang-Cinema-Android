@@ -43,6 +43,9 @@ class RepositoryAddressDeviceTest {
                     log("batch=${batch.size} imported=${imported.entries.size} failed=${imported.failed} unread=${imported.unread}")
                     assertTrue(imported.entries.map { it.origin }.containsAll(batch))
                     assertTrue(imported.unread.isEmpty())
+                    val onDisk = Catalog(context,Vault(context))
+                    onDisk.load()
+                    assertTrue(onDisk.sites().map { it.hash } == source.sites().map { it.hash })
                     if (imported.entries.any { repo -> repo.sites.any { it.directApi.isNotEmpty() } })
                         assertTrue(imported.preferred(null)?.directApi?.isNotEmpty() == true)
                 }
@@ -63,8 +66,11 @@ class RepositoryAddressDeviceTest {
                     }
                 }
                 vault.flush()
-                val after = Catalog(context,Vault(context))
+                val reader = Vault(context)
+                val after = Catalog(context,reader)
                 after.load()
+                log("roundtrip sites=${source.sites().size} restored=${after.sites().size} bytes=${vault.string("repos").toByteArray().size} readError=${reader.errors.value.isNotEmpty()}")
+                assertTrue(reader.errors.value.isEmpty())
                 assertTrue(source.sites().map { it.hash } == after.sites().map { it.hash })
                 log("reopened=${after.entries.value.size} sites=${after.sites().size} failures=${failures.size}")
                 assertTrue("Failed inputs $failures",failures.isEmpty())

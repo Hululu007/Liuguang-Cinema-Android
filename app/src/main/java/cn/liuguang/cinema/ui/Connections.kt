@@ -11,6 +11,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.catalog.DirectoryHost
@@ -81,7 +82,7 @@ import kotlinx.coroutines.withContext
         Head("片源管理", { model.back() }, actions = {
             Tool(Icons.Outlined.QrCodeScanner, "扫码填写仓库地址") { scan.launch(scanOptions("扫描仓库地址")) }
         })
-        LazyColumn(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 820.dp).fillMaxSize(), contentPadding = PaddingValues(LocalLayout.current.edge),
+        LazyColumn(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 820.dp).fillMaxSize().testTag("source-manager"), contentPadding = PaddingValues(LocalLayout.current.edge),
             verticalArrangement = Arrangement.spacedBy(13.dp)) {
             item {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {

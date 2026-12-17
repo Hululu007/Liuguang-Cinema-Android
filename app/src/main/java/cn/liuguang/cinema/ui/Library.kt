@@ -162,6 +162,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
         }
     }
     Column(Modifier.fillMaxSize()) {
+        if (phone && (!searching || managing)) FollowHeader(model,Screen.Library,managing)
         if (phone && !searching && !managing) {
             RoomCover("archive","媒体库",if (privateMode) "无痕观看中" else if (counts.first == 0 && counts.second == 0) "观看记录和收藏会保存在这里" else
                 "${counts.first} 条记录  ·  ${counts.second} 部收藏",compact = items.isNotEmpty() || tab != 0,tools = {
@@ -170,7 +171,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                 LensButton(Icons.Outlined.AddLink,"打开链接或磁力") { model.promptStream = true }
             })
         } else if (managing) {
-            if (phone) Box(Modifier.fillMaxWidth().background(ink).windowInsetsTopHeight(WindowInsets.statusBars))
+            if (phone) Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.safeDrawing))
             Box {
                 Row(Modifier.fillMaxWidth().padding(horizontal = layout.edge),verticalAlignment = Alignment.CenterVertically) {
                     Tool(Icons.Outlined.Close,"退出管理") { exitBatch() }
@@ -181,7 +182,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                 }
             }
         } else if (phone) {
-            LensBar("查找媒体",{ searching = false; term = "" })
+            LensBar(model,Screen.Library,"查找媒体",{ searching = false; term = "" })
         } else Head(if (screen == Screen.Library) "媒体库" else screen.title,
             if (screen == Screen.Library) null else ({ model.back() })) {
             Tool(Icons.Outlined.Search, "查找媒体") { searching = !searching; term = "" }

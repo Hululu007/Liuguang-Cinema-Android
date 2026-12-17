@@ -29,18 +29,21 @@ import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 
-@Composable internal fun LensBar(title: String, back: () -> Unit, solid: Boolean = true,
-                                  actions: @Composable RowScope.() -> Unit = {}) {
+@Composable internal fun LensBar(model: CinemaModel, page: Screen, title: String, back: () -> Unit,
+                                 solid: Boolean = true, actions: @Composable RowScope.(Boolean) -> Unit = {}) {
     val reduce = LocalLayout.current.reduce
     val shade by animateFloatAsState(if (solid) 1f else 0f,tween(if (reduce) 0 else 165),label = "顶栏遮罩")
-    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(ink.copy(.36f+.64f*shade),ink.copy(shade))))
-        .windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+    val top = lerp(ink.copy(.58f),palette.background,shade)
+    val onCanvas = if (LocalDaylight.current.light) top.compositeOver(ink).luminance() > .20f else shade >= .55f
+    FollowHeader(model,page,onCanvas)
+    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(top,lerp(ink.copy(0f),palette.background,shade))))
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
         .padding(start = 8.dp,end = 8.dp).heightIn(min = 58.dp),verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-        LensButton(Icons.AutoMirrored.Outlined.ArrowBack,"返回",action = back)
-        Text(title,Modifier.weight(1f),color = pearl,style = typography.titleMedium,
+        LensButton(Icons.AutoMirrored.Outlined.ArrowBack,"返回",onCanvas=onCanvas,action = back)
+        Text(title,Modifier.weight(1f),color = if (onCanvas) palette.onSurface else pearl,style = typography.titleMedium,
             fontWeight = FontWeight.SemiBold, maxLines = 1,overflow = TextOverflow.Ellipsis)
-        actions()
+        actions(onCanvas)
     }
 }
 
@@ -85,7 +88,7 @@ import cn.liuguang.cinema.data.*
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(
             light.skyTop.copy(.58f),light.skyTop.copy(.82f),ink.copy(.92f)))))
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to ink.copy(.60f),.56f to Color.Transparent,1f to ink.copy(.9f))))
-        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+        Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .padding(horizontal = if (compact) 12.dp else 17.dp)
             .padding(top = if (compact) 60.dp else 68.dp,bottom = if (compact) 22.dp else 34.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 14.dp)) {
@@ -226,8 +229,8 @@ import cn.liuguang.cinema.data.*
                 }
             }
         }
-        LensBar(if (raised) film.name else site?.name ?: "影片详情",{ model.back() },raised) {
-            LensButton(Icons.Outlined.Search,"搜索同名作品") { model.searchFor(film.name,"") }
+        LensBar(model,Screen.Detail,if (raised) film.name else site?.name ?: "影片详情",{ model.back() },raised) { onCanvas ->
+            LensButton(Icons.Outlined.Search,"搜索同名作品",onCanvas=onCanvas) { model.searchFor(film.name,"") }
             if (raised && film.lines.isNotEmpty()) LensButton(Icons.Filled.PlayArrow,"播放当前选集",true) { model.play(model.currentPlayback()) }
         }
     }

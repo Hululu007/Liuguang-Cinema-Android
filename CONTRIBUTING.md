@@ -44,8 +44,12 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `PictureDeviceTest` | `-e picture 1` | 合成片、显示能力与路径判断、开关切换及输出帧，需先准备下文中的文件 |
 | `ExternalPlayerDeviceTest` | `-e picture 1` | Android 10 及以上由独立测试 APK 接收视频，检查内容授权、起播位置及返回暂停状态 |
 | `PlayerSettingsDeviceTest` | `-e videoMenu 1` | 在空白调试配置中检查默认值、弹层选择与关闭 |
+| `VaultDeviceTest` | 无网络，调试包 | 在真实 Android Keystore 读回 8 KiB 到 2 MiB 的多段记录，检查长度、篡改、截断与错用记录名 |
+| `HomeDeviceTest#immersiveCatalogSurfaces` | `-e catalog 1 -e header 1 -e palette all` | 手机上分别启用手势、三键、挖孔屏。四主题逐个验证海报、吸顶、回滚三态的图标、触控安全区和分类接缝，保存到调试包的 `files/header` |
 | `RepositoryAddressDeviceTest` | `-e configTest 1 -e batch 1` | 专用模拟器依次验证批量导入、单独导入、刷新与加密存储重读。仅请求本人允许测试的配置 |
 | `StageReviewTest` | `-e review 1 -e palette all -e pages empty,liveOnly,catalog,detail,live,player,land,playback` | 检查四套主题与横竖屏。输出放在模拟器调试包专用的 `files/review` |
+
+Android 8 的大记录回归使用系统 Keystore。密文继续使用 v1 的 12 字节随机 IV、原记录名作为附加认证数据和整条记录的 16 字节认证标签。用 16 KiB 输入分段，结束时验证长度。解密成功前不暴露任何片段。升级测试使用上一版正式签名 APK 和非空数据，不得卸载、清数据或换密钥。
 
 仓库回归要分清用户直接输入的地址、集合发现的子地址与电脑同步地址。后两类在首次读取、加密存储重读、手动或定时刷新、备用地址和重定向时都保留公网限制。用 `RepositoryRefreshTest` 检查旧记录兼容及本机测试服务器的请求次数。导入和刷新不执行仓库组件。不要把真实仓库、访问凭据或测试输出放进提交。
 

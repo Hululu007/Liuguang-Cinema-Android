@@ -1,6 +1,15 @@
 package cn.liuguang.cinema.data
 
+import java.io.EOFException
+import java.io.IOException
+import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.UnknownHostException
 import java.nio.ByteBuffer
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
 import java.security.GeneralSecurityException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -13,6 +22,29 @@ internal object RepositoryTransport {
 
     suspend fun fetch(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23) =
         Net.read(address,headers,publicOnly=publicOnly,timeoutSeconds=timeoutSeconds)
+
+    /** Retry a directly entered GET once within its remaining budget. Never retry a
+     * status response, a TLS or parsing error, a child URL, a peer request or a refresh. */
+    suspend fun fetchImport(address: String, publicOnly: Boolean): WebResult {
+        if (publicOnly) return fetch(address,true)
+        val started = System.nanoTime()
+        return try { fetch(address,false) }
+        catch (failure: IOException) {
+            currentCoroutineContext().ensureActive()
+            // OkHttp wraps a dropped connection before the response headers in a plain
+            // IOException. Never traverse a TLS, policy or protocol exception to retry it.
+            val cause = generateSequence<Throwable>(failure) { it.cause }.take(4)
+                .firstOrNull { it.javaClass != IOException::class.java }
+            if (cause !is SocketException && cause !is SocketTimeoutException &&
+                cause !is UnknownHostException && cause !is EOFException) throw failure
+            val remaining = 23_000L - (System.nanoTime() - started) / 1_000_000L
+            if (remaining < 1500L) throw failure
+            withTimeoutOrNull(minOf(8000L,remaining)) {
+                delay(360)
+                fetch(address,false)
+            } ?: throw failure
+        }
+    }
 
     fun content(response: WebResult): String = content(response.bytes,response.headers["Content-Type"].orEmpty())
 

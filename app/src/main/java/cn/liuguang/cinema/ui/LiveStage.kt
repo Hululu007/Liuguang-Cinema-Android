@@ -104,17 +104,17 @@ import coil3.compose.SubcomposeAsyncImage
 
 /** With limited vertical room, the source name also opens source management. */
 @Composable internal fun CompactStationBar(name: String,select: () -> Unit,find: () -> Unit,refresh: () -> Unit,add: () -> Unit) {
-    Row(Modifier.fillMaxWidth().background(ink).windowInsetsPadding(WindowInsets.statusBars.only(WindowInsetsSides.Top))
+    Row(Modifier.fillMaxWidth().background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
         .padding(horizontal=8.dp,vertical=4.dp),verticalAlignment=Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min=48.dp).focusRing(radius,Optic.Cinema).clip(radius)
+        Row(Modifier.weight(1f).heightIn(min=48.dp).focusRing(radius,Optic.Control).clip(radius)
             .clickable(role=Role.Button,onClickLabel="切换直播源",onClick=select).padding(horizontal=6.dp),
             horizontalArrangement=Arrangement.spacedBy(6.dp),verticalAlignment=Alignment.CenterVertically) {
-            if (LocalLayout.current.width >= 320.dp) Icon(Icons.Outlined.LiveTv,null,Modifier.size(21.dp),tint=signal)
-            Text(name,Modifier.weight(1f,false),style=typography.titleMedium,color=pearl,maxLines=1,overflow=TextOverflow.Ellipsis)
-            Icon(Icons.Outlined.ExpandMore,"切换直播源",Modifier.size(18.dp),tint=pearl)
+            if (LocalLayout.current.width >= 320.dp) Icon(Icons.Outlined.LiveTv,null,Modifier.size(21.dp),tint=LocalDaylight.current.mark)
+            Text(name,Modifier.weight(1f,false),style=typography.titleMedium,color=palette.onSurface,maxLines=1,overflow=TextOverflow.Ellipsis)
+            Icon(Icons.Outlined.ExpandMore,"切换直播源",Modifier.size(18.dp),tint=palette.onSurface)
         }
-        LensButton(Icons.Outlined.Search,"搜索频道",action=find)
-        LensButton(Icons.Outlined.Refresh,"刷新频道",action=refresh)
-        if(LocalLayout.current.width >= 350.dp) LensButton(Icons.Outlined.Add,"添加直播源",action=add)
+        LensButton(Icons.Outlined.Search,"搜索频道",onCanvas=true,action=find)
+        LensButton(Icons.Outlined.Refresh,"刷新频道",onCanvas=true,action=refresh)
+        if(LocalLayout.current.width >= 350.dp) LensButton(Icons.Outlined.Add,"添加直播源",onCanvas=true,action=add)
     }
 }

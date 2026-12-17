@@ -18,6 +18,7 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.*
@@ -32,37 +33,51 @@ import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.*
 
-@Composable private fun HomeBar(model: CinemaModel, solid: Boolean, modifier: Modifier = Modifier) {
+@Composable private fun HomeBar(model: CinemaModel, collapse: State<Float>, modifier: Modifier = Modifier) {
     val site = model.selected
     val layout = LocalLayout.current
-    val inset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
-    val shade by animateFloatAsState(if (solid) 1f else 0f,tween(if (layout.reduce) 0 else 180),label = "顶部遮罩")
-    Row(modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(ink.copy(.5f+.5f*shade),ink.copy(shade))))
-        .padding(top = inset, start = 16.dp, end = 9.dp,bottom = 3.dp).heightIn(min = 56.dp),
+    val sky = LocalDaylight.current
+    val canvas = palette.background
+    val amount = collapse.value
+    // Finish the transition before the poster leaves the title. The last stop is
+    // exactly the tab surface so a pinned header and the categories read as one piece.
+    val top = lerp(ink.copy(.58f),lerp(canvas,sky.rail.copy(alpha=1f),.30f),amount)
+    val floor = lerp(ink.copy(0f),canvas,amount)
+    val onCanvas = if (sky.light) top.compositeOver(ink).luminance() > .20f else amount >= .55f
+    FollowHeader(model,Screen.Home,onCanvas)
+    val content = if (onCanvas) palette.onSurface else pearl
+    val optic = if (onCanvas) Optic.Control else Optic.Cinema
+    val button = if (onCanvas) palette.surfaceContainerHigh.copy(.72f) else sky.cinemaFill.copy(.48f)
+    Row(modifier.fillMaxWidth().testTag("vod-title")
+        .background(Brush.verticalGradient(listOf(top,floor)))
+        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+        .padding(start = 16.dp,end = 9.dp,bottom = 3.dp).heightIn(min = 56.dp),
         verticalAlignment = Alignment.CenterVertically) {
-        Row(Modifier.weight(1f).heightIn(min = 48.dp).focusRing(radius,Optic.Cinema).clip(radius)
+        Row(Modifier.weight(1f).heightIn(min = 48.dp).focusRing(radius,optic).clip(radius)
             .clickable(role = Role.Button,onClickLabel = if (site == null) "片源管理" else "切换仓库或站点") {
                 if (site == null) model.go(Screen.Sources) else model.picker = true
             },verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            CinemaMark(Modifier.size(27.dp))
+            CinemaMark(Modifier.size(27.dp),content)
             Text(site?.name ?: "流光影院", Modifier.weight(1f,false),style = typography.titleLarge,
-                color = pearl, fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
-            if (site != null) Icon(Icons.Outlined.ExpandMore,null,Modifier.size(19.dp),tint = pearl)
+                color = content,fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
+            if (site != null) Icon(Icons.Outlined.ExpandMore,null,Modifier.size(19.dp),tint = content)
         }
         Spacer(Modifier.width(4.dp))
         if (site != null) {
-            if (layout.width < 365.dp || LocalDensity.current.fontScale > 1.3f) LensButton(Icons.Outlined.Search,"搜索") { model.go(Screen.Search) }
-            else Box(Modifier.height(48.dp).focusRing(glassPill,Optic.Cinema).clip(glassPill)
+            if (layout.width < 365.dp || LocalDensity.current.fontScale > 1.3f)
+                LensButton(Icons.Outlined.Search,"搜索",onCanvas=onCanvas) { model.go(Screen.Search) }
+            else Box(Modifier.height(48.dp).focusRing(glassPill,optic).clip(glassPill)
                 .clickable(role = Role.Button) { model.go(Screen.Search) },contentAlignment = Alignment.Center) {
-                Row(Modifier.height(40.dp).glass(glassPill,Optic.Cinema,Color(0x65061420)).padding(horizontal = 13.dp),
+                Row(Modifier.height(40.dp).glass(glassPill,optic,button).padding(horizontal = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Icon(Icons.Outlined.Search,null,Modifier.size(20.dp),tint = pearl)
-                    Text("搜索",style = typography.labelLarge,color = pearl)
+                    Icon(Icons.Outlined.Search,null,Modifier.size(20.dp),tint = content)
+                    Text("搜索",style = typography.labelLarge,color = content)
                 }
             }
         }
-        if (site == null || layout.width >= 345.dp && LocalDensity.current.fontScale < 1.42f) LensButton(Icons.Outlined.History,"观看记录") { model.libraryTab = 0;model.go(Screen.Library) }
-        LensButton(Icons.Outlined.Layers,"片源管理") { model.go(Screen.Sources) }
+        if (site == null || layout.width >= 345.dp && LocalDensity.current.fontScale < 1.42f)
+            LensButton(Icons.Outlined.History,"观看记录",onCanvas=onCanvas) { model.libraryTab = 0;model.go(Screen.Library) }
+        LensButton(Icons.Outlined.Layers,"片源管理",onCanvas=onCanvas) { model.go(Screen.Sources) }
     }
 }
 
@@ -242,7 +257,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val page = model.page
     val layout = LocalLayout.current
     val scale = LocalDensity.current.fontScale
-    val inset = WindowInsets.statusBars.asPaddingValues().calculateTopPadding()
+    val inset = WindowInsets.safeDrawing.asPaddingValues().calculateTopPadding()
     val revision by model.store.revision.collectAsState()
     val films = page.current.films
     val history = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(14) }
@@ -269,16 +284,24 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val heroHeight = (layout.width * (if (site == null) 1.04f else .87f)).coerceIn(314.dp,450.dp) - (if (short) 62.dp else 0.dp) +
         ((scale - 1f).coerceAtLeast(0f)*130f).dp + inset + if (site == null && compactActions) 58.dp else 0.dp
     val density = LocalDensity.current
-    val shadePoint = with(density) { (heroHeight*.54f).roundToPx() }
-    val raised by remember(state,shadePoint) { derivedStateOf {
-        state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset >= shadePoint
-    } }
-    val navHeight = inset + 59.dp
+    val hasHero = site == null || featured.isNotEmpty()
+    var navHeight by remember(inset,scale) { mutableStateOf(inset + 59.dp) }
+    val travel = with(density) { (heroHeight-navHeight).toPx().coerceAtLeast(1f) }
+    // Drive the material with distance, not a delayed timer. Reversing a swipe must
+    // reverse the shade at once and a category without a cover must start pinned.
+    val collapse = remember(state,hasHero,travel) {
+        derivedStateOf(structuralEqualityPolicy()) {
+            if (!hasHero || state.firstVisibleItemIndex > 0) 1f
+            else {
+                val t = ((state.firstVisibleItemScrollOffset / travel - .22f) / .48f).coerceIn(0f,1f)
+                t * t * (3f - 2f * t)
+            }
+        }
+    }
     var categoryHeight by remember(scale) { mutableStateOf(48.dp) }
     val showMenu = site != null && menu.isNotEmpty()
     NextCatalog(model,state,remaining.size)
     if (showFilter) FilterPanel(model,filters) { showFilter = false }
-    val hasHero = site == null || featured.isNotEmpty()
     val grid = @Composable {
         LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("vod-list"),state,
             contentPadding = PaddingValues(top = if (hasHero) 0.dp else navHeight, bottom = phoneDockClearance),
@@ -352,13 +375,23 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
         if (showMenu) {
             // Keep the same tab row and its horizontal scroll position while it moves
             // from just under the feature to its pinned position below the title.
+            val surface = palette.background
             Row(Modifier.fillMaxWidth().offset {
                 val limit = navHeight.roundToPx()
                 val top = if (hasHero && state.firstVisibleItemIndex == 0)
                     (heroHeight + 12.dp).roundToPx() - state.firstVisibleItemScrollOffset else limit
                 IntOffset(0,maxOf(limit,top))
-            }.onSizeChanged { categoryHeight = with(density) { it.height.toDp() } }
-                .background(if(raised || !hasHero) palette.background else Color.Transparent),verticalAlignment = Alignment.CenterVertically) {
+            }.testTag("vod-categories").onSizeChanged { categoryHeight = with(density) { it.height.toDp() } }
+                .drawBehind {
+                    val alpha = collapse.value
+                    if (alpha > 0f) {
+                        drawRect(surface.copy(alpha))
+                        val depth = 9.dp.toPx()
+                        drawRect(Brush.verticalGradient(listOf(surface.copy(alpha*.86f),surface.copy(0f)),
+                            size.height,size.height+depth),androidx.compose.ui.geometry.Offset(0f,size.height),
+                            androidx.compose.ui.geometry.Size(size.width,depth))
+                    }
+                },verticalAlignment = Alignment.CenterVertically) {
                 CategoryStrip(menu.map { it.name },menu.indexOfFirst { it.id == page.category },Modifier.weight(1f)) {
                     if (menu[it].id != page.category) model.load(menu[it].id, emptyMap())
                 }
@@ -366,7 +399,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                 if (filters.isNotEmpty()) Tool(if (page.filters.isEmpty()) Icons.Outlined.FilterList else Icons.Outlined.FilterAlt,"筛选") { showFilter = true }
             }
         }
-        HomeBar(model,solid = raised || !hasHero)
+        HomeBar(model,collapse,Modifier.onSizeChanged { navHeight = with(density) { it.height.toDp() } })
         if (page.loading && !page.more) LinearProgressIndicator(
             Modifier.fillMaxWidth().padding(top = navHeight).height(2.dp),color = signal,trackColor = Color.Transparent)
     }

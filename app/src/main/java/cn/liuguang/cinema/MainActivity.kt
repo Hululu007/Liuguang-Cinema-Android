@@ -9,6 +9,7 @@ import android.view.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.SystemBarStyle
 import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
@@ -37,7 +38,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CinemaData.initialize(this)
-        enableEdgeToEdge()
+        // Keep the actual navigation area transparent on API 26–28 too. Both icon
+        // tones are owned by the active surface below, independent of system dark mode.
+        val clearBar = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = clearBar, navigationBarStyle = clearBar)
         multiWindow = isInMultiWindowMode
         if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
         if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
@@ -58,13 +62,18 @@ class MainActivity : ComponentActivity() {
                 val light = palette.background.luminance() > .5f
                 val fold = rememberFold(this)
                 val display = LocalLayout.current
-                val darkHeader = fold != null && !fold.vertical || model.screen.underStatusBar(fold?.area(display) ?: display)
+                val drawnTop = model.screen.underStatusBar(fold?.area(display) ?: display)
+                val header = remember(model.screen,drawnTop) { mutableStateOf(false) }
+                val darkHeader = fold != null && !fold.vertical || drawnTop && !header.value
                 val settings by model.store.revision.collectAsState()
                 val awake = remember(settings) { model.store.flag("awake", true) }
                 val theatre = display.tv && display.rail && display.width > display.height
-                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,darkHeader,awake,model.screen) {
+                LaunchedEffect(light,player,darkHeader) {
+                    WindowCompat.getInsetsController(window,window.decorView).isAppearanceLightStatusBars =
+                        light && !player && !darkHeader
+                }
+                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,awake,model.screen) {
                     val bars = WindowCompat.getInsetsController(window, window.decorView)
-                    bars.isAppearanceLightStatusBars = light && !player && !darkHeader
                     bars.isAppearanceLightNavigationBars = light && (!player || split == true)
                     bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     when {
@@ -75,7 +84,9 @@ class MainActivity : ComponentActivity() {
                     if (player && awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
-                WindowStage(model,fold) { CinemaShell(model,this) }
+                CompositionLocalProvider(LocalHeaderSurface provides header) {
+                    WindowStage(model,fold) { CinemaShell(model,this) }
+                }
             }
         }
     }

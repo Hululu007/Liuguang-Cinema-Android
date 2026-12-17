@@ -175,6 +175,75 @@ class HomeDeviceTest {
         ui.onNodeWithTag("vod-featured").assertIsDisplayed()
     }
 
+    /** On a disposable phone choose the navigation mode outside the test. Never alter
+     * a user's system navigation preferences. Capture both sides of the very same scroll. */
+    @Test fun immersiveCatalogSurfaces() {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("header") == "1" && android.os.Build.FINGERPRINT.contains("sdk"))
+        val activity = ui.activity
+        val window = activity.window
+        val before = model.appearance
+        val layout = model.layoutMode
+        val output = java.io.File(activity.getExternalFilesDir(null),"header").apply { mkdirs() }
+        fun capture(theme: String, stage: String, canvas: Boolean) {
+            ui.waitForIdle()
+            SystemClock.sleep(520)
+            val bounds = ui.onNodeWithTag("nav-Home").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            val icon = ui.onNodeWithContentDescription("片源管理").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            ui.runOnIdle {
+                val view = window.decorView
+                val compat = androidx.core.view.WindowCompat.getInsetsController(window,view)
+                val bars = checkNotNull(androidx.core.view.ViewCompat.getRootWindowInsets(view))
+                val edge = bars.getInsets(androidx.core.view.WindowInsetsCompat.Type.systemBars() or
+                    androidx.core.view.WindowInsetsCompat.Type.displayCutout())
+                val light = theme.endsWith("Light")
+                report("$theme $stage top=${edge.top} bottom=${edge.bottom} statusDark=${compat.isAppearanceLightStatusBars} navDark=${compat.isAppearanceLightNavigationBars} iconTop=${icon.top} dockBottom=${bounds.bottom}")
+                assertEquals("status tone at $stage",light && canvas,compat.isAppearanceLightStatusBars)
+                assertEquals("navigation tone at $stage",light,compat.isAppearanceLightNavigationBars)
+                assertTrue(icon.top >= edge.top-1)
+                assertTrue(bounds.bottom <= view.height - edge.bottom + 1)
+            }
+            val bitmap = checkNotNull(runner.uiAutomation.takeScreenshot())
+            try {
+                java.io.File(output,"$theme-$stage.png").outputStream().use {
+                    check(bitmap.compress(android.graphics.Bitmap.CompressFormat.PNG,100,it))
+                }
+            } finally { bitmap.recycle() }
+        }
+        try {
+            ui.runOnIdle { model.layoutMode = LayoutMode.Phone }
+            loadFilms()
+            ready { !busy }
+            ui.runOnIdle { model.message = "" }
+            val themes = listOf("classicLight","classicDark","summerLight","summerNight").filter {
+                args.getString("palette","all") in listOf("all",it)
+            }
+            assertTrue(themes.isNotEmpty())
+            for (theme in themes) {
+                ui.runOnIdle { model.appearance = theme }
+                val list = ui.onNodeWithTag("vod-list")
+                list.performScrollToIndex(0)
+                capture(theme,"cover",false)
+                list.performScrollToIndex(9)
+                capture(theme,"pinned",true)
+                val title = ui.onNodeWithTag("vod-title").fetchSemanticsNode().boundsInRoot
+                val tabs = ui.onNodeWithTag("vod-categories").fetchSemanticsNode().boundsInRoot
+                assertEquals("tabs meet the title",title.bottom,tabs.top,1f)
+                list.performScrollToIndex(0)
+                capture(theme,"returned",false)
+                ui.onNodeWithText("电影").performClick()
+                ready { page.category == "1" && !page.loading }
+                ui.onNodeWithTag("vod-featured").assertDoesNotExist()
+                capture(theme,"category",true)
+                ui.onNodeWithText("推荐").performClick()
+                ready { page.category.isEmpty() && !page.loading }
+            }
+        } finally {
+            ui.runOnIdle { model.appearance = before; model.layoutMode = layout }
+        }
+    }
+
     @Test fun importedCatalogFiltersPagesAndRestoresPosition() {
         loadFilms()
         ui.onNodeWithTag("vod-empty").assertDoesNotExist()
@@ -190,8 +259,22 @@ class HomeDeviceTest {
         assertTrue(model.page.current.films.all { it.year == "2026" && it.area == "英国" })
         ui.onNodeWithTag("vod-list").performScrollToIndex(12)
         ready { page.current.films.size > 12 && !page.loading }
-        ui.onNodeWithTag("vod-list").performScrollToIndex(14)
-        ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed().performClick()
+        // Posters, lists and pinned filters have different item indices.
+        val list = ui.onNodeWithTag("vod-list")
+        val poster = ui.onNodeWithText("海的尽头是灯塔 2")
+        list.performScrollToNode(hasText("海的尽头是灯塔 2"))
+        // A lazy list can report visibility behind the floating dock or the pinned tabs.
+        val regular = ui.onAllNodesWithTag("vod-categories").fetchSemanticsNodes().firstOrNull()
+        val top = regular?.boundsInRoot?.bottom ?: list.fetchSemanticsNode().boundsInRoot.top
+        val bottom = ui.onNodeWithTag("nav-Home").fetchSemanticsNode().boundsInRoot.top
+        val center = poster.fetchSemanticsNode().boundsInRoot.center.y
+        val distance = center - (top + bottom) / 2f
+        list.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(0f,distance) }
+        ui.waitForIdle()
+        val visible = poster.fetchSemanticsNode().boundsInRoot.center.y
+        report("catalog tap center=$center -> $visible in $top..$bottom")
+        assertTrue(visible in top..bottom)
+        poster.assertIsDisplayed().performClick()
         ready { detail?.film?.id == "13" && detail?.loading == false }
         ui.onNodeWithContentDescription("返回").performClick()
         ready { screen == Screen.Home }
@@ -206,16 +289,19 @@ class HomeDeviceTest {
     }
     @Test fun pinPickAndKeepLayoutPerSite() {
         loadFilms()
+        val first = model.selected!!.hash
+        val compact = ui.onAllNodesWithTag("compact-home").fetchSemanticsNodes().isNotEmpty()
+        val key = if (compact) "catalogLayout.small." else "catalogLayout."
+        preferences.set(model.store,key+first to model.store.string(key+first))
         ui.onNodeWithContentDescription("片单布局").performClick()
         ui.onNodeWithText("详细列表").performClick()
-        val first = model.selected!!.hash
-        ready { store.string("catalogLayout."+first) == "List" }
+        ready { store.string(key+first) == "List" }
         ui.onNodeWithText("星海片库").performClick()
         ui.onNodeWithContentDescription("置顶银幕精选").performClick()
         ui.onNodeWithContentDescription("取消置顶银幕精选").assertExists()
         ui.onNodeWithText("银幕精选").performClick()
         ready { selected?.key == "local-1" && !page.loading }
-        assertTrue(model.store.string("catalogLayout."+model.selected!!.hash).isBlank())
+        assertTrue(model.store.string(key+model.selected!!.hash).isBlank())
         ui.onNodeWithText("银幕精选").performClick()
         ui.onNodeWithText("星海片库").performClick()
         ready { selected?.hash == first && !page.loading }
@@ -250,7 +336,10 @@ class HomeDeviceTest {
         assertTrue(second.hash in model.store.array("pinnedSites").strings())
         assertFalse(model.store.flag("share." + second.hash,true))
         ui.onNodeWithText("站点 6").performScrollTo().performClick()
-        ui.onNodeWithText("银幕精选").performScrollTo().assertIsDisplayed()
+        val manager = ui.onNodeWithTag("source-manager")
+        manager.performScrollToNode(hasText("银幕精选"))
+        ui.onNodeWithText("银幕精选").assertIsDisplayed()
+        manager.performScrollToNode(hasContentDescription("管理家庭放映室"))
         ui.onNodeWithContentDescription("管理家庭放映室").performScrollTo().performClick()
         ui.onNodeWithText("移除仓库").performScrollTo().performClick()
         ui.onNodeWithText("移除").performClick()

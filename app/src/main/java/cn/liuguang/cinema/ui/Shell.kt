@@ -32,8 +32,8 @@ import cn.liuguang.cinema.player.*
 import kotlinx.coroutines.delay
 
 private data class Destination(val page: Screen,val depth: Int)
-private val pageArrival = CubicBezierEasing(.18f,.7f,.24f,1f)
-private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
+private val pageArrival = CubicBezierEasing(.05f,.7f,.1f,1f)
+private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
 
 @Composable fun CinemaShell(model: CinemaModel, activity: MainActivity) {
     val layout = LocalLayout.current
@@ -75,6 +75,13 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
     val tvFocus = remember(theatre) { if(theatre) TvFocus() else null }
     val dock = atRoot && !theatre && !player
     val page = rememberPageLayer(dock && model.ready)
+    // Pause offscreen GPU backdrop re-recording while a screen transition is animating so 120Hz stays silky.
+    LaunchedEffect(model.screen, model.stack.size, page) {
+        if (page == null) return@LaunchedEffect
+        page.paused = true
+        delay(235)
+        page.paused = false
+    }
     val dockSpace = if (dock && layout.tablet && layout.rail) {
         val engine by PlaybackService.instance.collectAsState()
         if (engine?.current?.audio == true) 158.dp else 88.dp
@@ -89,7 +96,7 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
         when {
             layout.reduce || theatre -> returnFromPlayer.snapTo(1f)
             player -> returnFromPlayer.snapTo(0f)
-            returnFromPlayer.value != 1f -> returnFromPlayer.animateTo(1f,tween(210,easing=pageArrival))
+            returnFromPlayer.value != 1f -> returnFromPlayer.animateTo(1f,tween(175,easing=pageArrival))
         }
     }
     val frame = if (player || tvHome || theatre && model.screen==Screen.Detail) Modifier else Modifier.windowInsetsPadding(insets)
@@ -114,27 +121,26 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
                                 val sign = if (tabs) {
                                     if (Screen.primary.indexOf(targetState.page) > Screen.primary.indexOf(initialState.page)) 1 else -1
                                 } else if (forward) 1 else -1
-                                // Fade through the canvas so small type and translucent panels never double up.
-                                val enter = fadeIn(tween(178,72,easing = pageArrival))
-                                val leave = fadeOut(tween(95,easing = pageDeparture))
-                                when {
-                                    // Move within a short reach of the active tab. The dock travels
-                                    // the full distance, the content never crosses an entire screen.
-                                    tabs && !layout.tv -> (enter + slideInHorizontally(tween(286,32,easing = pageArrival)) {
-                                        sign * minOf(it / 9,offset * 2)
-                                    }) togetherWith (leave + slideOutHorizontally(tween(128,easing = pageDeparture)) {
-                                        -sign * minOf(it / 18,offset)
+                                // Zero-delay overlapping motion: incoming page begins immediately with emphasized deceleration.
+                                val enterFade = fadeIn(tween(175, easing = pageArrival))
+                                val leaveFade = fadeOut(tween(130, easing = pageDeparture))
+                                val spec = when {
+                                    tabs && !layout.tv -> (enterFade + slideInHorizontally(tween(215, easing = pageArrival)) {
+                                        sign * minOf(it / 14, offset)
+                                    }) togetherWith (leaveFade + slideOutHorizontally(tween(155, easing = pageDeparture)) {
+                                        -sign * minOf(it / 22, offset / 2)
                                     })
-                                    tabs -> fadeIn(tween(135,65,easing = glide)) togetherWith
-                                        fadeOut(tween(80,easing = pageDeparture))
-                                    targetState.page == Screen.Search -> (enter + slideInVertically(tween(210,easing = glide)) { -offset }) togetherWith leave
-                                    initialState.page == Screen.Search && !forward -> enter togetherWith
-                                        (leave + slideOutVertically(tween(150,easing = glide)) { -offset })
-                                    forward -> (enter + slideInHorizontally(tween(300,24,easing = pageArrival)) { minOf(it/6,offset*3) }) togetherWith
-                                        (leave + scaleOut(tween(170,easing = glide),targetScale = .983f))
-                                    else -> (enter + scaleIn(tween(240,easing = glide),initialScale = .982f)) togetherWith
-                                        (leave + slideOutHorizontally(tween(146,easing = pageDeparture)) { minOf(it/7,offset*2) })
+                                    tabs -> fadeIn(tween(145, easing = pageArrival)) togetherWith
+                                        fadeOut(tween(105, easing = pageDeparture))
+                                    targetState.page == Screen.Search -> (enterFade + slideInVertically(tween(205, easing = pageArrival)) { -offset }) togetherWith leaveFade
+                                    initialState.page == Screen.Search && !forward -> enterFade togetherWith
+                                        (leaveFade + slideOutVertically(tween(150, easing = pageDeparture)) { -offset })
+                                    forward -> (enterFade + slideInHorizontally(tween(240, easing = pageArrival)) { minOf(it / 5, offset * 4) }) togetherWith
+                                        (leaveFade + scaleOut(tween(195, easing = pageArrival), targetScale = .968f))
+                                    else -> (enterFade + scaleIn(tween(215, easing = pageArrival), initialScale = .968f)) togetherWith
+                                        (leaveFade + slideOutHorizontally(tween(190, easing = pageArrival)) { minOf(it / 4, offset * 4) })
                                 }
+                                spec.apply { targetContentZIndex = targetState.depth.toFloat() }
                             }
                         }, label = "页面") { destination ->
                             val screen = destination.page
@@ -166,6 +172,7 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
                                 Screen.Cast -> Cast(model)
                                 Screen.Ai, Screen.Caption -> CaptionSettings(model, screen)
                                 Screen.Data -> LocalData(model)
+                                Screen.SystemAdapt -> SystemAdapt(model)
                                 Screen.About -> About(model)
                                 Screen.Player -> Unit
                             }
@@ -181,13 +188,16 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
         if (model.ready && tvRoot && tvFocus != null) TvNavigation(model,tvFocus)
         if (model.ready && !theatre && !player) {
             androidx.compose.animation.AnimatedVisibility(dock,Modifier.align(Alignment.BottomCenter),
-                enter=if (layout.reduce) EnterTransition.None else fadeIn(tween(180,50)) +
-                    slideInVertically(tween(280,35,easing=pageArrival)) { it / 2 },
-                exit=if (layout.reduce) ExitTransition.None else fadeOut(tween(115)) +
-                    slideOutVertically(tween(150,easing=pageDeparture)) { it / 3 }
+                enter=if (layout.reduce) EnterTransition.None else fadeIn(tween(165, easing = pageArrival)) +
+                    slideInVertically(tween(205, easing = pageArrival)) { it / 2 },
+                exit=if (layout.reduce) ExitTransition.None else fadeOut(tween(115, easing = pageDeparture)) +
+                    slideOutVertically(tween(145, easing = pageDeparture)) { it / 2 }
             ) { PhoneDock(model,page) }
         }
         if (model.picker) SourcePicker(model)
+        if (model.ready && !activity.inPip && !player) model.directoryRequest?.let { DirectoryReview(model,it) }
+        if (model.ready && !activity.inPip && !player) model.biliVerification?.let { BiliVerificationSheet(model, it) }
+        if (model.ready && !activity.inPip && !player) model.spiderAction?.let { SpiderActionSheet(model, it) }
         val shared = model.shareInput
         if (shared != null) key(shared) { ShareSheet(model,shared) }
         else if (model.pendingShare.isNotEmpty() && CloudShare.parse(model.pendingShare) != null) {
@@ -204,7 +214,8 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
             val origin = "来源 · " + raw.label()
             val action = if (isMedia) "播放" else "导入"
             val dismiss = { model.pendingShare = "" }
-            fun open() {
+            if (raw.web() || raw.mediaUrl()) {
+                fun open() {
                 if (raw != model.pendingShare) return
                 model.pendingShare = ""
                 if (isMedia) model.play(Playback(singleFilm(raw.label(), raw, if ('?' in raw) "ephemeral:direct" else "direct")))
@@ -221,6 +232,13 @@ private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
                     }
                 }
             } else Confirm(title,origin,action,dismiss,::open)
+            } else {
+                LaunchedEffect(raw) {
+                    if (raw != model.pendingShare) return@LaunchedEffect
+                    model.pendingShare = ""
+                    model.searchFor(raw.take(128), "")
+                }
+            }
         }
         if (!activity.inPip && !headerNotice) {
             if(tvHome) SnackbarHost(notices,Modifier.align(Alignment.CenterEnd).padding(end=layout.safeTv)

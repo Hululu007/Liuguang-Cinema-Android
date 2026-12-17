@@ -22,15 +22,19 @@ enum class Provider(val label: String, val web: String = "", val realm: String =
     val browser get() = !server && this != ALI
 }
 data class Account(val type: Provider, val name: String, val url: String = "", val login: String = "",
-                   val secret: String = "", val userId: String = "", val id: String = UUID.randomUUID().toString()) {
+                   val secret: String = "", val userId: String = "", val id: String = UUID.randomUUID().toString(),
+                   val refreshToken: String = "", val expiresAt: Long = 0L) {
+    internal val aliWeb get() = type == Provider.ALI && refreshToken.isNotEmpty()
     val source get() = "server:$id"
     fun json() = JSONObject().put("type",type.name).put("name",name).put("url",url).put("login",login)
         .put("secret",secret).put("userId",userId).put("id",id)
+        .apply { if (aliWeb) put("refreshToken",refreshToken).put("expiresAt",expiresAt) }
     override fun toString() = type.label
     companion object {
         fun read(store: Vault): List<Account> = store.array("accounts").objects().mapNotNull { row ->
             val type = Provider.entries.firstOrNull { it.name == row.text("type") } ?: return@mapNotNull null
-            Account(type,row.text("name"),row.text("url"),row.text("login"),row.text("secret"),row.text("userId"),row.text("id"))
+            Account(type,row.text("name"),row.text("url"),row.text("login"),row.text("secret"),row.text("userId"),row.text("id"),
+                if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0))
         }
         fun save(store: Vault, accounts: List<Account>) = store.put("accounts", JSONArray(accounts.map { it.json() }))
     }
@@ -50,17 +54,77 @@ fun String.domain(name: String) = this == name || endsWith(".$name")
 private const val aliRoot = "https://openapi.alipan.com/adrive/v1.0/"
 private const val baiduRoot = "https://pan.baidu.com/api/"
 
+/** Local-only cloud settings; all values stay in the encrypted Vault. */
+internal object CloudSettings {
+    const val ACCEL = "cloud.accel"
+    const val THREADS = "cloud.threads"
+    const val CHUNK = "cloud.chunkMb"
+    const val PANSOO_KEY = "cloud.panSoo.apiKey"
+    const val DEFAULT_ACCEL = true
+    const val DEFAULT_THREADS = 3
+    const val DEFAULT_CHUNK = 2
+    data class Accel(val enabled: Boolean = DEFAULT_ACCEL, val threads: Int = DEFAULT_THREADS, val chunkMb: Int = DEFAULT_CHUNK)
+
+    fun threads(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, 6) ?: DEFAULT_THREADS
+    fun chunkMb(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, 8) ?: DEFAULT_CHUNK
+    fun parse(enabledRaw: String?, threadsRaw: String?, chunkRaw: String?): Accel =
+        Accel(enabledRaw?.lowercase() !in setOf("false", "0"), threads(threadsRaw), chunkMb(chunkRaw))
+    fun read(store: Vault): Accel = parse(
+        store.string(ACCEL, DEFAULT_ACCEL.toString()),
+        store.string(THREADS, DEFAULT_THREADS.toString()),
+        store.string(CHUNK, DEFAULT_CHUNK.toString()))
+    fun reset(store: Vault) {
+        store.put(ACCEL, null)
+        store.put(THREADS, null)
+        store.put(CHUNK, null)
+    }
+    fun validPanSooKey(value: String): Boolean =
+        value.length in 12..512 && value.all { it.code < 128 && (it.isLetterOrDigit() || it in "-_.") }
+    fun panSooConfigured(store: Vault): Boolean = validPanSooKey(store.string(PANSOO_KEY).trim())
+    fun savePanSooKey(store: Vault, raw: String): Boolean {
+        val key = raw.trim()
+        if (!validPanSooKey(key)) return false
+        store.put(PANSOO_KEY, key)
+        return true
+    }
+    fun removePanSooKey(store: Vault) { store.put(PANSOO_KEY, null) }
+}
+
+/** Keeps the cloud account list as the single local encrypted credential store. */
+internal object CloudCredentials {
+    fun secret(store: Vault, type: Provider): String =
+        Account.read(store).firstOrNull { it.type == type && it.secret.isNotBlank() }?.secret.orEmpty()
+    fun saved(store: Vault, type: Provider): Boolean = secret(store, type).isNotBlank()
+    fun replace(store: Vault, account: Account) {
+        val all = Account.read(store)
+        val index = all.indexOfFirst { it.id == account.id || it.type == account.type && it.name.equals(account.name, true) }
+        val next = all.toMutableList()
+        if (index >= 0) next[index] = account else next.add(0, account)
+        Account.save(store, next)
+    }
+    fun remove(store: Vault, type: Provider): Boolean {
+        val all = Account.read(store)
+        val next = all.filterNot { it.type == type }
+        if (next.size == all.size) return false
+        Account.save(store, next)
+        return true
+    }
+}
+
 object Servers {
     private fun origin(url: String) = url.toHttpUrl().let { Triple(it.scheme,it.host,it.port) }
     private fun jellyAuth(account: Account) = "MediaBrowser Client=\"LiuguangCinema\", Device=\"Android\", DeviceId=\"${account.id}\", Version=\"3.0\""
     private fun headers(a: Account): Map<String,String> = when (a.type) {
         Provider.DAV -> if (a.login.isNotBlank()) mapOf("Authorization" to Credentials.basic(a.login,a.secret,Charsets.UTF_8)) else emptyMap()
         Provider.JELLY, Provider.EMBY -> mapOf("X-Emby-Token" to a.secret, "Authorization" to jellyAuth(a))
-        Provider.ALI -> mapOf("Authorization" to "Bearer ${a.secret}")
+        Provider.ALI -> mapOf("Authorization" to "Bearer ${a.secret}", "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'))
         else -> mapOf("Cookie" to a.secret, "Referer" to a.type.web)
     }
     private suspend fun json(url: String, headers: Map<String,String>, value: JSONObject? = null): JSONObject {
-        val data = Net.read(url,headers,method = if (value != null) "POST" else "GET", body = value?.body())
+        val cloud = url.toHttpUrl().host in setOf("openapi.alipan.com","api.alipan.com","drive-pc.quark.cn",
+            "drive.quark.cn","pc-api.uc.cn","pan.baidu.com")
+        val data = Net.read(url,headers,method = if (value != null) "POST" else "GET", body = value?.body(),
+            publicOnly = cloud, follow = !cloud)
         return JSONObject(data.text())
     }
     private fun JSONObject.requireCloud(): JSONObject {
@@ -84,13 +148,20 @@ object Servers {
                 result
             }
             Provider.ALI -> {
-                val reply = json(aliRoot + "user/getDriveInfo",headers(a),JSONObject())
-                a.copy(userId = reply.getString("default_drive_id"))
+                if (a.aliWeb) {
+                    if (a.secret.isBlank() || a.userId.isBlank()) loginError()
+                    folder(a)
+                    a
+                } else {
+                    val reply = json(aliRoot + "user/getDriveInfo",headers(a),JSONObject())
+                    a.copy(userId = reply.requireLogin("default_drive_id"))
+                }
             }
             else -> { folder(a); a }
         }
     }
-    suspend fun folder(a: Account, path: String = "", term: String = "", marker: String = ""): Folder {
+    suspend fun folder(account: Account, path: String = "", term: String = "", marker: String = "", store: Vault? = null): Folder {
+        val a = AliSession.active(account,store)
         val auth = headers(a)
         val page = marker.toIntOrNull()?.coerceIn(1,10000) ?: 1
         return when(a.type) {
@@ -123,7 +194,8 @@ object Servers {
                 val body = JSONObject().put("drive_id",a.userId).put("limit",100).put("marker",marker)
                 if (term.isEmpty()) body.put("parent_file_id",path.ifBlank { "root" })
                 else body.put("query","name match \"${term.replace("\"","").replace("\\","")}\"")
-                val reply = json(aliRoot+"openFile/"+ if (term.isEmpty()) "list" else "search",auth,body)
+                val reply = json(AliSession.url(a,if (term.isEmpty()) "list" else "search"),auth,body)
+                if (reply.optJSONArray("items") == null) throw UserProblem("阿里云盘未返回文件目录，请重新授权")
                 Folder(reply.objects("items").map { RemoteFile(it.text("file_id"), it.text("name"), it.text("type") == "folder", it.optLong("size")) },
                     reply.text("next_marker"))
             }
@@ -153,7 +225,8 @@ object Servers {
     private fun uc(account: Account, action: String) = if (account.type == Provider.UC)
         "https://pc-api.uc.cn/1/clouddrive/file/$action?pr=UCBrowser&fr=pc"
         else "https://${if (action == "download") "drive" else "drive-pc"}.quark.cn/1/clouddrive/file/$action?pr=ucpro&fr=pc"
-    suspend fun play(a: Account, item: RemoteFile, store: Vault): Playback {
+    suspend fun play(account: Account, item: RemoteFile, store: Vault): Playback {
+        val a = AliSession.active(account,store)
         if (item.directory || item.id.isBlank()) throw UserProblem("请选择媒体文件")
         val credentials = headers(a)
         val url = when (a.type) {
@@ -162,7 +235,7 @@ object Servers {
                 if (!item.id.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) throw UserProblem("媒体 ID 无效")
                 "${a.url}/${if (item.audio) "Audio" else "Videos"}/${item.id}/stream?static=true"
             }
-            Provider.ALI -> json(aliRoot+"openFile/getDownloadUrl", credentials,
+            Provider.ALI -> json(AliSession.url(a,"getDownloadUrl"), credentials,
                 JSONObject().put("drive_id",a.userId).put("file_id",item.id)).text("url")
             Provider.BAIDU -> json(urlParams(baiduRoot+"filemetas", "fsids" to "[${item.id}]","dlink" to 1, "web" to 1,"app_id" to 250528,
                 "channel" to "chunlei"),credentials).requireCloud().objects("list").firstOrNull()?.text("dlink").orEmpty()

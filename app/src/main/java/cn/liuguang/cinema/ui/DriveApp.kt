@@ -1,103 +1,160 @@
 package cn.liuguang.cinema.ui
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.verify.domain.DomainVerificationManager
 import android.content.pm.verify.domain.DomainVerificationUserState
 import android.net.Uri
-import androidx.core.net.toUri
 import android.os.Build
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.outlined.OpenInNew
-import androidx.compose.material3.Text
-import androidx.compose.runtime.*
-import androidx.compose.ui.Modifier
-import androidx.compose.ui.platform.LocalContext
-import androidx.lifecycle.compose.LifecycleResumeEffect
-import cn.liuguang.cinema.data.Provider
-import cn.liuguang.cinema.data.domain
+import androidx.core.net.toUri
+import cn.liuguang.cinema.data.*
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.security.MessageDigest
 
-internal data class DriveApp(val id: String, val label: String, val browser: Boolean = false)
+/** Cross-checked against each publisher's public Digital Asset Links. Android 8–11
+ * cannot expose per-host verification. Key rotation works via signing lineage on 9+. */
+private const val ucPublisher = "bbe2ff269828a0d922498ee87f65afe769c27d62f489d5c19b9cc6c444c80811"
+private val aliPublishers = setOf("9829ab3ff912e3cc33d519da65af54f0c5ae8dc0b5fe6b77ce87700019288884")
+private val baiduPublishers = setOf(
+    "ff01dae39d79db3ccc86dd75233168fbb718ff37fa6d7a4cb6be117ed1b32af2",
+    "a2849692699d788121c196ec0b2c93861baf62c7a4d930d01390f8a24e0cc06c",
+    "a7e3aed11f2ef4a6c90db40405231c8fdfa4108b7efed605fa65c03dd250fa27")
+private val biliPublishers = setOf(
+    "93ba270f5521139ecafe4bb638ac5b1198bc548f62d9fd8f8580a079faf5910e",
+    "3f94437a010dc70e2340e0c6c27898a95276af5c1382d69a49a8ffc325600ef5")
+internal data class DriveApp(val id: String, val publishers: Set<String>)
 
-internal fun Provider.clients() = when (this) {
-    Provider.ALI -> listOf(DriveApp("com.alicloud.databox","阿里云盘"))
-    Provider.QUARK -> listOf(DriveApp("com.quark.clouddrive","夸克网盘"),DriveApp("com.quark.browser","夸克",true))
-    Provider.UC -> listOf(DriveApp("com.UCMobile","UC 浏览器",true))
-    Provider.BAIDU -> listOf(DriveApp("com.baidu.netdisk","百度网盘"))
-    else -> emptyList()
+internal fun LoginSite.clients(): List<DriveApp> = when (this) {
+    LoginSite.ALI -> listOf(DriveApp("com.alicloud.databox",aliPublishers))
+    LoginSite.QUARK -> listOf(DriveApp("com.quark.browser",setOf(ucPublisher)),DriveApp("com.quark.clouddrive",setOf(ucPublisher)))
+    LoginSite.UC -> listOf(DriveApp("com.UCMobile",setOf(ucPublisher)))
+    LoginSite.BAIDU -> listOf(DriveApp("com.baidu.netdisk",baiduPublishers), DriveApp("com.baidu.netdisk.samsung",baiduPublishers))
+    LoginSite.BILI -> listOf(DriveApp("tv.danmaku.bili",biliPublishers),
+        DriveApp("tv.danmaku.bilibilihd",biliPublishers), DriveApp("com.bilibili.app.in",biliPublishers))
 }
 
-private fun PackageManager.front(app: DriveApp): Intent? =
-    (getLaunchIntentForPackage(app.id) ?: getLeanbackLaunchIntentForPackage(app.id))
-        ?.takeIf { it.component?.packageName == app.id }
+private val appStoreHosts = setOf("play.google.com","apps.apple.com","app.mi.com","sj.qq.com","www.coolapk.com","coolapk.com")
+private fun isDownloadLanding(raw: String): Boolean {
+    val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return true
+    val host = uri.host?.lowercase().orEmpty()
+    val path = uri.path?.lowercase().orEmpty()
+    return host in appStoreHosts || host.contains("appstore") || host.contains("download") ||
+        path.contains("/download") || path.contains("/appstore") || path.contains("/market")
+}
 
-/** A fresh intent with no account data, incoming intent flags, extras, or redirect target. */
-internal fun Provider.startApp(context: Context): DriveApp? =
-    openClient({ context.packageManager.front(it) }) { context.startActivity(it) }
-
-internal fun Provider.openClient(resolve: (DriveApp) -> Intent?, launch: (Intent) -> Unit): DriveApp? {
-    for (app in clients()) {
-        val main = runCatching { resolve(app) }.getOrNull()?.takeIf { it.component?.packageName == app.id } ?: continue
-        if (app.browser) {
-            val site = Intent(Intent.ACTION_VIEW, web.toUri()).setPackage(app.id).addCategory(Intent.CATEGORY_BROWSABLE)
-            if (runCatching { launch(site) }.isSuccess) return app
+/** Real client links only; never a store/download landing page or generic chooser. */
+internal fun LoginSite.destinationLinks(content: String): List<String> {
+    val encoded = java.net.URLEncoder.encode(content, "UTF-8").replace("+", "%20")
+    val parsed = runCatching { okhttp3.HttpUrl.Companion.run { content.toHttpUrlOrNull() } }.getOrNull()
+    val links = ArrayList<String>()
+    when (this) {
+        LoginSite.BILI -> links.add("bilibili://browser?url=$encoded")
+        LoginSite.ALI -> {
+            links.add("smartdrive://webview?url=$encoded")
+            links.add("alipan://webview?url=$encoded")
+            links.add("https://www.alipan.com/applink?url=$encoded")
         }
-        val front = Intent(Intent.ACTION_MAIN).setComponent(main.component).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        if (runCatching { launch(front) }.isSuccess) return app
+        LoginSite.QUARK -> {
+            // Direct Quark scan-confirm endpoint skips the su.quark.cn shortlink download interstitial.
+            val token = parsed?.queryParameter("token").orEmpty()
+            val cid = parsed?.queryParameter("client_id").orEmpty().ifBlank { "386" }
+            if (parsed?.host == "su.quark.cn" && token.isNotBlank()) {
+                links.add(urlParams("https://b.quark.cn/apps/DuJrlezmS/routes/EATJRLSvv",
+                    "uc_param_str" to "dsdnfrpfbivesscpgimibtbmnijblauputogpintnwktprchmt",
+                    "token" to token, "client_id" to cid))
+            }
+        }
+        LoginSite.UC -> {
+            // Direct UC scan_confirm route skips the su.uc.cn shortlink download interstitial.
+            val token = parsed?.queryParameter("token").orEmpty()
+            val cid = parsed?.queryParameter("client_id").orEmpty().ifBlank { "381" }
+            if (parsed?.host == "su.uc.cn" && token.isNotBlank()) {
+                links.add(urlParams("https://broccoli.uc.cn/apps/ZY5qIZiK/routes/scan_confirm",
+                    "token" to token, "client_id" to cid, "uc_biz_str" to "S:custom|C:titlebar_fix"))
+            }
+        }
+        LoginSite.BAIDU -> {
+            links.add("bdnetdisk://n/action.BROWSER?url=$encoded")
+            links.add("baiduyun://webview?url=$encoded")
+        }
     }
-    return null
+    links.add(content)
+    return links.distinct().filterNot(::isDownloadLanding)
+}
+internal fun LoginSite.destinations(content: String): List<Uri> = destinationLinks(content).map { it.toUri() }
+
+/** Checks whether a verified first-party client is installed on this device. */
+internal fun LoginSite.installedClient(context: Context): String? {
+    val pm = context.packageManager
+    return clients().firstOrNull { it.signedByPublisher(pm) }?.id
 }
 
-// Keep authentication within the first-party site. An app handoff is permitted only
-// for a verified HTTPS login link selected by the user on that site. Never forward
-// an intent: payload, javascript: URL, custom scheme or unverified redirect.
+/** Explicit user-initiated fallback after saving QR to album: opens the verified official client so the user can scan from album. */
+internal fun LoginSite.launchVerifiedClient(context: Context): Boolean {
+    val pm = context.packageManager
+    val pkg = installedClient(context) ?: return false
+    val intent = pm.getLaunchIntentForPackage(pkg)?.apply {
+        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+    } ?: return false
+    return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+}
+
 internal fun Provider.loginHost(uri: Uri): Boolean = !server && uri.scheme == "https" &&
     uri.userInfo == null && (uri.port == -1 || uri.port == 443) && uri.host?.lowercase()?.domain(realm) == true
 
-internal fun Provider.tryVerifiedLogin(context: Context, current: Uri, url: Uri): Boolean {
-    if (Build.VERSION.SDK_INT < 31 || !loginHost(current) || !loginHost(url)) return false
-    val host = url.host ?: return false
-    if (listOf("login","authorize","passport").none { it in host.lowercase() || it in url.path.orEmpty().lowercase() }) return false
-    val manager = context.getSystemService(DomainVerificationManager::class.java) ?: return false
-    return clients().any { app ->
-        runCatching {
-            val state = manager.getDomainVerificationUserState(app.id)
-            if (state?.isLinkHandlingAllowed != true ||
-                state.hostToStateMap[host] != DomainVerificationUserState.DOMAIN_STATE_VERIFIED) return@runCatching false
-            context.startActivity(Intent(Intent.ACTION_VIEW,url).setPackage(app.id).addCategory(Intent.CATEGORY_BROWSABLE))
-            true
-        }.getOrDefault(false)
-    }
+@Suppress("DEPRECATION")
+private fun DriveApp.signedByPublisher(pm: PackageManager): Boolean = runCatching {
+    val certificates = if (Build.VERSION.SDK_INT >= 28) {
+        val info = pm.getPackageInfo(id,PackageManager.GET_SIGNING_CERTIFICATES).signingInfo ?: return false
+        if (info.hasMultipleSigners()) return false
+        info.signingCertificateHistory
+    } else pm.getPackageInfo(id,PackageManager.GET_SIGNATURES).signatures?.takeIf { it.size == 1 }
+    certificates?.any { MessageDigest.getInstance("SHA-256").digest(it.toByteArray()).hex() in publishers } == true
+}.getOrDefault(false)
+
+private fun DriveApp.verifiedHost(context: Context, host: String): Boolean {
+    if (Build.VERSION.SDK_INT < 31 || host.isEmpty()) return false
+    return runCatching {
+        val state = context.getSystemService(DomainVerificationManager::class.java)?.getDomainVerificationUserState(id)
+        state?.isLinkHandlingAllowed == true &&
+            state.hostToStateMap[host] == DomainVerificationUserState.DOMAIN_STATE_VERIFIED
+    }.getOrDefault(false)
 }
 
-@Composable internal fun DriveAppAction(provider: Provider, enabled: Boolean, onReturn: () -> Unit = {}) {
-    val context = LocalContext.current
-    var launched by remember(provider) { mutableStateOf<DriveApp?>(null) }
-    var left by remember(provider) { mutableStateOf(false) }
-    var note by remember(provider) { mutableStateOf("") }
-    val returned by rememberUpdatedState(onReturn)
-    LifecycleResumeEffect(provider) {
-        val app = launched
-        if (left && app != null) {
-            left = false
-            launched = null
-            note = if (provider == Provider.ALI) "已从${app.label}返回。使用开放平台令牌连接个人网盘。"
-                else "已从${app.label}返回。请继续在官网确认并连接账号。"
-            returned()
+internal enum class Handoff { SENT, NO_APP, UNSUPPORTED }
+
+/** Only the generated code can supply a destination. Never launch an app homepage,
+ * intent from a web page, generic chooser, store or browser fallback. */
+internal fun LoginCode.authorize(context: Context): Handoff {
+    val pm = context.packageManager
+    val host = content.toUri().host.orEmpty()
+    return deliver({ app -> app.signedByPublisher(pm) || app.verifiedHost(context,host) },
+        { intent ->
+            @Suppress("DEPRECATION")
+            pm.queryIntentActivities(intent,PackageManager.MATCH_DEFAULT_ONLY)
+                .firstOrNull { it.activityInfo?.let { info ->
+                    info.packageName == intent.`package` && info.exported && info.enabled && info.applicationInfo.enabled
+                } == true }?.activityInfo?.let { ComponentName(it.packageName,it.name) }
+        },context::startActivity)
+}
+
+internal fun LoginCode.deliver(trust: (DriveApp) -> Boolean, resolve: (Intent) -> ComponentName?,
+                               launch: (Intent) -> Unit): Handoff {
+    if (content.isEmpty()) return Handoff.UNSUPPORTED
+    val destinations = site.destinations(content)
+    var trusted = false
+    for (app in site.clients()) {
+        if (!trust(app)) continue
+        trusted = true
+        for (destination in destinations) {
+            fun clean() = Intent(Intent.ACTION_VIEW,destination).setPackage(app.id)
+            val component = runCatching { resolve(clean()) }.getOrNull()?.takeIf { it.packageName == app.id } ?: continue
+            val name = component.className.lowercase()
+            if (listOf("download","appstore","market","install").any { it in name }) continue
+            if (runCatching { launch(clean().setComponent(component)) }.isSuccess) return Handoff.SENT
         }
-        onPauseOrDispose { if (launched != null) left = true }
     }
-    val label = if (provider == Provider.UC) "UC 浏览器" else provider.label
-    Action("打开${label}登录", Icons.AutoMirrored.Outlined.OpenInNew, enabled = enabled, modifier = Modifier.fillMaxWidth()) {
-        val opened = provider.startApp(context)
-        launched = opened
-        note = if (opened != null) "" else when (provider) {
-            Provider.ALI -> "未找到可打开的阿里云盘。可直接使用开放平台令牌。"
-            Provider.QUARK -> "未找到夸克网盘或夸克，可继续网页登录。"
-            else -> "未找到可打开的$label，可继续网页登录。"
-        }
-    }
-    if (note.isNotBlank()) Text(note,style = typography.bodySmall,color = palette.onSurfaceVariant)
+    return if (trusted) Handoff.UNSUPPORTED else Handoff.NO_APP
 }

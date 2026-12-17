@@ -21,8 +21,8 @@ internal val LocalCoverRoute = compositionLocalOf<CoverRoute?> { null }
     return with(route.transition) {
         val key = rememberSharedContentState(origin to film.identity)
         this@coverFlight.sharedBounds(key,route.visibility,
-            boundsTransform = { _,_ -> tween(320,easing = glide) },
-            enter = fadeIn(tween(185,easing = glide)),exit = fadeOut(tween(155,easing = releaseLight)),
+            boundsTransform = { _,_ -> tween(245,easing = glide) },
+            enter = fadeIn(tween(145,easing = glide)),exit = fadeOut(tween(110,easing = releaseLight)),
             resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds)
     }
 }

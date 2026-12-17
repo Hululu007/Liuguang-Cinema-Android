@@ -185,12 +185,9 @@ import kotlinx.coroutines.*
         loading = true
         scope.launch {
             try {
-                val raw = task()
-                if (service.current?.historyKey == key) {
-                    state.load(raw, kind)
-                    model.alert("已载入$kind")
-                    state.dismissDrawer()
-                }
+                state.load(key,kind,read=task)
+                model.alert("已载入$kind")
+                if (state.drawer==menu) state.dismissDrawer()
             } catch (ex: Exception) { if (ex !is CancellationException) model.alert(ex.forUser()) }
             finally { loading = false }
         }
@@ -376,26 +373,32 @@ import kotlinx.coroutines.*
                     }
                 }
                 if (messages) item {
-                    Toggle("显示弹幕", state.commentStatus.ifBlank { if (state.comments.isEmpty()) "尚未载入弹幕" else "已载入 ${state.comments.size} 条" }, state.showComments) { state.showComments = it }
+                    Toggle("显示弹幕", state.searchStatus.ifBlank { state.commentStatus }.ifBlank { if (state.comments.isEmpty()) "尚未载入弹幕" else "已载入 ${state.comments.size} 条" }, state.showComments) { state.showComments = it }
                     if (!item.live) Entry("匹配在线弹幕",state.window?.let { "${it.match.title} · ${it.match.episode.title}" }
                         ?: "按片名、分集或 B 站编号选择",Icons.AutoMirrored.Outlined.ManageSearch) {
                         if (!loading) state.drawer = Drawer.Match
                     }
                     if (state.window != null) TextButton({ state.clearComments() }) { Text("停止在线加载") }
-                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
                         Action("导入弹幕", Icons.Outlined.Forum) { launch("弹幕") }
-                        Action("设置与屏蔽") { state.dismissDrawer(); model.go(Screen.Caption) }
+                        if (state.request!=null) Action("取消匹配") { state.cancelMatch() }
                     }
-                    OffsetControl(state.commentOffset) { state.commentOffset = it }
                 }
                 item {
                     val type = when { item.audio -> "歌词"; messages -> "弹幕"; else -> "字幕" }
                     OutlinedTextField(term, { term = it.take(4096) }, Modifier.fillMaxWidth(), label = { Text("在线${type}地址") }, singleLine = true)
                     Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween,verticalAlignment = Alignment.CenterVertically) {
                         PasteButton { term = it.trim() }
-                        Action("加载$type", enabled = !loading && term.web()) { read(type) { Net.read(term).text() } }
+                        Action("加载$type", enabled = !loading && term.web()) { read(type) {
+                            if (messages) withContext(Dispatchers.IO) {
+                                CommentPayload.decode(Net.read(term,limit=CommentPayload.LIMIT).bytes)
+                            } else Net.read(term).text()
+                        } }
                     }
                     if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+                }
+                if (messages) item {
+                    DanmakuControls(model,true,if (!item.live) ({ state.matchComments() }) else null)
                 }
             }
             Drawer.Info -> {

@@ -5,7 +5,6 @@ import android.content.Context
 import androidx.javascriptengine.*
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
@@ -50,7 +49,7 @@ object WidgetEngine {
     private val safeId = Regex("[a-zA-Z0-9_.:-]{1,128}")
     private val identifier = Regex("""[A-Za-z_][\w]*(?:\.[A-Za-z_][\w]*){0,3}""")
     private val version = Regex("""[0-9]{1,8}(?:\.[0-9]{1,8}){0,3}""")
-    private val guard = Mutex()
+    private val guard = cn.liuguang.cinema.catalog.ScriptSandbox.guard
     private val memories = java.util.concurrent.ConcurrentHashMap<String,String>()
     private fun label(raw: Any?): String = if (raw is JSONObject)
         listOf("zh-CN","zh-Hans","zh","default","en").firstNotNullOfOrNull { raw.text(it).takeIf(String::isNotBlank) }.orEmpty()

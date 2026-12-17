@@ -44,7 +44,9 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `PictureDeviceTest` | `-e picture 1` | 合成片、显示能力与路径判断、开关切换及输出帧，需先准备下文中的文件 |
 | `ExternalPlayerDeviceTest` | `-e picture 1` | Android 10 及以上由独立测试 APK 接收视频，检查内容授权、起播位置及返回暂停状态 |
 | `PlayerSettingsDeviceTest` | `-e videoMenu 1` | 在空白调试配置中检查默认值、弹层选择与关闭 |
+| `SettingSummaryDeviceTest` | 无额外参数 | 检查「我的」页长仓库计数、版本与联动状态。限制实际栏宽，验证换行、最后一个字符和相邻控件边界。另在系统大字号下浏览到页尾 |
 | `VaultDeviceTest` | 无网络，调试包 | 在真实 Android Keystore 读回 8 KiB 到 2 MiB 的多段记录，检查长度、篡改、截断与错用记录名 |
+| `PlatformDeviceTest` | 无参数 | 核对澎湃OS / 原生 Android 识别、焦点与实时通知构建、桌面双小部件刷新及已安装官方网盘/B 站客户端的签名与深链解析 |
 | `HomeDeviceTest#immersiveCatalogSurfaces` | `-e catalog 1 -e header 1 -e palette all` | 手机上分别启用手势、三键、挖孔屏。四主题逐个验证海报、吸顶、回滚三态的图标、触控安全区和分类接缝，保存到调试包的 `files/header` |
 | `RepositoryAddressDeviceTest` | `-e configTest 1 -e batch 1` | 专用模拟器依次验证批量导入、单独导入、刷新与加密存储重读。仅请求本人允许测试的配置 |
 | `StageReviewTest` | `-e review 1 -e palette all -e pages empty,liveOnly,catalog,detail,live,player,land,playback` | 检查四套主题与横竖屏。输出放在模拟器调试包专用的 `files/review` |
@@ -55,7 +57,7 @@ Android 8 的大记录回归使用系统 Keystore。密文继续使用 v1 的 12
 
 联动回归要在无痕关闭、未配对的空白调试配置中运行。可先运行 `VideoMenuDeviceTest`，保留同一配置再运行 `LinkedDeviceTest#windowsService`（由电脑端 `scripts/test-site-link-android.ps1` 提供临时邀请）。播放和遥控用例通过 `PlaybackTestSettings` 保存并恢复临时参数，包括无痕开关。联动测试会先确认本地已记录 41.412 秒。若前一用例遗留无痕，联动测试应直接报错，不得代替用户关闭隐私保护。
 
-提交前还要检查实际应用的导航、滚动、键盘输入、返回、横竖屏切换和系统权限拒绝。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 网络共享、HDR、振动、网盘登录等场景要有相应的设备或测试账号。
+提交前还要检查实际应用的导航、滚动、键盘输入、返回、横竖屏切换和系统权限拒绝。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 数据线（ADB 反向隧道）、HDR、振动、网盘登录等场景要有相应的设备或测试账号。
 
 ## 画质回归
 
@@ -104,9 +106,9 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 5. 上传经过签名验证的 APK、原生组件源码包及每个文件的 SHA-256。重新下载草稿附件，确认文件大小和摘要。核对签名证书，在手机与电视测试启动和媒体播放。验证完成后才能公开，复查标签、下载链接和应用内更新检查。失败时保留草稿与日志，不覆盖已推送的标签。
 
 ```powershell
-./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.1 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.1.apk
-./scripts/Test-ReleaseApk.ps1 -Tag v3.0.1 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.1.apk `
-    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.apk `
+./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.2 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.2.apk
+./scripts/Test-ReleaseApk.ps1 -Tag v3.0.2 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.2.apk `
+    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.1.apk `
     -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
-./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.1-native-sources.zip
+./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.2-native-sources.zip
 ```

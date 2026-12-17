@@ -10,6 +10,9 @@ import okhttp3.OkHttpClient;
 /** Binary directory contract. The host never dispatches player or proxy operations. */
 public abstract class Spider implements AutoCloseable {
     public String siteKey;
+    public com.github.catvod.utils.Local local;
+    public com.github.catvod.net.Net net = new com.github.catvod.net.Net();
+    public android.app.Activity getActivity() { return null; }
     private static volatile OkHttpClient transport;
 
     public static void installDirectoryTransport(OkHttpClient value) { transport = value; }
@@ -29,6 +32,16 @@ public abstract class Spider implements AutoCloseable {
         return searchContent(keyword, quick);
     }
     public String detailContent(List<String> ids) throws Exception { return ""; }
+    // Signatures referenced by older and newer spiders. DirectoryService only
+    // exposes home, category, search and detail to the caller.
+    public String playerContent(String flag, String id, List<String> vipFlags) throws Exception { return ""; }
+    public String liveContent(String url) throws Exception { return ""; }
+    public boolean manualVideoCheck() throws Exception { return false; }
+    public boolean isVideoFormat(String url) throws Exception { return false; }
+    public Object[] proxyLocal(Map<String,String> params) throws Exception { return null; }
+    public Object[] proxy(Map<String,String> params) throws Exception { return proxyLocal(params); }
+    public String action(String action) throws Exception { return ""; }
+    public void cancelByTag() {}
     public void destroy() {}
     @Override public void close() { destroy(); }
 }

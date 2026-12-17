@@ -24,6 +24,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.SystemIntegration
 import cn.liuguang.cinema.player.*
 import kotlinx.coroutines.*
 import org.json.JSONArray
@@ -127,6 +128,14 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
         addFiles(selected.mapNotNull { it.providerItem() }.distinct().take(24))
     }
     val tree = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri -> uri.providerItem()?.let { scan(it,true) } }
+    var mediaPermTick by remember { mutableIntStateOf(0) }
+    val hasMediaAccess = remember(mediaPermTick, context) {
+        SystemIntegration.hasMediaVisual(context) && SystemIntegration.hasMediaAudio(context)
+    }
+    val mediaPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        mediaPermTick++
+        if (result.values.any { it }) model.alert("已允许访问照片、视频和音频")
+    }
     fun pickVideos() {
         runCatching { album.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly)) }
             .onFailure { runCatching { picker.launch(arrayOf("video/*")) }.onFailure { model.alert("设备没有可用的视频选择器") } }
@@ -213,6 +222,10 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                             if (tab == 2 && !layout.tv) Action("相册视频",Icons.Outlined.VideoLibrary,true) { pickVideos() }
                             Action("选择文件", Icons.Outlined.FileOpen, tab == 3 || layout.tv) { pickFiles() }
                             Action("添加文件夹", Icons.Outlined.CreateNewFolder) { pickFolder() }
+                            if (!hasMediaAccess && !layout.tv) Action("媒体权限", Icons.Outlined.PermMedia) {
+                                val req = SystemIntegration.allMediaPermissions()
+                                if (req.isNotEmpty()) runCatching { mediaPermLauncher.launch(req) }
+                            }
                             Action("媒体链接", Icons.Outlined.Link) { model.promptStream = true }
                         }
                     }

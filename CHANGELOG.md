@@ -1,3 +1,49 @@
+# 流光影院 Android 3.0.2
+
+**[下载 Android 3.0.2 安装包](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2.apk)** · [校验文件](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2.apk.sha256) · [播放器原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2-native-sources.zip)
+
+### 从 3.0 / 3.0.1 升级
+
+进入「我的 → 关于流光影院 → 检查更新」，点「查看新版本」，下载上方 APK 并在系统安装器中选择「更新」。**请保留原应用和数据**，同签名覆盖升级可完整保留仓库、历史、收藏、偏好和电脑绑定。
+
+### TVBox 通用仓库适配与蜘蛛能力扩展
+
+- 完整支持 TVBox 配置中的 `parses`、`flags`、`rules`、`ads` 与站点 `playerType`/`click`/`timeout` 字段，支持非标准公网端口（如 `:25252`），保持站点身份指纹与 Windows 联动 100% 一致。
+- 升级 CatVod JAR 运行时：完整支持 `playerContent`、`liveContent`、`proxyLocal`、`action`、蜘蛛内置交互 UI（`vod_tag="action"` 二维码/表单/选择框/菜单、`Notify` 消息）、HTTP 多方法桥接与持久 `Local` 存储；纯 Java 组件运行于 `isolatedProcess`，含原生 `.so`（含打包在 `assets/` 目录中的 ARM 原生库）的已审查组件自动路由至独立崩溃隔离进程 `:directory_native`（16 KiB 对齐只读库包 + `Os.umask(0277)`，完整兼容 Android 10–17 Safer DCL）。
+- 极速安全校验与下载优化：改用 `ZipFile` 中心目录扫描与 SHA-256 缓存，4.94 MB 加固 JAR 安全核验降至 ~57–84 ms；JAR 拉取超时放宽至 60 秒，避免大体积组件在移动网络下临界超时。
+- 新增原生 Kotlin `XbpqEngine`（XBPQ/XYQ/AppYsV2）、本地回环 `SpiderProxyServer`（`proxy://` 与 M3U8 `&site=` 代理重写及请求头透传）与有界无头 `WebSniffer`；增强 V8 JS/Python 隔离沙箱（支持 `$js.toString`、POST、完整响应状态与请求头、内置 `crypto-js`/cheerio/gbk 等模块及播放解析）。
+
+### 网盘、B 站授权、凭证复用与页面重构
+
+- 阿里云盘、夸克、UC、百度网盘与哔哩哔哩全面支持桌面端同款二维码扫码（修复阿里云盘 `passport.alipan.com`、夸克 `client_id=532`、UC GET 自动回退与百度 PNG 兜底）、保存二维码到相册、校验官方签名后直达客户端授权页（夸克直连 `b.quark.cn/.../EATJRLSvv`、UC 直连 `broccoli.uc.cn/.../scan_confirm` 跳过下载页，阿里 `smartdrive://`、百度 `bdnetdisk://`、B 站 `bilibili://` 均经实机 5/5 验通）及手动凭据验证。
+- 优化客户端授权返回体验：切往官方客户端后后台继续轮询并预校验账号，确认瞬间自动弹出顶部超级岛/通知一键返回流光影院（开启澎湃OS「后台弹出界面」可直接自动返回）。
+- 本机网盘与 B 站登录凭据自动复用于对应本机站点（`BiliDirectory`、云盘分享与蜘蛛虚拟目录注入），跨端联动与无痕模式严格隔离；修复哔哩哔哩「到官方验证」外跳浏览器问题改为应用内验证。
+- 重构网盘页、哔哩哔哩页与「我的放映室」状态带；对齐桌面端设置项（九七盘搜 API Key、网盘安全播放加速、弹弹play 签名中继多地址回退与测速、8 种字幕翻译语言、6 档公网备用 DNS、跨站搜索并发 1–36、豆瓣封面与评分、冷启动静默查新、分类缓存清理与保留核心数据的恢复默认设置）。
+
+### 封面加载优化与豆瓣自动补图
+
+- 新增 `CoverArt` 定制 Coil 3 `SingletonImageLoader`：统一配置现代浏览器 UA、主流图床智能防盗链 `Referer`（含 `doubanio.com`、`hdslb.com`、`qpic.cn`、`sinaimg.cn` 等）、HTTP 403/418 无 Referer 自动重试、TVBox 内联 `@Referer=`/`@User-Agent=`/`@Headers=` 解包、48 总并发 / 16 同域并发连接池及 25% 内存 + 160 MiB 磁盘缓存；联动与组件封面在保持严格公网校验的同时接入完整内存与磁盘缓存，彻底消除列表滚动重复下载。
+- 当片单、搜索或详情卡片无封面或原图加载失败时，自动切换备用图并调用豆瓣轻量建议接口补齐高清封面（双层内存 + 本地持久化缓存、去重与并发限流）；同步修复豆瓣热门电影推荐缺失封面及详情页打开被豆瓣 HTML 拉取阻塞的问题。无痕浏览、关闭豆瓣开关或本地/B 站/媒体服务器/直播条目严格不外发标题。
+
+### 双端深度联动与扫码体验升级
+
+- 配合 [Windows 3.0.6](https://github.com/binchen6/Liuguang-Cinema/releases/tag/v3.0.6)，局域网、USB 数据线（ADB 反向本地回环隧道，非 USB 网络共享）与经典蓝牙彻底解耦为三条独立通道，切换互不覆盖。
+- 修复纯蓝牙独立配对失败问题：修正电脑设备大类判断（`0x0100`），遇到 SDP 缓存未刷新时主动监听 `ACTION_UUID` 刷新并原地重试。
+- 新增 `ConnectivityManager.NetworkCallback` 网络变更即时重连唤醒与 USB 回环快速探测；修复断线重连覆盖同步状态文案的问题。
+- 重构独立暗色全屏扫码页 `QrScannerActivity`，支持闪光灯开关、本地相册选图识别二维码与手动输入切换。
+
+### 小米澎湃OS、原生 Android 深度适配与 120Hz 动效重构
+
+- 新增「我的 → 系统适配与小部件」：自动识别小米澎湃OS（实机验证澎湃OS 4.0 / Android 17）、MIUI 与原生 Android，提供含照片/视频/音频/文件目录在内的 12 项权限实时状态与就绪进度条，支持一键申请媒体权限、授权缓存目录，以及自启动、权限编辑、后台弹出界面、后台省电策略（适配澎湃OS 4.0 新入口与旧版/原生回退）、通知/悬浮窗/安装未知来源直达入口。
+- 实装小米澎湃OS 超级岛与 Android 16/17 Promoted Ongoing 实时进度胶囊（独立静默高优通道 `live_island_v2`，同步携带 `ProgressStyle`、`setRequestPromotedOngoing` 与 ≤ 3072 字节脱敏 `miui.focus.param`），覆盖 **5 大真实场景**（音视频/直播播放控制、离线下载暂停/继续、电脑深度联动、跨端投屏接收、网盘/B 站客户端授权完成返回）及应用内「实时演示超级岛」。
+- 新增系统出站脱敏分享与入站 `ACTION_SEND` 智能分流（识别仓库、媒体、磁力、网盘分享与关键词搜索）。
+- 修复「继续观看」与「快捷与联动」2 个桌面小部件在澎湃OS 与原生 Android 中的发现与展示（移除会隐藏原生入口的 `miuiWidget` 元数据、补齐矢量预览图与冷启动后台刷新，支持桌面「安卓小部件」查找与应用内一键添加）。
+- 全面重构 120Hz 零延迟页面转场、弹簧底栏物理曲线、转场期 `BackdropGlass` 帧率保护、120Hz 首页加载骨架扫光、丝滑弹窗/抽屉动效，以及全面屏手势条/挖孔/输入法与 Android 预测返回手势（`enableOnBackInvokedCallback`）适配。
+
+适用于 Android 8 至 17，支持 arm64-v8a、armeabi-v7a 和 x86_64。正式包为 `cn.liuguang.cinema`，版本号 `30002`，签名证书 SHA-256 为 `ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429`。
+
+---
+
 # 流光影院 Android 3.0.1
 
 **[下载 Android 3.0.1 安装包](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.1/Liuguang-Cinema-Android-3.0.1.apk)** · [校验文件](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.1/Liuguang-Cinema-Android-3.0.1.apk.sha256) · [播放器原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.1/Liuguang-Cinema-Android-3.0.1-native-sources.zip)

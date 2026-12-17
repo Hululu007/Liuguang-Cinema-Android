@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -126,14 +127,18 @@ private val destinations = listOf(
     val layout = LocalLayout.current
     val light = LocalGlass.current.light
     val selectedTab = destinations.indexOfFirst { it.screen == model.root }.coerceAtLeast(0)
-    val progress by animateFloatAsState(selectedTab.toFloat(),tween(if (layout.reduce) 0 else 290,easing = glide), label = "当前入口")
+    val progress by animateFloatAsState(
+        selectedTab.toFloat(),
+        if (layout.reduce) tween(0) else spring(dampingRatio = 0.82f, stiffness = 520f),
+        label = "当前入口"
+    )
     val inset = if (layout.small) 10.dp else if (layout.width < 360.dp) 12.dp else 18.dp
     val navigation = phoneBottom.asPaddingValues().calculateBottomPadding()
     val base = when {
         layout.rail -> 10.dp
-        navigation > 0.dp && navigation <= 32.dp -> 3.dp
-        navigation > 32.dp || layout.small -> 6.dp
-        else -> 10.dp
+        navigation > 0.dp && navigation <= 28.dp -> 6.dp
+        navigation > 28.dp || layout.small -> 8.dp
+        else -> 12.dp
     }
     val bg = palette.background
     val sunlight = LocalDaylight.current
@@ -188,7 +193,11 @@ private val destinations = listOf(
                     val label = if (tab.screen == Screen.Channel && (horizontal && (layout.width < 637.dp || scale > 1.10f) ||
                         !horizontal && layout.width < 365.dp * scale)) "频道" else tab.screen.title
                     val color = if (activeTab) active else palette.onSurface.copy(.87f)
-                    val size by animateFloatAsState(if (activeTab) 1.08f else 1f,tween(if(layout.reduce) 0 else 170),label = "当前标记")
+                    val size by animateFloatAsState(
+                        if (activeTab) 1.07f else 1f,
+                        if (layout.reduce) tween(0) else spring(dampingRatio = 0.78f, stiffness = 620f),
+                        label = "当前标记"
+                    )
                     val cell = Modifier.weight(1f).heightIn(min = if(compact) 48.dp else 54.dp).focusRing(glassPill,Optic.Rail).clip(glassPill)
                         .testTag("nav-${tab.screen.name}").semantics {
                             selected = activeTab

@@ -20,6 +20,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.CinemaShare
 
 @Composable fun Detail(model: CinemaModel) {
     // Keep the outgoing card alive until the cover arrives back in its source grid.
@@ -135,6 +136,9 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
     }
     Column(Modifier.fillMaxSize()) {
         Head(site?.name ?: "影片详情",{ model.back() }) {
+            Tool(Icons.Outlined.Share,"分享影片") {
+                if (!CinemaShare.shareFilm(context,film)) model.alert("无法打开系统分享")
+            }
             Tool(Icons.Outlined.Search,"搜索同名作品") { model.searchFor(film.name,"") }
         }
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal=layout.edge)) {

@@ -2,6 +2,10 @@ package cn.liuguang.cinema
 
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.*
+import cn.liuguang.cinema.ui.matchPairedComputer
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.util.Base64
 import kotlinx.coroutines.*
@@ -11,6 +15,72 @@ import org.junit.Assert.*
 
 /** Optional integration with the real Windows regression host. No production account or media is needed. */
 class LinkInteropTest {
+    @Test fun singleBluetoothPairingMatchesPairedComputerAndSdpRetryPolicy() {
+        assertTrue(BluetoothRoute.SDP_WAIT_MS in 1..4_500L)
+        assertTrue(BluetoothRoute.CONNECT_TIMEOUT_MS in 1_000..30_000L)
+        assertFalse(BluetoothRoute.includeBondedDevice(2, null))
+        assertTrue(BluetoothRoute.includeBondedDevice(2, BluetoothRoute.MAJOR_COMPUTER))
+        assertTrue(BluetoothRoute.includeBondedDevice(0, null))
+        assertTrue(BluetoothRoute.includeBondedDevice(3, null))
+        assertTrue(BluetoothRoute.includeBondedDevice(1, null))
+        assertTrue(BluetoothRoute.deviceRank(1, BluetoothRoute.MAJOR_COMPUTER) < BluetoothRoute.deviceRank(3, null))
+        assertTrue(BluetoothRoute.deviceRank(3, null) <= BluetoothRoute.deviceRank(0, null))
+        val radios = listOf(BondedComputer("DESKTOP-ABC", "AA:BB:CC:DD:EE:01"),
+            BondedComputer("Living Room TV", "AA:BB:CC:DD:EE:02"))
+        assertEquals("AA:BB:CC:DD:EE:01", matchPairedComputer("desktop-abc", radios)?.address)
+        assertEquals("AA:BB:CC:DD:EE:01",
+            matchPairedComputer("Windows Computer", listOf(radios[0]), singleFallback = true)?.address)
+        assertNull(matchPairedComputer("Windows Computer", radios, singleFallback = true))
+        val pin = "b".repeat(64)
+        val code = "a".repeat(64)
+        val raw = "liuguang://site/v1?host=&pin=$pin&code=$code&name=DESKTOP-ABC&bt=1"
+        val invite = Invitation.parse(raw)
+        assertTrue(invite.offersRadio && invite.peer.path == LinkPath.RADIO && invite.peer.radio.isEmpty())
+        val bound = invite.withRadio("AA:BB:CC:DD:EE:01", primary = true)
+        assertEquals(LinkPath.RADIO, bound.peer.path)
+        assertEquals("AA:BB:CC:DD:EE:01", bound.peer.radio)
+        assertFalse(bound.peer.standby)
+        assertEquals(listOf(LinkPath.RADIO), bound.peer.routes())
+    }
+
+    @Test fun multiChannelPeerPreservesSwitchableRoutesAndRouteChoices() {
+        val pin = "b".repeat(64)
+        val key = "c".repeat(64)
+        val lan = Peer("192.168.1.5", pin, "PC", key, radio = "AA:BB:CC:DD:EE:01",
+            path = LinkPath.LAN, standby = true)
+        val restored = Peer.read(lan.json())!!
+        assertEquals(lan, restored)
+        assertEquals(listOf(LinkPath.LAN, LinkPath.RADIO), restored.routes())
+        assertEquals(listOf(LinkPath.LAN, LinkPath.RADIO), restored.available(lan = true, bluetooth = true))
+        assertEquals(listOf(LinkPath.LAN), restored.available(lan = true, bluetooth = false))
+        assertEquals(listOf(LinkPath.RADIO), restored.available(lan = false, bluetooth = true))
+        assertEquals(LinkPath.RADIO, LinkService.chooseRoute(restored, restored.routes(), 1, LinkPath.LAN))
+        assertEquals(LinkPath.LAN, LinkService.chooseRoute(restored, restored.routes(), 2, LinkPath.LAN))
+        val usb = Peer("", pin, "PC", key, path = LinkPath.USB)
+        assertEquals(listOf(LinkPath.USB), usb.routes())
+        assertEquals(listOf(LinkPath.USB), usb.available(lan = false, bluetooth = false))
+        assertEquals(usb, Peer.read(usb.json()))
+        assertTrue(LinkClient.USB_PROBE_MS <= 1_000)
+        assertTrue(LinkService.failureAdvice(java.net.SocketTimeoutException(), LinkPath.USB).contains("超时"))
+        assertTrue(LinkService.failureAdvice(java.net.ConnectException(), LinkPath.USB).contains("数据线"))
+        assertTrue(LinkService.failureAdvice(javax.net.ssl.SSLHandshakeException("x"), LinkPath.LAN).contains("证书"))
+        assertTrue(LinkService.failureAdvice(SecurityException("x"), LinkPath.LAN).contains("权限"))
+    }
+
+    @Test fun qrReaderDecodesGeneratedQrPixelsWithoutNetwork() {
+        val text = "https://example.org/box/root.json?token=fixture"
+        val matrix = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, 320, 320,
+            mapOf(EncodeHintType.MARGIN to 2))
+        val pixels = IntArray(matrix.width * matrix.height)
+        for (y in 0 until matrix.height) for (x in 0 until matrix.width) {
+            pixels[y * matrix.width + x] = if (matrix[x, y]) 0xFF000000.toInt() else 0xFFFFFFFF.toInt()
+        }
+        assertEquals(text, QrReader.decodePixels(matrix.width, matrix.height, pixels))
+        val inverted = IntArray(pixels.size) { pixels[it].inv() }
+        assertEquals(text, QrReader.decodePixels(matrix.width, matrix.height, inverted))
+        assertNull(QrReader.decodePixels(2, 2, IntArray(4) { 0xFFFFFFFF.toInt() }))
+    }
+
     @Test fun validatePairingText() {
         val address = "liuguang://site/v1?host=192.168.1.7&pin=" + "4".repeat(64) + "&code=" + "8".repeat(64) + "&name=QA"
         assertEquals("QA", Invitation.parse(address).peer.name)
@@ -23,13 +93,25 @@ class LinkInteropTest {
         assertTrue(radio.peer.routes().isEmpty())
         assertNull(Peer.read(radio.peer.json()))
         val only = radio.withRadio("12:34:56:78:9A:BC", primary = true)
-        assertEquals(listOf(true), only.peer.routes())
+        assertEquals(listOf(LinkPath.RADIO),only.peer.routes())
         assertEquals(only.peer, Peer.read(only.peer.json()))
         val cable = Invitation.parse(address + "&bt=1&usb=1").withRadio("12:34:56:78:9A:BC", primary = false)
-        assertEquals(listOf(false, true), cable.peer.routes())
+        assertEquals(listOf(LinkPath.LAN,LinkPath.RADIO),cable.peer.routes())
         assertEquals(cable.peer, Peer.read(cable.peer.json()))
-        assertEquals(listOf(true, false), cable.peer.copy(preferRadio = true).routes())
-        assertEquals(listOf(false), Invitation.parse(address + "&usb=1").peer.routes())
+        assertEquals(listOf(LinkPath.RADIO),cable.withRadio("12:34:56:78:9A:BC",true).peer.routes())
+        assertEquals(listOf(LinkPath.LAN),Invitation.parse(address + "&usb=1").peer.routes())
+        val wired=Invitation.parse(address.replace("192.168.1.7","")+"&cable=1")
+        assertEquals(listOf(LinkPath.USB),wired.peer.available(lan=false,bluetooth=false))
+        assertEquals(wired.peer,Peer.read(wired.peer.json()))
+        val backup=Invitation.parse(address.replace("192.168.1.7","")+"&cable=1&bt=1")
+            .withRadio("12:34:56:78:9A:BC",false).peer
+        assertEquals(listOf(LinkPath.USB,LinkPath.RADIO),backup.available(false,true))
+        assertEquals(listOf(LinkPath.USB),backup.available(true,false))
+        assertEquals(listOf(LinkPath.RADIO),only.peer.available(false,true))
+        assertTrue(only.peer.available(true,false).isEmpty())
+        assertThrows(UserProblem::class.java) { Invitation.parse(address+"&cable=1") }
+        val legacy=cable.peer.json().apply { remove("path"); remove("standby"); put("usb",true) }
+        assertEquals(listOf(LinkPath.LAN,LinkPath.RADIO),Peer.read(legacy)!!.routes())
         listOf("&bt=2","&bt=1&bt=1","&usb=no","&radio=123","&unknown=1").forEach { suffix ->
             assertThrows(UserProblem::class.java) { Invitation.parse(address + suffix) }
         }

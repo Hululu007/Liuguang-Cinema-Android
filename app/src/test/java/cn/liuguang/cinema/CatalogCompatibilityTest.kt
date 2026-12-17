@@ -57,14 +57,14 @@ class CatalogCompatibilityTest {
         assertTrue(answer.publicOnly)
         assertEquals("https://example.org/vod/abc.mp4",answer.episode.url)
         assertEquals(listOf("高清","低清"),answer.streams.map { it.name })
-        assertEquals(mapOf("User-Agent" to "test"),answer.headers)
+        assertEquals(mapOf("Cookie" to "test", "User-Agent" to "test"),answer.headers)
         assertEquals("key",answer.selectEpisode(0,0).episode.url)
         assertTrue(answer.selectEpisode(0,0).streams.isEmpty())
         val values=media("""{"data":{"urls":[{"quality":"蓝光","url":"/a.m3u8"},{"name":"直连","play_url":"/b.mp4"},
             {"parse":1,"url":"/need-parser"},{"url":"file:///x"}]}}""")
         assertEquals(listOf("蓝光","直连"),values.streams.map { it.name })
         assertThrows(UserProblem::class.java) { media("""{"jx":1,"url":["高清","/media.mp4"]}""") }
-        assertEquals(mapOf("Referer" to "https://example.org/"),
+        assertEquals(mapOf("Referer" to "https://example.org/", "Cookie" to "test", "Authorization" to "test"),
             site.copy(header="""{"Referer":"https://example.org/","Cookie":"test","Authorization":"test"}""").headers)
     }
 }

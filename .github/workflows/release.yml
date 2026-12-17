@@ -45,11 +45,12 @@ jobs:
           set -euo pipefail
           echo "497c8c2a7e5031f6aa847f88104aa80a93532ec32ee17bdb8d1d2f67a194a9c7  gradle/wrapper/gradle-wrapper.jar" | sha256sum -c -
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-37.0" "build-tools;37.0.0"
-      - name: Verify public font, licence and paste widget
+      - name: Verify public font, licences, paste widget and sandbox runtime
         shell: pwsh
         run: |
           ./scripts/Get-MiSans.ps1
           ./scripts/Get-SecurityPasteView.ps1
+          ./scripts/Get-Skulpt.ps1
       - name: Unit tests, lint and compilation
         run: ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleDebugAndroidTest :app:assembleRelease
       - name: Check application, launchers and native libraries

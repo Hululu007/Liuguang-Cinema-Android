@@ -20,8 +20,12 @@ internal class CloudShare private constructor(val provider: Provider, val id: St
         private val address = Regex("""(?i)https?://[^\s<>"'，。；（）、【】]+""")
         private val extraction = Regex("""(?:提取码|提取密码|访问码|密码|口令)\s*[:：=]?\s*([a-zA-Z0-9_-]{1,64})(?![a-zA-Z0-9_-])""")
         fun parse(raw: String): CloudShare? {
-            if (raw.length > 8192 || !raw.contains("http",true)) return null
-            val urls = address.findAll(raw).take(2).toList()
+            if (raw.length > 8192) return null
+            val stripped = raw.trim().let {
+                if (it.startsWith("push://", true)) it.substring(7).trim() else it
+            }
+            if (!stripped.contains("http",true)) return null
+            val urls = address.findAll(stripped).take(2).toList()
             // Never attach one share's passcode to another link.
             val token = urls.singleOrNull() ?: return null
             val text = token.value.trimEnd('.',',',')',']',';')
@@ -48,7 +52,7 @@ internal class CloudShare private constructor(val provider: Provider, val id: St
             val folder = path.getOrNull(3).orEmpty()
             if (!id.matches(cloudId) || folder.isNotEmpty() && !folder.matches(cloudId)) return null
             val code = listOf("pwd","passcode","share_pwd").firstNotNullOfOrNull { url.queryParameter(it) }
-                ?: extraction.find(raw.removeRange(token.range))?.groupValues?.get(1).orEmpty()
+                ?: extraction.find(stripped.removeRange(token.range))?.groupValues?.get(1).orEmpty()
             if (code.length > 64 || code.any(Char::isISOControl)) return null
             return CloudShare(type,id,folder,code)
         }

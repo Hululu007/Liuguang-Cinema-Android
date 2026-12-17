@@ -24,7 +24,6 @@ import cn.liuguang.cinema.BuildConfig
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.*
-import org.json.JSONObject
 
 internal data class Preference(val page: Screen, val icon: ImageVector, val note: String)
 @Composable fun Mine(model: CinemaModel) {
@@ -45,6 +44,7 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
         Preference(Screen.Cloud, Icons.Outlined.Cloud, "连接个人网盘"),
         Preference(Screen.Bili, Icons.Outlined.SmartDisplay, "收藏、追番与追剧"),
         Preference(Screen.Data, Icons.Outlined.Storage, "缓存、加密备份、恢复与播放诊断"),
+        Preference(Screen.SystemAdapt, Icons.Outlined.AdminPanelSettings, "澎湃OS 超级岛、权限与小部件"),
         Preference(Screen.About, Icons.Outlined.Info, "版本 ${BuildConfig.VERSION_NAME} · 许可与帮助")
     )
     when {
@@ -74,16 +74,62 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
     }
 }
 
-@Composable private fun PublicDnsPreference(model: CinemaModel) {
-    Section("公网备用解析")
-    val keys = listOf("system","ali","dnspod")
+@Composable internal fun PublicDnsPreference(model: CinemaModel) {
+    Section("公网 DNS 解析")
+    val keys = PublicLookup.providers.map { it.first }
+    val labels = PublicLookup.providers.map { it.second }
     var value by remember { mutableStateOf(Net.lookup.provider) }
-    Tags(listOf("仅系统","阿里公共 DNS","DNSPod"),keys.indexOf(value)) { i ->
+    Tags(labels,keys.indexOf(value).coerceAtLeast(0)) { i ->
         value = keys[i]
         Net.lookup.configure(value)
         model.store.put(PublicLookup.KEY,value)
     }
-    Text("系统无法解析公开域名时，可将域名发给所选服务查询。适用于公开目录、弹幕等请求，不改变局域网、投屏或联动地址。", style = typography.bodySmall)
+    Text("系统无法解析公开域名时，可将域名发给所选服务查询。支持系统默认、阿里 DoH、腾讯 DoH、114 DNS、360 DNS、百度 DNS；不改变局域网、投屏或联动地址。", style = typography.bodySmall)
+}
+
+@Composable internal fun CloudAccelerationSettings(model: CinemaModel, heading: Boolean = true) {
+    val store = model.store
+    val revision by store.revision.collectAsState()
+    if (heading) Section("网盘安全播放加速")
+    var threads by remember(revision) { mutableStateOf(CloudSettings.read(store).threads.toString()) }
+    var chunk by remember(revision) { mutableStateOf(CloudSettings.read(store).chunkMb.toString()) }
+    Panel {
+        SavedToggle(model, CloudSettings.ACCEL, "启用预读加速",
+            "为网盘直链增加缓冲并按并发上限读取；限流或弱网时自动退回普通播放", CloudSettings.DEFAULT_ACCEL)
+        Field("并发连接数（1-6）", threads, number = true, limit = 1) {
+            threads = it
+            it.toIntOrNull()?.takeIf { value -> value in 1..6 }?.let { value -> store.put(CloudSettings.THREADS, value.toString()) }
+        }
+        if (threads.toIntOrNull() !in 1..6) Text("请输入 1 到 6",color=palette.error,style=typography.bodySmall)
+        Field("预读分块（1-8 MB）", chunk, number = true, limit = 1) {
+            chunk = it
+            it.toIntOrNull()?.takeIf { value -> value in 1..8 }?.let { value -> store.put(CloudSettings.CHUNK, value.toString()) }
+        }
+        if (chunk.toIntOrNull() !in 1..8) Text("请输入 1 到 8",color=palette.error,style=typography.bodySmall)
+        Text("默认值：启用预读加速、并发 3、分块 2 MB。设置仅保存在本机。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+        TextButton({
+            CloudSettings.reset(store)
+            threads = CloudSettings.DEFAULT_THREADS.toString()
+            chunk = CloudSettings.DEFAULT_CHUNK.toString()
+            model.alert("已恢复默认网盘加速设置")
+        }) { Text("恢复默认") }
+    }
+}
+
+@Composable private fun SearchConcurrencyPreference(model: CinemaModel) {
+    val store = model.store
+    val revision by store.revision.collectAsState()
+    var value by remember(revision) { mutableStateOf(SearchSettings.read(store).toString()) }
+    Panel {
+        Field("跨站搜索并发（1-36）", value, number = true, limit = 2) {
+            value = it
+            it.toIntOrNull()?.takeIf { number -> number in 1..36 }?.let { number ->
+                store.put(SearchSettings.KEY, number.toString())
+            }
+        }
+        if (value.toIntOrNull() !in 1..36) Text("请输入 1 到 36",color=palette.error,style=typography.bodySmall)
+        Text("默认 8。仅影响聚合搜索与查找换源的站点并发请求数。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+    }
 }
 
 @Composable fun Preferences(model: CinemaModel) {
@@ -177,14 +223,32 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
         }
         if (match("网络 局域网 权限 联动 电视 投屏"))
             localAccess("需要访问家庭服务器、投屏或连接电脑时，可以在此授权。")
-        if (match("网络 备用解析 DNS DoH 阿里 腾讯")) {
+        if (match("网络 备用解析 DNS DoH 阿里 腾讯 114 360 百度 并发 跨站 搜索并发 网盘 加速 预读 分块")) {
             PublicDnsPreference(model)
+            Section("跨站搜索并发")
+            SearchConcurrencyPreference(model)
+            CloudAccelerationSettings(model)
         }
         if (match("搜索 片名 建议 影片 豆瓣 热门 电影 推荐")) {
             Section("搜索发现")
             Panel {
                 SavedToggle(model,FilmDiscovery.POPULAR,"豆瓣热门电影","在搜索页读取公开片单，本地匹配片名。无痕时暂停")
                 SavedToggle(model,FilmDiscovery.SUGGEST,"在线片名建议","输入时把关键词发给豆瓣，结果只在当前页显示。无痕时暂停")
+                SavedToggle(model,"douban.enabled","豆瓣封面与评分","为目录和详情补全豆瓣封面与评分，无痕时暂停",true)
+            }
+            SavedChoice(model,"vod.recommendations","推荐来源",listOf("站点推荐","豆瓣推荐"),listOf("0","1"),"0")
+        }
+        if (match("更新 自动检查更新 启动 版本")) {
+            Section("更新")
+            Panel {
+                SavedToggle(model,"updates.autoCheck","启动时自动检查更新","默认开启；无痕或离线时跳过，冷启动静默检查一次",true)
+            }
+        }
+        if (match("系统 权限 澎湃 小米 超级岛 焦点通知 电池 通知 相机 蓝牙 局域网 悬浮窗 小部件 适配")) {
+            Section("系统权限与设备适配")
+            Panel {
+                Entry("系统权限与设备适配", "澎湃OS 超级岛、通知、电池白名单、权限直达与桌面小部件",
+                    Icons.Outlined.AdminPanelSettings) { model.go(Screen.SystemAdapt) }
             }
         }
         if (match("隐私 无痕 历史 搜索记录 图片缓存 清理 备份 恢复 诊断")) {
@@ -210,48 +274,10 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
 @Composable fun About(model: CinemaModel) {
     val context = LocalContext.current
     var document by remember { mutableStateOf("") }
-    var checking by remember { mutableStateOf(false) }
-    var result by remember { mutableStateOf("") }
-    var version by remember { mutableStateOf("") }
-    var lookupFailed by remember { mutableStateOf(false) }
-    val scope = rememberCoroutineScope()
     var downloadCode by remember { mutableStateOf(false) }
     val tv = LocalLayout.current.tv
     val initial = remember { FocusRequester() }
-    val releases = @Composable {
-        Buttons {
-            Action(if (checking) "正在检查" else "检查更新",Icons.Outlined.Update,true,tv || !checking,
-                modifier=if(tv) Modifier.focusRequester(initial) else Modifier) {
-                if (checking) return@Action
-                checking = true
-                lookupFailed = false
-                version = ""
-                result = ""
-                scope.launch {
-                    try {
-                        val data = JSONObject(Net.read("https://api.github.com/repos/binchen6/Liuguang-Cinema-Android/releases/latest",
-                            publicOnly = true).text())
-                        val release = AndroidRelease.read(data)
-                        version = release.name.takeIf { release.code > BuildConfig.VERSION_CODE }.orEmpty()
-                        result = if (version.isEmpty()) "已是最新正式版" else "有新版本 $version"
-                    } catch (ex: CancellationException) { throw ex }
-                    catch (_: java.net.UnknownHostException) {
-                        lookupFailed = true
-                        result = "无法解析 GitHub 地址。请检查网络，或选择下方的备用解析后重新检查。"
-                    }
-                    catch (ex: Exception) { result = ex.forUser() }
-                    finally { checking = false }
-                }
-            }
-            if (LocalLayout.current.tv) Action("扫码查看发布页",Icons.Outlined.QrCode) { downloadCode = true }
-            else Action(if(version.isBlank()) "前往发布页" else "查看新版本", Icons.AutoMirrored.Outlined.OpenInNew) {
-                launchBrowser(context, model, if(version.isBlank()) "$repository/releases" else "$repository/releases/latest")
-            }
-        }
-        if (checking) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (result.isNotEmpty()) Text(result)
-        if (lookupFailed) PublicDnsPreference(model)
-    }
+    val releases = @Composable { UpdatePanel(model,initial) { downloadCode=true } }
     val documents = @Composable {
         Panel {
             Entry("MiSans 字体授权", "本应用使用 MiSans VF 4.009，查看小米官方许可", Icons.Outlined.FontDownload) {

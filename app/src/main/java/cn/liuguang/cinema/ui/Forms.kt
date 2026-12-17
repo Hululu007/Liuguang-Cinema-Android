@@ -1,5 +1,7 @@
 package cn.liuguang.cinema.ui
 
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -7,6 +9,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -51,9 +54,17 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
 @Composable internal fun CinemaSheet(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val layout = LocalLayout.current
     if(layout.rail) {
-        Dialog(onDismissRequest=dismiss,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false)) {
+        Dialog(onDismissRequest=dismiss,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
+            val enter = remember { Animatable(if (layout.reduce) 1f else 0f) }
+            LaunchedEffect(Unit) { if (!layout.reduce) enter.animateTo(1f, tween(175, easing = glide)) }
             Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal=26.dp,vertical=18.dp)
                 .widthIn(max=if(layout.tv) 694.dp else 620.dp).fillMaxWidth()
+                .graphicsLayer {
+                    val v = enter.value
+                    alpha = v
+                    val s = .95f + .05f * v
+                    scaleX = s; scaleY = s
+                }
                 .clip(largeRadius).glass(largeRadius,Optic.Standard,palette.surface.copy(.985f)).padding(18.dp),
                 verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -83,11 +94,12 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
     }
     ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() },sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
+        contentWindowInsets = { WindowInsets(0) },
         scrimColor = Color(0x8206111b)) {
         Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,palette.surface.copy(.985f))
             .windowInsetsPadding(WindowInsets.safeDrawing.union(phoneBottom)
                 .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
-            .imePadding().padding(horizontal = 18.dp).padding(bottom = 16.dp),
+            .imePadding().padding(horizontal = 18.dp).padding(bottom = 18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Box(Modifier.align(Alignment.CenterHorizontally).padding(top = 9.dp)
                 .size(36.dp,4.dp).background(palette.outline.copy(.44f),glassPill))
@@ -108,9 +120,20 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
         }
         return
     }
-    Dialog(onDismissRequest = dismiss) {
-        Surface(shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface) {
-            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = palette.surface.copy(.97f)).verticalScroll(rememberScrollState()).imePadding().padding(18.dp),
+    Dialog(onDismissRequest = dismiss, properties = androidx.compose.ui.window.DialogProperties(decorFitsSystemWindows = false)) {
+        val reduce = LocalLayout.current.reduce
+        val enter = remember { Animatable(if (reduce) 1f else 0f) }
+        LaunchedEffect(Unit) { if (!reduce) enter.animateTo(1f, tween(175, easing = glide)) }
+        Surface(
+            modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().graphicsLayer {
+                val v = enter.value
+                alpha = v
+                val s = .95f + .05f * v
+                scaleX = s; scaleY = s
+            },
+            shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface
+        ) {
+            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = palette.surface.copy(.97f)).verticalScroll(rememberScrollState()).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), style = typography.titleLarge)
@@ -131,7 +154,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
     Column(Modifier.fillMaxSize()) {
         Head(title, { model.back() })
         Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 800.dp).fillMaxWidth()
-            .verticalScroll(rememberScrollState()).padding(horizontal = layout.edge, vertical = layout.gap),
+            .verticalScroll(rememberScrollState()).imePadding().padding(horizontal = layout.edge, vertical = layout.gap),
             verticalArrangement = Arrangement.spacedBy(layout.gap)) {
             content()
             Spacer(Modifier.height(32.dp))

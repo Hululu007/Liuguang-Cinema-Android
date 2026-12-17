@@ -15,29 +15,47 @@ import javax.net.ssl.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collect
 
+/** Transport selection is explicit. A saved LAN address may be retained for switching back
+ * to LAN, but is never dialled in the USB or Bluetooth-only modes. */
+enum class LinkPath(val title: String) { LAN("局域网"), USB("数据线"), RADIO("蓝牙") }
+
 data class Peer(
     val host: String, val pin: String, val name: String, val key: String,
-    val radio: String = "", val preferRadio: Boolean = false, val usb: Boolean = false
+    val radio: String = "", val path: LinkPath = LinkPath.LAN, val standby: Boolean = false
 ) {
     init {
-        require((localV4(host) || host.isEmpty() && preferRadio && !usb) && pin.isKey() && key.isKey() && name.length <= 80)
+        require((localV4(host) || host.isEmpty() && path!=LinkPath.LAN) && pin.isKey() && key.isKey() && name.length<=80)
         require(radio.isEmpty() || validRadio(radio))
+        require(!standby || path!=LinkPath.RADIO && radio.isNotEmpty())
     }
 
-    fun json() = JSONObject().put("host", host).put("pin", pin).put("name", name).put("key", key)
-        .put("radio", radio).put("preferRadio", preferRadio).put("usb", usb)
-    fun routes(): List<Boolean> = when {
-        radio.isEmpty() -> if (host.isEmpty()) emptyList() else listOf(false)
-        host.isEmpty() -> listOf(true)
-        else -> listOf(preferRadio, !preferRadio)
+    fun json() = JSONObject().put("host",host).put("pin",pin).put("name",name).put("key",key)
+        .put("radio",radio).put("path",path.name).put("standby",standby)
+        .put("preferRadio",path==LinkPath.RADIO)
+    fun routes(): List<LinkPath> = buildList {
+        if (path!=LinkPath.RADIO) add(path)
+        if ((path==LinkPath.RADIO || standby) && radio.isNotEmpty()) add(LinkPath.RADIO)
+    }
+    fun available(lan: Boolean, bluetooth: Boolean) = routes().filter {
+        when (it) { LinkPath.LAN -> lan; LinkPath.RADIO -> bluetooth; LinkPath.USB -> true }
     }
 
     override fun toString() = "Peer($name)"
     companion object {
         fun validRadio(value: String) = value.matches(Regex("[A-F0-9]{2}(:[A-F0-9]{2}){5}"))
         fun read(data: JSONObject): Peer? = runCatching {
-            Peer(data.getString("host"), data.getString("pin"), data.getString("name"), data.getString("key"),
-                data.optString("radio"), data.optBoolean("preferRadio"), data.optBoolean("usb")).takeIf { it.routes().isNotEmpty() }
+            val host=data.getString("host")
+            val radio=data.optString("radio")
+            // 3.0.1's usb flag labelled an IP adapter. Keep the existing authenticated IP
+            // binding as LAN until the user actually selects the dedicated cable transport.
+            val path=when {
+                data.has("path") -> LinkPath.valueOf(data.getString("path"))
+                data.optBoolean("preferRadio") && radio.isNotEmpty() -> LinkPath.RADIO
+                else -> LinkPath.LAN
+            }
+            val fallback=data.optBoolean("standby",!data.has("path") && radio.isNotEmpty() && path==LinkPath.LAN)
+            Peer(host,data.getString("pin"),data.getString("name"),data.getString("key"),radio,path,fallback)
+                .takeIf { it.routes().isNotEmpty() }
         }.getOrNull()
     }
 }
@@ -45,7 +63,8 @@ data class Peer(
 class Invitation(val peer: Peer, val code: String, val offersRadio: Boolean = false) {
     fun withRadio(address: String, primary: Boolean): Invitation {
         require(offersRadio && Peer.validRadio(address))
-        return Invitation(peer.copy(radio = address, preferRadio = primary || peer.host.isEmpty()), code, true)
+        val selected=if (primary) LinkPath.RADIO else peer.path
+        return Invitation(peer.copy(radio=address,path=selected,standby=selected!=LinkPath.RADIO),code,true)
     }
 
     companion object {
@@ -53,19 +72,26 @@ class Invitation(val peer: Peer, val code: String, val offersRadio: Boolean = fa
             val invalid = UserProblem("请扫描流光影院电脑端的站点联动码，投屏码不能用于绑定")
             return try {
                 require(raw.length in 100..768)
-                val uri = URI(raw.trim())
-                require(uri.scheme == "liuguang" && uri.rawAuthority == "site" && uri.path == "/v1" && uri.fragment == null)
-                val values = uri.rawQuery.split("&").map { it.substringBefore("=") to URLDecoder.decode(it.substringAfter("="), "UTF-8") }
-                val fields = values.toMap()
-                require(values.size == fields.size && fields.keys.all { it in setOf("host", "pin", "name", "code", "bt", "usb") })
-                require(listOfNotNull(fields["bt"], fields["usb"]).all { it == "1" })
-                val code = fields.getValue("code")
-                val host = fields.getValue("host")
-                val bt = "bt" in fields
-                require(code.isKey() && (host.isNotEmpty() || bt))
-                val name = fields.getValue("name").filter { it.isLetterOrDigit() || it in " .-_" }.trim().ifEmpty { "Windows" }
-                Invitation(Peer(host, fields.getValue("pin"), name,
-                    ByteArray(32).apply { SecureRandom().nextBytes(this) }.hex(), preferRadio = host.isEmpty(), usb = "usb" in fields), code, bt)
+                val uri=URI(raw.trim())
+                require(uri.scheme=="liuguang" && uri.rawAuthority=="site" && uri.rawPath=="/v1" && uri.fragment==null)
+                val values=uri.rawQuery.split("&").map {
+                    require('=' in it)
+                    it.substringBefore("=") to URLDecoder.decode(it.substringAfter("="),"UTF-8")
+                }
+                val fields=values.toMap()
+                require(values.size==fields.size && fields.keys.all { it in setOf("host","pin","name","code","bt","usb","cable") })
+                require(listOfNotNull(fields["bt"],fields["usb"],fields["cable"]).all { it=="1" })
+                val code=fields.getValue("code")
+                val host=fields.getValue("host")
+                val bt="bt" in fields
+                val cable="cable" in fields
+                require(code.isKey() && (host.isNotEmpty() || bt || cable))
+                require(!cable || host.isEmpty() && "usb" !in fields)
+                require("usb" !in fields || host.isNotEmpty())
+                val path=when { cable -> LinkPath.USB; host.isEmpty() -> LinkPath.RADIO; else -> LinkPath.LAN }
+                val name=fields.getValue("name").filter { it.isLetterOrDigit() || it in " .-_" }.trim().ifEmpty { "Windows" }
+                Invitation(Peer(host,fields.getValue("pin"),name,ByteArray(32).apply { SecureRandom().nextBytes(this) }.hex(),
+                    path=path),code,bt)
             } catch (_: Exception) { throw invalid }
         }
     }
@@ -142,15 +168,24 @@ internal class LinkClient(
     private val query: suspend (Site, CatalogRequest) -> CatalogPage
 ) : Closeable {
     override fun close() { runCatching { socket.close() } }
-    suspend fun run(pairing: PendingPairing?, device: String, sync: SyncEndpoint? = null, radio: Boolean = false, ready: suspend () -> Unit) = withContext(Dispatchers.IO) {
-        require(sites.size <= 4096)
+    suspend fun run(pairing: PendingPairing?, device: String, sync: SyncEndpoint? = null, route: LinkPath = peer.path, ready: suspend () -> Unit) = withContext(Dispatchers.IO) {
+        require(sites.size <= 4096 && route in peer.routes())
+        val radio=route==LinkPath.RADIO
+        val port=if (route==LinkPath.USB) CABLE_PORT else PORT
+        val endpoint=if (route==LinkPath.LAN) peer.host else "site-link.invalid"
         socket.tcpNoDelay = true
         if (!socket.isConnected) {
-            require(!radio && localV4(peer.host))
-            socket.connect(InetSocketAddress(peer.host, PORT), 3500)
+            when (route) {
+                LinkPath.LAN -> {
+                    require(localV4(peer.host))
+                    socket.connect(InetSocketAddress(peer.host,PORT),3500)
+                }
+                LinkPath.USB -> socket.connect(InetSocketAddress(InetAddress.getByAddress(byteArrayOf(127,0,0,1)),CABLE_PORT),USB_PROBE_MS)
+                LinkPath.RADIO -> throw IOException("蓝牙通道尚未建立")
+            }
         }
         val context = SSLContext.getInstance("TLS").apply { init(null, arrayOf(PinTrust(peer.pin)), SecureRandom()) }
-        (context.socketFactory.createSocket(socket, peer.host.ifEmpty { "site-link.invalid" }, PORT, true) as SSLSocket).use { tls ->
+        (context.socketFactory.createSocket(socket, endpoint, port, true) as SSLSocket).use { tls ->
             tls.enabledProtocols = tls.supportedProtocols.filter { it == "TLSv1.3" || it == "TLSv1.2" }.toTypedArray()
             tls.soTimeout = if (radio) 28_000 else 11_000
             tls.startHandshake()
@@ -183,7 +218,7 @@ internal class LinkClient(
                 var first = true
                 sync.changes.collect {
                     if (first) { first = false; return@collect }
-                    delay(1500)
+                    delay(300)
                     io.send(JSONObject().put("kind", "syncNow"))
                 }
             } catch (_: IOException) { close() }
@@ -191,7 +226,7 @@ internal class LinkClient(
         val pending = java.util.concurrent.ConcurrentHashMap<Long, Job>()
         val heartbeat = launch {
             try {
-                while (isActive) { delay(15_000); io.send(JSONObject().put("kind", "ping")) }
+                while (isActive) { delay(12_000); io.send(JSONObject().put("kind", "ping")) }
             } catch (_: IOException) { close() }
         }
         try {
@@ -256,6 +291,8 @@ internal class LinkClient(
     }
     companion object {
         const val PORT = 41765
+        const val CABLE_PORT = 41767
+        const val USB_PROBE_MS = 900
         fun discover(peer: Peer): String? = runCatching {
             DatagramSocket(PORT + 1).use { udp ->
                 udp.soTimeout = 5500

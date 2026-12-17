@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.requiresDirectory
 import kotlinx.coroutines.flow.drop
 
 internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null }
@@ -73,10 +74,18 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
 @Composable internal fun CatalogProblem(model: CinemaModel) {
     val page = model.page
     val site = model.selected
-    val trust = site != null && !model.catalog.authorized(site)
+    val trust = site?.requiresDirectory == true && !model.catalog.authorized(site)
     if (page.problem.isNotBlank()) {
-        val label = if (trust) "核对片源" else "重试"
-        val retry: () -> Unit = { if (trust) model.go(Screen.Sources) else model.load(more = page.more) }
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val verify = site?.bili == true && page.problem == BiliDirectory.verification
+        val label = if (trust) "启用本站" else if (verify) "到 B 站验证" else "重试"
+        val retry: () -> Unit = {
+            when {
+                trust -> model.prepareDirectories(target=site)
+                verify -> model.startBiliVerification(page.category) { model.load(page.category, page.filters, more = page.more) }
+                else -> model.load(more = page.more)
+            }
+        }
         if (LocalLayout.current.compactCatalog) {
             Column(Modifier.fillMaxWidth().padding(vertical=8.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                 Text(page.problem,style=typography.bodyMedium,color=palette.onSurfaceVariant)

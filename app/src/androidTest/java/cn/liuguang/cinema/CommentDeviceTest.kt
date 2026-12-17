@@ -12,6 +12,43 @@ class CommentDeviceTest {
     private fun report(text: String) {
         InstrumentationRegistry.getInstrumentation().sendStatus(0,Bundle().apply { putString("stream","\nQA $text\n") })
     }
+    @Test fun publicCatalogs() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("guestComments")=="1" && BuildConfig.DEBUG)
+        check(android.os.Build.FINGERPRINT.contains("sdk"))
+        val route=InstrumentationRegistry.getArguments().getString("fallbackDns").orEmpty()
+        val lookup=cn.liuguang.cinema.data.Net.lookup
+        val before=lookup.provider
+        if (route.isNotBlank()) lookup.configure(route)
+        try {
+            runBlocking {
+                for (source in listOf(CommentSource.Aiyifan,CommentSource.Renren,CommentSource.Bili)) {
+                    val query=if (source==CommentSource.Bili) "三体" else "狂飙"
+                    val api=CommentCatalog(http=CommentHttp { url,headers,body,limit ->
+                        check(body==null)
+                        val host=java.net.URI(url).host
+                        try {
+                            cn.liuguang.cinema.data.Net.read(url,headers,limit,publicOnly=true,follow=false,timeoutSeconds=7).bytes
+                        } catch (e: Exception) { report("$source endpoint=$host error=${e.javaClass.simpleName}"); throw e }
+                    })
+                    val result=api.search(query,listOf(source))
+                    report("$source shows=${result.shows.size} unavailable=${result.failures[source]}")
+                    val show=result.shows.firstOrNull { it.title==query }
+                        ?: result.shows.firstOrNull { it.title.contains(query) }
+                        ?: continue
+                    try {
+                        val options=api.episodes(show,1)
+                        report("$source episodes=${options.size}")
+                        val entry=options.firstOrNull { it.number==1 } ?: continue
+                        CommentWindow(api,CommentMatch(source,entry,query),"","").update(0,2700000) {
+                            report("$source episode=1 comments=${it.size}")
+                        }
+                    } catch (ex: CancellationException) { throw ex }
+                    catch (ex: Exception) { report("$source unavailable=${ex.javaClass.simpleName}") }
+                }
+            }
+        } finally { if (route.isNotBlank()) lookup.configure(before) }
+    }
+
     @Test fun publicEpisode() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("publicComments") == "1" && BuildConfig.DEBUG)
         runBlocking {

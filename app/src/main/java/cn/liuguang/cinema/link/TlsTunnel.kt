@@ -40,13 +40,13 @@ internal object TlsTunnel {
                 runCatching { bridge.close() }
                 runCatching { link.close() }
             }
-            fun pump(from: InputStream, to: OutputStream) = launch {
+            fun pump(from: InputStream, to: OutputStream, packet: Int) = launch {
                 try {
-                    val bytes = ByteArray(16 * 1024)
+                    val bytes = ByteArray(packet)
                     while (isActive) {
                         val length = from.read(bytes)
                         if (length < 0) break
-                        if (length > 0) to.write(bytes, 0, length)
+                        if (length > 0) { to.write(bytes,0,length); to.flush() }
                     }
                 } catch (_: IOException) {
                     // Let the authenticated channel report the transport error.
@@ -57,8 +57,8 @@ internal object TlsTunnel {
                 try { awaitCancellation() } finally { finish() }
             }
             try {
-                pump(bridge.getInputStream(), output)
-                pump(input, bridge.getOutputStream())
+                pump(bridge.getInputStream(),output,4096)
+                pump(input,bridge.getOutputStream(),16*1024)
                 exchange()
             } finally {
                 cancel.cancel()

@@ -11,8 +11,8 @@ android {
         applicationId = 'cn.liuguang.cinema'
         minSdk = 26
         targetSdk = 37
-        versionCode = 30001
-        versionName = '3.0.1'
+        versionCode = 30002
+        versionName = '3.0.2'
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64' }
         testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -26,6 +26,7 @@ android {
         release { minifyEnabled = false }
     }
     compileOptions {
+        coreLibraryDesugaringEnabled = true
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
@@ -42,6 +43,24 @@ if (pasteWidget.exists()) {
     if (digest != 'd93fdb599c22180141bca364470ba3e475936a6fc7ed91b859e808f6c349875c')
         throw new GradleException('SecurityPasteView checksum mismatch. Run scripts/Get-SecurityPasteView.ps1.')
 }
+
+tasks.register('checkDirectoryRuntime') {
+    def hashes = [
+        'skulpt.min.js': '1a319d8eedf314dba5af2444313e3cf2ac072a335df0f5100277e8f49b64eae9',
+        'skulpt-stdlib.js': 'e3ecccbc17c6164d19ed3c5561aaaeb752c38c8efa2d88b62b5fb7a7e1b086a7',
+        'LICENSE': 'e407544486b5cff8bdb1faa9930ae5d980fd363d1003d3a032f9915674da0fa9'
+    ]
+    def root = file('src/main/assets/skulpt')
+    inputs.files(hashes.keySet().collect { new File(root, it) })
+    doLast {
+        hashes.each { name, expected ->
+            def asset = new File(root, name)
+            if (!asset.isFile() || java.security.MessageDigest.getInstance('SHA-256').digest(asset.bytes).encodeHex().toString() != expected)
+                throw new GradleException('Missing or invalid Skulpt runtime. Run scripts/Get-Skulpt.ps1.')
+        }
+    }
+}
+tasks.named('preBuild').configure { dependsOn 'checkDirectoryRuntime' }
 
 dependencies {
     implementation files(pasteWidget)
@@ -61,6 +80,9 @@ dependencies {
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'
     implementation 'com.squareup.okhttp3:okhttp-dnsoverhttps:4.12.0'
     implementation 'com.google.re2j:re2j:1.8'
+    implementation 'com.google.code.gson:gson:2.11.0'
+    implementation 'org.jsoup:jsoup:1.24.1'
+    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs_nio:2.1.5'
     implementation 'org.libtorrent4j:libtorrent4j:2.1.0-39'
     ['arm', 'arm64', 'x86_64'].each {
         runtimeOnly "org.libtorrent4j:libtorrent4j-android-${it}:2.1.0-39"

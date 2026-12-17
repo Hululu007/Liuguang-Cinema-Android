@@ -23,6 +23,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.requiresDirectory
 import org.json.JSONArray
 
 @Composable internal fun QuickSearch(value: String, hint: String, modifier: Modifier = Modifier,
@@ -98,7 +99,7 @@ import org.json.JSONArray
                 val day = LocalDaylight.current
                 Row(Modifier.fillMaxWidth().focusRing().clip(radius)
                     .then(if (active) Modifier.glass(radius,Optic.Card,day.choice) else Modifier)
-                    .semantics { selected = active }.clickable(role = Role.RadioButton) { model.select(site) }
+                    .semantics { selected = active }.clickable(role = Role.RadioButton) { model.chooseSite(site) }
                     .padding(start = 12.dp,top = 9.dp,bottom = 9.dp,end = 5.dp),verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val tint = if (active) day.onChoice else palette.onSurface
@@ -108,7 +109,7 @@ import org.json.JSONArray
                         Text(site.name,style = typography.titleMedium,fontWeight = FontWeight.SemiBold,color = tint,
                             maxLines = 2,overflow = TextOverflow.Ellipsis)
                         val info = when {
-                            !model.catalog.authorized(site) -> if (site.isSpider) "需要核对组件" else "没有可读目录"
+                            !model.catalog.authorized(site) -> if (site.requiresDirectory) "点按启用" else "没有可读目录"
                             active -> "使用中"
                             !site.searchable -> "仅浏览"
                             site.hash in recent -> "最近使用"

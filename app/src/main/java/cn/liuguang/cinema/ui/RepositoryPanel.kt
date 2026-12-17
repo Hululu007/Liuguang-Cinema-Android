@@ -38,8 +38,9 @@ import java.time.format.DateTimeFormatter
         },updated.ifBlank { null }).joinToString("  ·  ")
     }
     fun enter() {
-        val target = active ?: repo.sites.firstOrNull { it.directApi.isNotEmpty() } ?: repo.sites.firstOrNull()
-        if (target != null) { model.select(target); model.go(Screen.Home) }
+        val target = active?.takeIf(model.catalog::authorized) ?: repo.sites.firstOrNull { it.builtIn }
+            ?: repo.sites.firstOrNull(model.catalog::authorized) ?: active ?: repo.sites.firstOrNull()
+        if (target != null) model.chooseSite(target)
         else repo.lives.firstOrNull()?.let { model.store.put("live.source",it.key); model.go(Screen.Live) }
     }
     Panel {

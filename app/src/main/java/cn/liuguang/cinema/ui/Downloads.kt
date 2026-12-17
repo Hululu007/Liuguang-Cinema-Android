@@ -3,6 +3,8 @@
 package cn.liuguang.cinema.ui
 
 import android.os.SystemClock
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
@@ -24,6 +26,7 @@ import androidx.compose.ui.unit.dp
 import androidx.media3.exoplayer.offline.Download
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.player.Offline
+import cn.liuguang.cinema.platform.SystemIntegration
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.delay
 
@@ -108,6 +111,25 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
     var tab by rememberSaveable { mutableIntStateOf(-1) }
     var group by rememberSaveable { mutableStateOf("") }
     var options by remember { mutableStateOf(false) }
+    var permTick by remember { mutableIntStateOf(0) }
+    val hasMediaAccess = remember(permTick, context) {
+        SystemIntegration.hasMediaVisual(context) && SystemIntegration.hasMediaAudio(context)
+    }
+    val mediaPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
+        permTick++
+        if (result.values.any { it }) model.alert("已获取照片、视频与音频访问权限")
+        else model.alert("未授予媒体权限，可在系统权限与设备适配中重新开启")
+    }
+    val cacheFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            val ok = LocalFiles.remember(context.contentResolver, uri)
+            if (ok) {
+                model.store.put("download.exportDir", uri.toString())
+                permTick++
+                model.alert("已授权下载与缓存目录")
+            } else model.alert("未能保存目录授权，请重试")
+        }
+    }
     val revision by model.store.revision.collectAsState()
     val info = remember(revision) { model.store.json("downloads") }
     LaunchedEffect(refresh) {
@@ -177,6 +199,29 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
         CategoryStrip(listOf("下载中  ${all.size - done}","已完成  $done"),tab.coerceAtLeast(0)) { tab = it; group = "" }
         LazyColumn(Modifier.weight(1f),state,contentPadding = PaddingValues(layout.edge,6.dp,layout.edge,28.dp),
             verticalArrangement = Arrangement.spacedBy(11.dp)) {
+            if (!hasMediaAccess) item("media-perms") {
+                Panel {
+                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Outlined.PermMedia, null, Modifier.size(20.dp), tint = palette.primary)
+                            Text("开启照片、视频、音频与文件权限", style = typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                        }
+                        Text("授权后可顺畅访问本地视频、音频与下载缓存目录，支持相册与外部文件联动。",
+                            style = typography.bodySmall, color = palette.onSurfaceVariant)
+                        Buttons {
+                            Action("一键授权媒体权限", Icons.Outlined.CheckCircle, primary = true) {
+                                val req = SystemIntegration.allMediaPermissions()
+                                if (req.isNotEmpty()) runCatching { mediaPermLauncher.launch(req) }
+                                    .onFailure { SystemIntegration.openPermissionsEditor(context) }
+                            }
+                            Action("授权文件目录", Icons.Outlined.FolderOpen) {
+                                runCatching { cacheFolderPicker.launch(null) }
+                                    .onFailure { model.alert("设备没有提供目录选择器") }
+                            }
+                        }
+                    }
+                }
+            }
             if (error.isNotEmpty()) item { Hint(error,"重试") { refresh++ } }
             else if (tasks == null) item { CircularProgressIndicator() }
             else if (all.isEmpty()) item {

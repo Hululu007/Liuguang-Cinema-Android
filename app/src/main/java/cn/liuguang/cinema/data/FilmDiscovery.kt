@@ -9,7 +9,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /** Discovery items are titles, never catalog IDs, play links or transferable authorizations. */
-internal data class DiscoveryTitle(val title:String,val year:String,val rating:String,val id:String)
+internal data class DiscoveryTitle(val title:String,val year:String,val rating:String,val id:String,val cover:String = "")
 
 internal class FilmDiscovery(
     private val read:suspend (String)->String = { url ->
@@ -89,7 +89,9 @@ internal class FilmDiscovery(
                 }
                 val year=row.text("year").takeIf(years::matches).orEmpty()
                 val score=row.text("rate").takeIf { it.toDoubleOrNull()?.let { it in 0.1..10.0 }==true }.orEmpty()
-                DiscoveryTitle(title,year,score,id)
+                val rawCover = CoverArt.upgradeDoubanUrl(row.text("cover").ifBlank { row.text("img") })
+                val cover = rawCover.takeIf { it.web() && Net.isPublicWeb(it) }.orEmpty()
+                DiscoveryTitle(title,year,score,id,cover)
             }.distinctBy { it.id }.take(if(suggestions) 6 else 24)
         }
     }

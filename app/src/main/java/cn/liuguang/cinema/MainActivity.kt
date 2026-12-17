@@ -22,8 +22,11 @@ import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
+import cn.liuguang.cinema.platform.CinemaShare
+import cn.liuguang.cinema.platform.NotificationChannels
 import cn.liuguang.cinema.player.PlaybackService
 import cn.liuguang.cinema.ui.*
+import cn.liuguang.cinema.widget.CinemaWidgets
 
 class MainActivity : ComponentActivity() {
     val model by viewModels<CinemaModel>()
@@ -38,6 +41,8 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         CinemaData.initialize(this)
+        NotificationChannels.ensure(this)
+        runCatching { CinemaWidgets.updateAll(this) }
         // Keep the actual navigation area transparent on API 26–28 too. Both icon
         // tones are owned by the active surface below, independent of system dark mode.
         val clearBar = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
@@ -95,6 +100,10 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         runCatching { LinkService.resume(this) }.onFailure { model.alert("请在联动页重新开启设备连接") }
     }
+    override fun onResume() {
+        super.onResume()
+        runCatching { CinemaWidgets.updateAll(this) }
+    }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
@@ -105,11 +114,30 @@ class MainActivity : ComponentActivity() {
             Intent.ACTION_VIEW -> request.data?.takeIf { it.scheme == "content" }?.let {
                 model.playExternal(it, request.type)
             }
-            Intent.ACTION_SEND -> request.getStringExtra(Intent.EXTRA_TEXT)?.trim()?.takeIf { it.length <= 8192 }?.let {
-                model.pendingShare = it
+            Intent.ACTION_SEND -> (request.getStringExtra(Intent.EXTRA_TEXT)
+                ?: request.getStringExtra(Intent.EXTRA_SUBJECT))?.trim()?.takeIf { it.length <= 8192 }?.let {
+                val inbound = CinemaShare.inbound(it, request.getStringExtra(Intent.EXTRA_SUBJECT))
+                model.pendingShare = inbound?.let { parsed -> when (parsed.kind) {
+                    CinemaShare.Kind.CLOUD -> parsed.raw.take(8192)
+                    else -> parsed.target
+                } } ?: ""
             }
             "site_link" -> model.go(Screen.Link)
             "resume_playback" -> PlaybackService.instance.value?.current?.let { model.play(it) }
+            "share_playback" -> {
+                val item = PlaybackService.instance.value?.current
+                if (item == null) model.alert("当前没有可分享的播放内容")
+                else if (!CinemaShare.sharePlayback(this, item)) model.alert("无法打开系统分享")
+            }
+            "widget_continue" -> model.whenReady { model.continueWatching() }
+            "widget_open" -> when (request.getStringExtra("widget_target").orEmpty()) {
+                "search" -> model.go(Screen.Search)
+                "live" -> model.go(Screen.Live)
+                "channels" -> model.go(Screen.Channel)
+                "link" -> model.go(Screen.Link)
+                "downloads" -> model.go(Screen.Downloads)
+                else -> model.go(Screen.Home)
+            }
         }
     }
     private val pipSupported by lazy { packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) }

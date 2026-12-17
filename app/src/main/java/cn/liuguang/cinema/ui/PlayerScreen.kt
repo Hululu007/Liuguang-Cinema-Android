@@ -45,6 +45,7 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.CinemaShare
 import cn.liuguang.cinema.player.*
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
@@ -155,11 +156,24 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     var comments by mutableStateOf<List<TimedText.Cue>>(emptyList())
     var window by mutableStateOf<CommentWindow?>(null)
     var commentStatus by mutableStateOf("")
-    private var commentGeneration = 0L
-    fun filters() = store.string("regex") +
-        (if (store.flag("filter", true)) "\n^(?:加群|免费领券|扫码领红包)[:： ]*[0-9]{5,12}$" else "")
+    private val loads = CommentLoads()
+    var request by mutableStateOf<CommentRequest?>(null)
+    var searchStatus by mutableStateOf("")
+    var commentStyle by mutableStateOf(DanmakuStyle.read(store))
+    fun cancelMatch() { request=null; searchStatus="" }
+    fun matchComments(automatic: Boolean = false) {
+        val key=engine.current?.historyKey ?: return
+        val pref=CommentPreference.read(store)
+        if (automatic && (!pref.auto || loads.importing() || !showComments || window!=null || comments.isNotEmpty() || request!=null)) return
+        if (pref.source==CommentPreference.ORIGINAL) return
+        loads.invalidate()
+        showComments=true
+        searchStatus=""
+        request=CommentRequest(key,automatic,pref)
+    }
     fun clearComments() {
-        commentGeneration++
+        cancelMatch()
+        loads.invalidate()
         window = null
         comments = emptyList()
         commentStatus = ""
@@ -167,20 +181,24 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     fun attach(api: CommentCatalog, match: CommentMatch) {
         clearComments()
         showComments = true
-        commentOffset = 0
         commentStatus = "正在加载弹幕…"
-        window = CommentWindow(api,match,store.string("blocked"),filters())
+        window = CommentWindow(api,match,"","")
     }
     var lyrics by mutableStateOf<List<TimedText.Cue>>(emptyList())
     var captionOffset by mutableLongStateOf(0)
-    var commentOffset by mutableLongStateOf(0)
     var commentsTab by mutableStateOf(false)
     fun captions(comments: Boolean = false) {
         commentsTab = comments
         drawer = Drawer.Text
     }
     var pictureHeight by mutableIntStateOf(0)
-    var showComments by mutableStateOf(store.flag("danmaku", true))
+    private var visibleComments by mutableStateOf(store.flag("danmaku", true))
+    var showComments: Boolean
+        get() = visibleComments
+        set(value) {
+            if (!value) { cancelMatch(); loads.invalidate() }
+            visibleComments=value
+        }
     var showText by mutableStateOf(true)
     var file by mutableStateOf("字幕")
     var muted by mutableStateOf(engine.player.volume == 0f)
@@ -238,20 +256,36 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
             }
         }
     }
-    suspend fun load(raw: String, kind: String, automatic: Boolean = false) {
-        val key = engine.current?.historyKey ?: throw CancellationException()
-        if (automatic && kind == "弹幕" && (comments.isNotEmpty() || window != null)) return
-        val ticket = if (kind == "弹幕") ++commentGeneration else 0
-        val cues = withContext(Dispatchers.Default) {
-            if (kind == "弹幕") TimedText.comments(raw, store.string("blocked"), filters())
-            else TimedText.captions(raw)
+    suspend fun load(key: String, kind: String, automatic: Boolean = false, read: suspend () -> String) {
+        if (key!=engine.current?.historyKey) throw CancellationException()
+        val dm=kind=="弹幕"
+        if (automatic && dm && (!showComments || comments.isNotEmpty() || window!=null || request!=null)) return
+        if (dm && !automatic) cancelMatch()
+        val ticket = if (dm) loads.begin(automatic) ?: return else 0L
+        fun checkCurrent() {
+            if (key!=engine.current?.historyKey || dm && !loads.valid(ticket,key,engine.current?.historyKey))
+                throw CancellationException()
         }
-        if (key != engine.current?.historyKey || kind == "弹幕" && ticket != commentGeneration) throw CancellationException()
-        if (cues.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式或屏蔽设置")
-        when (kind) {
-            "弹幕" -> { clearComments(); comments = cues; showComments = true }
-            "歌词" -> lyrics = cues
-            else -> { subtitle = cues; showText = true }
+        try {
+            val raw=read()
+            checkCurrent()
+            if (automatic && raw.isBlank()) return
+            val cues = withContext(Dispatchers.Default) {
+                if (dm) TimedText.comments(if (raw.trimStart().startsWith("<")) raw else RepositoryInput.normalizeJson(raw),"","")
+                else TimedText.captions(raw)
+            }
+            checkCurrent()
+            if (cues.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式")
+            when (kind) {
+                "弹幕" -> { clearComments(); comments = cues; if (!automatic) showComments = true }
+                "歌词" -> lyrics = cues
+                else -> { subtitle = cues; showText = true }
+            }
+        } catch (ex: Exception) {
+            checkCurrent()
+            throw ex
+        } finally {
+            if (dm) loads.finish(ticket)
         }
     }
 }
@@ -275,6 +309,12 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     val locked = state.locked
     val revision by model.store.revision.collectAsState()
     FollowHaptics(state,item.historyKey,!pip && !layout.tv && !item.audio && !item.live)
+    val dmStyle = remember(revision) { DanmakuStyle.read(model.store) }
+    val dmPref = remember(revision) { CommentPreference.read(model.store) }
+    val dmPrivate = remember(revision) { model.store.flag("private") }
+    val dmFilter = remember(revision) { CommentRules.read(model.store) }
+    SideEffect { state.commentStyle=dmStyle }
+    SmartComments(state,item,dmPref,dmPrivate)
     val flipToPause = remember(revision) { model.store.flag("faceDown") }
     PauseOnFaceDown(flipToPause && !layout.tv && !locked && !item.audio && !pip && engine.playing) {
         if (engine.current === item && player.isPlaying && !activity.inPip && !state.locked) {
@@ -304,11 +344,8 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                         model.alert("已载入 ${score.cues.size} 段震感")
                     }
                 } else {
-                    val raw = MediaExtras.readText(activity, uri)
-                    if (key == engine.current?.historyKey) {
-                        state.load(raw, kind)
-                        model.alert("已载入$kind")
-                    }
+                    state.load(key,kind) { MediaExtras.readText(activity,uri) }
+                    model.alert("已载入$kind")
                 }
             } catch (ex: Exception) { if (ex !is CancellationException) model.alert(ex.forUser()) }
         }
@@ -366,21 +403,41 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         state.clearComments()
         state.lyrics = emptyList()
         state.captionOffset = 0
-        state.commentOffset = 0
         val saved = model.store.string("subtitle." + item.historyKey)
-        val fields = listOf(saved.ifBlank { item.subtitle } to "字幕", item.danmaku to "弹幕", item.film.lyrics to "歌词")
+        val fields = listOf(saved.ifBlank { item.subtitle } to "字幕", item.film.lyrics to "歌词")
         fields.forEach { (value, name) ->
             if (value.isNotBlank()) try {
-                val body = when {
-                    value.web() && name == "弹幕" && item.film.site == "bili" -> Net.read(value, publicOnly = true).text()
-                    value.startsWith("content://") && item.film.site == "local" ->
-                        MediaExtras.readText(activity, value.toUri())
+                state.load(item.historyKey,name,automatic=true) {
+                    when {
+                        value.startsWith("content://") && item.film.site == "local" -> MediaExtras.readText(activity,value.toUri())
+                        !value.web() -> value
+                        else -> ""
+                    }
+                }
+            } catch (ex: Exception) { if (ex is CancellationException) throw ex else model.alert("$name 读取失败，可手动导入") }
+        }
+    }
+    // An embedded track should be available even when the user first enables comments mid-episode.
+    LaunchedEffect(item.historyKey,item.danmaku,state.showComments,dmPref,dmPrivate,pip) {
+        if (!state.showComments || pip || item.live || item.audio) return@LaunchedEffect
+        val value=item.danmaku
+        if (value.isNotBlank()) try {
+            state.load(item.historyKey,"弹幕",automatic=true) {
+                when {
+                    value.web() && item.film.site=="bili" -> withContext(Dispatchers.IO) {
+                        CommentPayload.decode(Net.read(value,limit=CommentPayload.LIMIT,publicOnly=true).bytes)
+                    }
+                    value.startsWith("content://") && item.film.site=="local" -> MediaExtras.readText(activity,value.toUri())
                     !value.web() -> value
                     else -> ""
                 }
-                if (body.isNotBlank()) state.load(body, name, automatic = true)
-            } catch (ex: Exception) { if (ex is CancellationException) throw ex else model.alert("$name 读取失败，可手动导入") }
-        }
+            }
+        } catch (ex: CancellationException) { throw ex }
+        catch (_: Exception) { model.alert("弹幕读取失败，可手动导入") }
+        if (dmPref.auto && state.engine.current?.historyKey==item.historyKey &&
+            CommentMatcher.maySend(item,dmPrivate,
+                model.catalog.entries.value.any { repo -> repo.sites.any { it.hash==item.film.site } }))
+            state.matchComments(automatic=true)
     }
     FollowComments(state,item)
     LaunchedEffect(engine.explanation, engine.buffering) {
@@ -487,11 +544,9 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                     it.subtitleView?.setApplyEmbeddedStyles(!model.store.flag("subtitlePlain"))
                     it.subtitleView?.setApplyEmbeddedFontSizes(!model.store.flag("subtitlePlain"))
                 }) }
-                if (!pip && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it) },
-                    modifier = Modifier.fillMaxSize(), update = {
-                        revision
-                        it.configure(player, state.comments, fonts.face("danmaku"), (model.store.string("danmakuSize").toFloatOrNull() ?: 18f) * model.textScale,
-                            model.store.string("danmakuAlpha").toIntOrNull() ?: 224, state.commentOffset)
+                if (!pip && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it,model::alert) },
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout), update = {
+                        it.configure(player,state.comments,fonts.face("danmaku"),dmStyle,model.textScale,dmFilter)
                     })
                 if (state.showText && (state.subtitle.isNotEmpty() || liveText.isNotEmpty())) {
                     val text = if (liveText.isNotEmpty()) liveText else TimedText.active(state.subtitle, state.pos - state.captionOffset)
@@ -551,6 +606,13 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                                 } else {
                                     PlayerControls(state, item, activity, actionFocus) { pointer = it }
                                 }
+                                if (!locked) {
+                                    Box(Modifier.align(Alignment.TopEnd).padding(top = 62.dp, end = 6.dp)) {
+                                        Tool(Icons.Outlined.Share, "分享") {
+                                            if (!CinemaShare.sharePlayback(activity, item)) model.alert("无法打开系统分享")
+                                        }
+                                    }
+                                }
                             }
                         }
                         (state.preview ?: state.hover)?.let { mark ->
@@ -568,6 +630,9 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                                 if (item.film.lines.size > 1) Action("切换线路") { state.drawer = Drawer.Episodes }
                                 if (state.canSwitch(item)) Action("换源") { state.drawer = Drawer.Sources }
                                 Action("返回") { state.close() }
+                                Action("分享", Icons.Outlined.Share) {
+                                    if (!CinemaShare.sharePlayback(activity, item)) model.alert("无法打开系统分享")
+                                }
                             }
                         }
                     }

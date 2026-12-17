@@ -245,35 +245,74 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 @Composable fun Scene(name: String, modifier: Modifier = Modifier) {
     AsyncImage("file:///android_asset/scenes/$name.svg", null, modifier, contentScale = ContentScale.Crop)
 }
-/** Keep Coil's generic URL loader away from linked or untrusted image redirects. */
-@Composable internal fun artworkModel(url: String,publicOnly: Boolean): Any? {
-    if (url.isBlank()) return null
-    if (!publicOnly) return url
-    if (!Net.isPublicWeb(url)) return null
-    return key(url) {
-        produceState<ByteArray?>(null) {
-            value = try { Net.read(url,limit = 4_194_304,publicOnly = true,timeoutSeconds = 10).bytes }
-            catch (ex: Exception) { if (ex is kotlinx.coroutines.CancellationException) throw ex else null }
-        }.value
-    }
+/** Builds a cached Coil ImageRequest with domain Referer, 403 fallback, and public-web SSRF enforcement. */
+@Composable internal fun artworkModel(url: String, publicOnly: Boolean): Any? {
+    val context = androidx.compose.ui.platform.LocalContext.current
+    return remember(url, publicOnly) { CoverArt.request(context, url, publicOnly) }
 }
 
 @Composable fun Artwork(film: Film, wide: Boolean, modifier: Modifier = Modifier, edge: Boolean = false, alignment: Alignment = Alignment.Center) {
-    val picture = (if (wide) film.wide.ifBlank { film.picture } else film.picture.ifBlank { film.wide })
     val fallback = listOf("coast", "grove", "lagoon", "metro", "orbit", "ridge")[Math.floorMod(film.name.hashCode(), 6)]
+    val primaryRaw = if (wide) film.wide.ifBlank { film.picture } else film.picture.ifBlank { film.wide }
+    val secondaryRaw = if (wide) film.picture else film.wide
+    val candidates = remember(primaryRaw, secondaryRaw, film.site) {
+        listOf(primaryRaw, secondaryRaw)
+            .map { raw -> if (film.site == "local" && raw.startsWith("content://")) raw else CoverArt.normalizeUrl(raw) }
+            .filter { url -> url.isNotBlank() && (url.web() || (film.site == "local" && url.startsWith("content://"))) }
+            .distinct()
+    }
+    var attempt by remember(film.identity, primaryRaw, secondaryRaw) {
+        mutableIntStateOf(candidates.indexOfFirst { !CoverArt.isKnownFailed(it) }.let { if (it < 0) candidates.size else it })
+    }
+    var doubanUrl by remember(film.identity, film.name, film.year) { mutableStateOf("") }
+    var doubanFailed by remember(film.identity, film.name, film.year) { mutableStateOf(false) }
+
+    val tile = if (film.site == "widget" && primaryRaw.startsWith("cinema:"))
+        primaryRaw.substringAfter(':').toIntOrNull()?.takeIf { it in 0..8 } else null
+    val needsBackfill = tile == null && attempt >= candidates.size && doubanUrl.isEmpty() && !doubanFailed
+
+    LaunchedEffect(needsBackfill, film.identity, film.name, film.year) {
+        if (!needsBackfill || !CinemaData.ready) return@LaunchedEffect
+        val resolved = CoverArt.doubanCover(film, CinemaData.vault)
+        if (resolved.isNotEmpty()) doubanUrl = resolved else doubanFailed = true
+    }
+
+    val activeUrl = when {
+        attempt < candidates.size -> candidates[attempt]
+        doubanUrl.isNotEmpty() && !doubanFailed -> doubanUrl
+        else -> ""
+    }
+    val usingDouban = attempt >= candidates.size && doubanUrl.isNotEmpty() && !doubanFailed
+
     Box(modifier.then(if (edge) Modifier else Modifier.clip(radius)).background(palette.surfaceVariant)) {
-        val tile = if (film.site == "widget" && picture.startsWith("cinema:"))
-            picture.substringAfter(':').toIntOrNull()?.takeIf { it in 0..8 } else null
-        if (tile != null) CinemaArtwork(tile,wide,Modifier.fillMaxSize(),alignment)
-        else if (!picture.web() && !(film.site == "local" && picture.startsWith("content://"))) Scene(fallback, Modifier.fillMaxSize())
-        else {
-            val model = artworkModel(picture,film.publicOnly || film.site == "widget")
+        if (tile != null) {
+            CinemaArtwork(tile, wide, Modifier.fillMaxSize(), alignment)
+        } else if (activeUrl.isEmpty()) {
+            Scene(fallback, Modifier.fillMaxSize())
+        } else {
+            val publicOnly = usingDouban || film.publicOnly || film.site == "widget"
+            val model = artworkModel(activeUrl, publicOnly)
             val sky = LocalDaylight.current
-            val light = remember(sky,fallback) { CoverLight(sky,fallback.hashCode()) }
-            // Avoid one SubcomposeLayout per grid cell. A linked cover is still fetched
-            // only by the public-address-checked loader above, never by Coil's URL path.
-            AsyncImage(model,null,Modifier.fillMaxSize(),contentScale = ContentScale.Crop,alignment = alignment,
-                placeholder = light, error = light, fallback = light)
+            val light = remember(sky, fallback) { CoverLight(sky, fallback.hashCode()) }
+            if (model == null) {
+                Scene(fallback, Modifier.fillMaxSize())
+            } else {
+                AsyncImage(
+                    model = model,
+                    contentDescription = null,
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop,
+                    alignment = alignment,
+                    placeholder = light,
+                    error = light,
+                    fallback = light,
+                    onError = {
+                        CoverArt.markFailed(activeUrl)
+                        if (usingDouban) doubanFailed = true
+                        else attempt++
+                    }
+                )
+            }
         }
     }
 }
@@ -309,7 +348,36 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 }
 
 @Composable fun Confirm(title: String, text: String, approve: String, dismiss: () -> Unit, yes: () -> Unit) {
-    AlertDialog(dismiss, title = { Text(title) }, text = { Text(text) }, confirmButton = {
-        TextButton(yes) { Text(approve) }
-    }, dismissButton = { TextButton(dismiss) { Text("取消") } })
+    val reduce = LocalLayout.current.reduce
+    androidx.compose.ui.window.Dialog(
+        onDismissRequest = dismiss,
+        properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
+    ) {
+        val enter = remember { androidx.compose.animation.core.Animatable(if (reduce) 1f else 0f) }
+        LaunchedEffect(Unit) { if (!reduce) enter.animateTo(1f, tween(165, easing = glide)) }
+        Column(
+            Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 24.dp, vertical = 18.dp)
+                .widthIn(max = 420.dp)
+                .fillMaxWidth()
+                .graphicsLayer {
+                    val v = enter.value
+                    alpha = v
+                    val s = .95f + .05f * v
+                    scaleX = s; scaleY = s
+                }
+                .clip(largeRadius)
+                .glass(largeRadius, Optic.Standard, palette.surface.copy(.985f))
+                .padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Text(title, style = typography.titleLarge, fontWeight = FontWeight.Bold, color = palette.onSurface)
+            Text(text, style = typography.bodyMedium, color = palette.onSurfaceVariant)
+            Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(dismiss, Modifier.focusRing()) { Text("取消") }
+                Spacer(Modifier.width(6.dp))
+                Action(approve, primary = true, onClick = yes)
+            }
+        }
+    }
 }

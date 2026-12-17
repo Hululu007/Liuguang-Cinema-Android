@@ -1,0 +1,187 @@
+package cn.liuguang.cinema.catalog;
+
+import android.app.Application;
+import android.content.Context;
+import android.content.SharedPreferences;
+import android.os.Handler;
+import android.os.Looper;
+import java.io.File;
+import java.util.ArrayList;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.HashSet;
+import java.util.List;
+import java.util.Map;
+import java.util.Objects;
+import java.util.Set;
+import java.util.UUID;
+import java.util.WeakHashMap;
+
+/** The isolated UID has no credential-encrypted storage. Keep guest settings in
+ * this application facade, scoped to the current verified archive and caller.
+ * In the native helper process, provide a dedicated private scratch directory so
+ * reviewed spiders that unpack ABI .so assets can call System.load without touching host data. */
+final class DirectoryContext extends Application {
+    private final Map<String, Preferences> stores = new HashMap<>();
+    private final boolean isolated;
+    private File scratchRoot;
+    DirectoryContext(Context base) { this(base, true); }
+    DirectoryContext(Context base, boolean isolated) {
+        this.isolated = isolated;
+        attachBaseContext(base);
+    }
+    @Override public Context getApplicationContext() { return this; }
+
+    private synchronized File scratchDir(String child) {
+        if (isolated) return null;
+        if (scratchRoot == null) {
+            File base = null;
+            try { base = super.getCodeCacheDir(); } catch (Throwable ignored) {}
+            if (base == null) {
+                try { base = super.getCacheDir(); } catch (Throwable ignored) {}
+            }
+            if (base == null) return null;
+            File parent = new File(base, "spider-work");
+            if (!parent.exists()) parent.mkdirs();
+            scratchRoot = new File(parent, UUID.randomUUID().toString().replace("-", "").substring(0, 16));
+            scratchRoot.mkdirs();
+        }
+        File dir = new File(scratchRoot, child);
+        if (!dir.exists()) dir.mkdirs();
+        return dir;
+    }
+
+    synchronized void cleanupScratch() {
+        File dir = scratchRoot;
+        scratchRoot = null;
+        if (dir != null) deleteTree(dir);
+    }
+
+    private static void deleteTree(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) {
+                for (File child : children) deleteTree(child);
+            }
+        }
+        file.setWritable(true, true);
+        file.delete();
+    }
+
+    @Override public File getCacheDir() {
+        File dir = scratchDir("cache");
+        return dir != null ? dir : super.getCacheDir();
+    }
+
+    @Override public File getFilesDir() {
+        File dir = scratchDir("files");
+        return dir != null ? dir : super.getFilesDir();
+    }
+
+    @Override public File getCodeCacheDir() {
+        File dir = scratchDir("code_cache");
+        return dir != null ? dir : super.getCodeCacheDir();
+    }
+
+    @Override public File getExternalCacheDir() {
+        File dir = scratchDir("ext_cache");
+        return dir != null ? dir : super.getExternalCacheDir();
+    }
+
+    @Override public File getExternalFilesDir(String type) {
+        String safe = (type == null || type.isEmpty() || type.contains("/") || type.contains("\\") || type.contains(".."))
+            ? "ext_files" : "ext_files_" + type;
+        File dir = scratchDir(safe);
+        return dir != null ? dir : super.getExternalFilesDir(type);
+    }
+    @SuppressWarnings("deprecation")
+    @Override public synchronized SharedPreferences getSharedPreferences(String name, int mode) {
+        if (mode != MODE_PRIVATE && mode != MODE_MULTI_PROCESS) throw new SecurityException();
+        if (name == null || name.length() > 256 || (!stores.containsKey(name) && stores.size() >= 32))
+            throw new IllegalArgumentException();
+        return stores.computeIfAbsent(name, ignored -> new Preferences());
+    }
+    @Override public synchronized boolean deleteSharedPreferences(String name) {
+        Preferences prefs = stores.remove(name);
+        if (prefs != null) prefs.edit().clear().apply();
+        return true;
+    }
+
+    private static final class Preferences implements SharedPreferences {
+        private Map<String, Object> data = new HashMap<>();
+        private final Set<OnSharedPreferenceChangeListener> listeners = Collections.newSetFromMap(new WeakHashMap<>());
+        @Override public synchronized Map<String, ?> getAll() { return new HashMap<>(data); }
+        @Override public synchronized boolean contains(String key) { return data.containsKey(key); }
+        @Override public synchronized boolean getBoolean(String key, boolean empty) { return (Boolean) data.getOrDefault(key, empty); }
+        @Override public synchronized int getInt(String key, int empty) { return (Integer) data.getOrDefault(key, empty); }
+        @Override public synchronized long getLong(String key, long empty) { return (Long) data.getOrDefault(key, empty); }
+        @Override public synchronized float getFloat(String key, float empty) { return (Float) data.getOrDefault(key, empty); }
+        @Override public synchronized String getString(String key, String empty) { return (String) data.getOrDefault(key, empty); }
+        @SuppressWarnings("unchecked")
+        @Override public synchronized Set<String> getStringSet(String key, Set<String> empty) {
+            return (Set<String>) data.getOrDefault(key, empty);
+        }
+        @Override public synchronized void registerOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) { listeners.add(listener); }
+        @Override public synchronized void unregisterOnSharedPreferenceChangeListener(OnSharedPreferenceChangeListener listener) { listeners.remove(listener); }
+        @Override public Editor edit() { return new Changes(); }
+
+        private static boolean fits(Map<String,Object> values) {
+            if (values.size() > 256) return false;
+            long chars = 0;
+            for (Map.Entry<String,Object> item : values.entrySet()) {
+                chars += item.getKey().length() + 16;
+                Object value = item.getValue();
+                if (value instanceof String text) chars += text.length();
+                if (value instanceof Set<?> set) {
+                    if (set.size() > 512) return false;
+                    for (Object entry : set) chars += ((String) entry).length() + 8L;
+                }
+                if (chars > 131072) return false;
+            }
+            return true;
+        }
+        private final class Changes implements Editor {
+            private final Map<String,Object> pending = new HashMap<>();
+            private boolean clear;
+            private synchronized Editor put(String key, Object value) {
+                pending.put(Objects.requireNonNull(key),value);
+                return this;
+            }
+            @Override public Editor putBoolean(String key, boolean value) { return put(key,value); }
+            @Override public Editor putInt(String key, int value) { return put(key,value); }
+            @Override public Editor putLong(String key, long value) { return put(key,value); }
+            @Override public Editor putFloat(String key, float value) { return put(key,value); }
+            @Override public Editor putString(String key, String value) { return put(key,value); }
+            @Override public Editor putStringSet(String key, Set<String> value) {
+                return put(key,value == null ? null : Collections.unmodifiableSet(new HashSet<>(value)));
+            }
+            @Override public Editor remove(String key) { return put(key,null); }
+            @Override public synchronized Editor clear() { clear = true; return this; }
+            @Override public void apply() { if (!commit()) throw new IllegalStateException("Directory settings limit"); }
+            @Override public synchronized boolean commit() {
+                List<OnSharedPreferenceChangeListener> callbacks;
+                Set<String> changed;
+                synchronized (Preferences.this) {
+                    Map<String,Object> next = clear ? new HashMap<>() : new HashMap<>(data);
+                    pending.forEach((key,value) -> { if (value == null) next.remove(key); else next.put(key,value); });
+                    if (!fits(next)) return false;
+                    changed = new HashSet<>(data.keySet());
+                    changed.addAll(next.keySet());
+                    changed.removeIf(key -> Objects.equals(data.get(key),next.get(key)));
+                    data = next;
+                    clear = false;
+                    pending.clear();
+                    callbacks = new ArrayList<>(listeners);
+                }
+                if (!callbacks.isEmpty() && !changed.isEmpty()) {
+                    Runnable notify = () -> changed.forEach(key -> callbacks.forEach(callback ->
+                            callback.onSharedPreferenceChanged(Preferences.this,key)));
+                    if (Looper.myLooper() == Looper.getMainLooper()) notify.run();
+                    else new Handler(Looper.getMainLooper()).post(notify);
+                }
+                return true;
+            }
+        }
+    }
+}

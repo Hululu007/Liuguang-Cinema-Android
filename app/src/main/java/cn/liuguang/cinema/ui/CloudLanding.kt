@@ -25,24 +25,30 @@ import cn.liuguang.cinema.data.Provider
                 Provider.DAV -> Icons.Outlined.FolderOpen to "通过 WebDAV 地址浏览目录"
                 Provider.JELLY -> Icons.Outlined.LiveTv to "连接 Jellyfin 影音库"
                 Provider.EMBY -> Icons.Outlined.VideoLibrary to "登录 Emby 服务器"
-                Provider.ALI -> Icons.Outlined.Cloud to "使用开放平台访问令牌"
-                Provider.QUARK -> Icons.Outlined.CloudQueue to "通过夸克官方页面登录"
-                Provider.BAIDU -> Icons.Outlined.CloudDone to "通过百度官方页面登录"
-                Provider.UC -> Icons.Outlined.CloudCircle to "通过 UC 官方页面登录"
+                Provider.ALI -> Icons.Outlined.Cloud to "应用授权、扫码或开放平台令牌"
+                Provider.QUARK -> Icons.Outlined.CloudQueue to "用夸克授权或扫码"
+                Provider.BAIDU -> Icons.Outlined.CloudDone to "用百度网盘授权或扫码"
+                Provider.UC -> Icons.Outlined.CloudCircle to "用 UC 浏览器授权或扫码"
             }
             Entry(provider.label,caption,icon) { add(provider) }
         }
     }
 }
 
-@Composable internal fun CloudLanding(model: CinemaModel, server: Boolean, choices: List<Provider>, add: (Provider) -> Unit) {
+@Composable internal fun CloudLanding(
+    model: CinemaModel,
+    server: Boolean,
+    choices: List<Provider>,
+    footer: (@Composable () -> Unit)? = null,
+    add: (Provider) -> Unit
+) {
     val layout = LocalLayout.current
     val local = { model.libraryTab = 2; model.go(Screen.Library) }
     val title = if (server) "系统挂载的目录" else "打开网盘分享"
     val action: () -> Unit = if (server) local else ({ model.shareInput = "" })
     val light = LocalDaylight.current
     val wide = layout.width >= 380.dp && LocalDensity.current.fontScale <= 1.22f
-    LazyColumn(Modifier.fillMaxSize(),contentPadding = PaddingValues(top = 8.dp,bottom = 28.dp),verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    LazyColumn(Modifier.fillMaxSize(),contentPadding = PaddingValues(top = 8.dp,bottom = 32.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(Modifier.fillMaxWidth().focusRing(largeRadius).clip(largeRadius)
                 .background(Brush.linearGradient(listOf(ink,Color(0xff122c42),ink)))
@@ -73,6 +79,7 @@ import cn.liuguang.cinema.data.Provider
         }
         item { Section(if (server) "连接媒体服务器" else "连接个人网盘") }
         item { DriveTypes(choices,add) }
-        item { Hint(if (server) "请使用完整地址，建议优先使用 HTTPS。" else "登录后可浏览目录、搜索文件和播放个人媒体。账号仅在这台设备上使用，不会同步到电脑。") }
+        if (footer != null) item { footer() }
+        item { Hint(if (server) "请使用完整地址，建议优先使用 HTTPS。" else "登录后可浏览目录、搜索与播放个人媒体；本机网盘站点也会自动复用已登录的网盘凭据。凭据仅在本机加密保存，不参与双端同步。") }
     }
 }

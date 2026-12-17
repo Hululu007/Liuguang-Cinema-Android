@@ -6,6 +6,7 @@ import java.net.URI
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
 import java.util.Locale
+import cn.liuguang.cinema.catalog.XbpqEngine
 
 fun JSONObject.text(key: String, fallback: String = ""): String =
     if (isNull(key)) fallback else optString(key, fallback).trim()
@@ -64,14 +65,30 @@ data class Site(
     val filterable: Boolean = true,
     val changeable: Boolean = true,
     val fromPeer: Boolean = false,
-    val categories: List<String> = emptyList()
+    val categories: List<String> = emptyList(),
+    internal val repositoryBase: String = "",
+    val playerType: Int = 0,
+    val click: String = "",
+    val timeout: Int = 0
 ) {
     val hash by lazy { digest(source) }
+    internal val scriptSource by lazy { ScriptSource.resolve(this) }
+    val script get() = scriptSource != null
+    internal val directoryId by lazy {
+        val code = scriptSource?.let { "script." + it.identity } ?: jar.ifBlank { hash }.sha256()
+        "directory." + source.sha256() + "." + code
+    }
+
     val isSpider get() = type == 3 && api.startsWith("csp_")
-    val publicOnly get() = fromPeer || isSpider && directApi.isBlank()
+    val xbpq get() = type == 3 && XbpqEngine.matches(api)
+    val curated by lazy { CuratedDirectory.supports(this) }
+    val bili by lazy { BiliDirectory.supports(this) }
+    val builtIn get() = curated || bili || xbpq || directApi.isNotEmpty()
+    val publicOnly get() = fromPeer || script || isSpider && directApi.isBlank() && !xbpq
     val t4 get() = type == 4 || type == 3 && api.lowercase() in setOf("csp_t4","csp_t4guard","csp_hbcms10cat","csp_cms10","csp_maccms10")
     val directApi: String by lazy {
         when {
+            script -> ""
             api.web() -> api
             t4 || isSpider && api.lowercase() in setOf("csp_appys","csp_cms","csp_xml","csp_json") -> when (ext) {
                 is String -> ext.trim().takeIf(String::web).orEmpty()
@@ -89,9 +106,15 @@ data class Site(
                 ?.let { runCatching { JSONObject(RepositoryInput.normalizeJson(it)) }.getOrNull() }
             else -> null
         } ?: return emptyMap()
-        return obj.keys().asSequence().filter { k ->
-            k.lowercase() in setOf("user-agent", "referer", "origin", "accept", "accept-language")
-        }.associateWith { obj.text(it) }.filterValues { it.length in 1..4096 && it.none(Char::isISOControl) }
+        if (obj.length() > 64) return emptyMap()
+        val out = linkedMapOf<String, String>()
+        for (key in obj.keys()) {
+            if (!key.matches(headerName)) continue
+            val value = obj.optString(key)
+            if (value.length !in 1..4096 || value.any { it.isISOControl() || it == '\r' || it == '\n' }) continue
+            out[key] = value
+        }
+        return out
     }
 
     /** Lengths are UTF-8 byte counts. Object keys are ordinal, arrays retain their declared order. */
@@ -119,11 +142,28 @@ data class Site(
     }
 }
 
+private val headerName = Regex("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}")
+
+/** TVBox JSON parse rule (type 1/2/3) declared by a repository. */
+data class ParseItem(val name: String = "", val type: Int = 0, val url: String = "", val ext: Any? = null)
+
+/** TVBox web sniff rule. */
+data class SniffRule(
+    val hosts: List<String> = emptyList(),
+    val regex: List<String> = emptyList(),
+    val exclude: List<String> = emptyList(),
+    val script: String = ""
+)
+
 data class Repository(val origin: String, val name: String, val raw: JSONObject, val sites: List<Site>, val lives: List<LiveSource>,
                       val fromPeer: Boolean = false, val base: String = origin, val backup: String = "",
                       val automatic: Boolean = false, val usingBackup: Boolean = false,
                       val updated: Long = System.currentTimeMillis(), val attempted: Long = updated,
-                      val nested: Boolean = false) {
+                      val nested: Boolean = false,
+                      val parses: List<ParseItem> = emptyList(),
+                      val flags: List<String> = emptyList(),
+                      val rules: List<SniffRule> = emptyList(),
+                      val ads: List<String> = emptyList()) {
     // Discovered URLs retain the public network boundary across refreshes and restarts.
     val publicOrigin get() = fromPeer || nested
     val id by lazy { origin.sha256() }
@@ -229,7 +269,7 @@ data class Film(
     val remark: String = "", val year: String = "", val area: String = "", val score: String = "",
     val actor: String = "", val director: String = "", val description: String = "",
     val lines: List<Line> = emptyList(), val lyrics: String = "", val webPage: String = "", val sidecar: String = "",
-    val publicOnly: Boolean = false
+    val publicOnly: Boolean = false, val vodTag: String = ""
 ) {
     val identity by lazy(LazyThreadSafetyMode.PUBLICATION) { (site + "\u0000" + id).sha256() }
     val subtitle get() = listOf(year, area, remark).filter(String::isNotBlank).distinct().joinToString(" · ")
@@ -273,7 +313,10 @@ data class Resume(val line: String = "", val episode: String = "", val position:
     }
 }
 
-data class LiveSource(val name: String, val url: String, val epg: String = "", val inline: String = "", val fromPeer: Boolean = false) {
+data class LiveSource(
+    val name: String, val url: String, val epg: String = "", val inline: String = "", val fromPeer: Boolean = false,
+    val header: Any? = null, val playerType: Int = 0, val ua: String = "", val api: String = "", val ext: Any? = null
+) {
     val key by lazy(LazyThreadSafetyMode.PUBLICATION) { (name + url + inline).sha256() }
 }
 data class Channel(val group: String, val name: String, val urls: List<String>, val logo: String = "", val tvgId: String = "", val replay: String = "", val fromPeer: Boolean = false) {

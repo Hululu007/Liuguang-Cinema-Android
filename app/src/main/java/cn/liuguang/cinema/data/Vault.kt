@@ -168,10 +168,13 @@ object CinemaData {
         private set
     lateinit var catalog: Catalog
         private set
+    val ready: Boolean get() = ::vault.isInitialized
     @Synchronized fun initialize(context: Context) {
         if (::vault.isInitialized) return
-        vault = Vault(context.applicationContext)
+        val app = context.applicationContext
+        vault = Vault(app)
         Net.lookup.configure(vault.string(PublicLookup.KEY))
-        catalog = Catalog(context.applicationContext, vault)
+        CoverArt.installImageLoader(app)
+        catalog = Catalog(app, vault)
     }
 }

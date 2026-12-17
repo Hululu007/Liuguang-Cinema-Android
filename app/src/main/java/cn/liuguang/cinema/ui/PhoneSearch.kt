@@ -62,7 +62,7 @@ import org.json.JSONArray
             val current = model.search
             if (!current.loading && current.next.isNotEmpty() && current.keyword == model.query.trim())
                 model.searchFor(current.keyword,append = true)
-        }) { Text("加载更多结果") }
+        }) { Text(if (model.search.next.values.any { it == 1 }) "继续搜索其他站点" else "加载更多结果") }
     }
 }
 
@@ -278,7 +278,16 @@ import org.json.JSONArray
                             if (state.errors > 0) "  ·  ${state.errors} 站暂不可用" else "",
                             color = palette.onSurfaceVariant,style = typography.bodySmall)
                     }
-                    if (state.problem.isNotBlank()) full("error") { Hint(state.problem,"重试") { submit() } }
+                    if (state.problem.isNotBlank()) full("error") {
+                        val context = androidx.compose.ui.platform.LocalContext.current
+                        when {
+                            state.problem == BiliDirectory.verification -> Hint(state.problem,"到 B 站验证") {
+                                model.startBiliVerification(state.keyword) { model.searchFor(state.keyword, model.searchScope) }
+                            }
+                            state.next.values.any { it == 1 } -> Text(state.problem,style=typography.bodyMedium)
+                            else -> Hint(state.problem,"重试") { submit() }
+                        }
+                    }
                     val single = !layout.tv && !state.loading && items.size==1 &&
                         space>=210.dp && layout.height>=380.dp
                     if (single) full(items.first().film.identity) { SingleSearchHit(model,items.first()) }

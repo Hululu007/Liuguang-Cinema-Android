@@ -10,6 +10,7 @@ import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.data.*
@@ -22,9 +23,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
     val client = remember { CommentCatalog(credentials = { state.store.string(CommentCatalog.KEY) }) }
+    val revision by state.store.revision.collectAsState()
+    val pref=remember(revision) { CommentPreference.read(state.store) }
     val selected = remember { mutableIntStateOf(if (item.film.site == "bili") 3 else 0) }
     val preferred = remember { CommentCatalog.number(item.episode.name) }
-    val options = remember { listOf(listOf(CommentSource.Iqiyi,CommentSource.Tencent)) + CommentSource.entries.map { listOf(it) } }
+    val options = remember(pref) { listOf(pref.aggregate) + CommentSource.entries.map { listOf(it) } }
     val sources = options[selected.intValue]
     val bili = selected.intValue == 3
     val original = remember {
@@ -90,7 +93,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 style = typography.bodySmall,color = palette.onSurfaceVariant)
         }
         item {
-            if (CommentSource.Dandan in sources && state.store.string(CommentCatalog.KEY).isBlank()) {
+            if (sources.isEmpty()) Text("已关闭所有聚合来源，可单独选择来源或在匹配设置里开启。")
+            else if (CommentSource.Dandan in sources && state.store.string(CommentCatalog.KEY).isBlank()) {
                 Action("设置弹弹play 凭据",Icons.Outlined.Key) {
                     state.dismissDrawer()
                     state.model.go(cn.liuguang.cinema.Screen.Caption)
@@ -150,7 +154,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     if (!state.showComments || state.activity.inPip) return
     LaunchedEffect(window,item.historyKey) {
         fun current() = state.window === window && item.historyKey == state.engine.current?.historyKey
-        snapshotFlow { (state.pos-state.commentOffset).coerceAtLeast(0L) }
+        snapshotFlow { state.commentStyle.stamp(state.pos).coerceAtLeast(0L) }
             .distinctUntilChanged { a, b -> window.slot(a) == window.slot(b) }
             .collectLatest { stamp ->
                 if (!current()) return@collectLatest
@@ -174,5 +178,100 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                     }
                 }
             }
+    }
+}
+
+@Composable internal fun MatchingControls(model: cn.liuguang.cinema.CinemaModel, playback: Boolean, rematch: (() -> Unit)?) {
+    val store=model.store
+    val revision by store.revision.collectAsState()
+    val settings=remember(revision) { CommentPreference.read(store) }
+    var consent by remember { mutableStateOf(false) }
+    val choices=CommentPreference.choices
+    val order=settings.order.split(',')
+    ChoiceRow("弹幕来源",choices.values.toList(),choices.keys.indexOf(settings.source)) {
+        store.put("dm.source",choices.keys.elementAt(it))
+    }
+    Panel {
+        Toggle("自动匹配在线弹幕","仅对仓库点播发送片名。无痕、本地文件与投屏不自动匹配。",settings.auto) {
+            if (it) consent=true else store.put("dm.auto",false)
+        }
+    }
+    if (settings.source==CommentPreference.AUTO) {
+        Text("智能匹配顺序",style=typography.titleMedium)
+        Text("按顺序查找，跳过未配置或已停用的来源。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+        Panel {
+            order.forEachIndexed { i, key ->
+                val label=choices.getValue(key)
+                fun move(delta: Int) {
+                    val next=order.toMutableList()
+                    java.util.Collections.swap(next,i,i+delta)
+                    store.put("dm.order",next.joinToString(","))
+                }
+                Row(Modifier.fillMaxWidth().padding(start=12.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically,
+                    horizontalArrangement=Arrangement.spacedBy(4.dp)) {
+                    Text((i+1).toString(),color=palette.primary,style=typography.labelLarge)
+                    Text(label,Modifier.weight(1f).padding(start=6.dp),style=typography.titleMedium)
+                    IconButton({ move(-1) },Modifier.focusRing(),enabled=i>0) { Icon(Icons.Outlined.KeyboardArrowUp,"上移$label") }
+                    IconButton({ move(1) },Modifier.focusRing(),enabled=i<order.lastIndex) { Icon(Icons.Outlined.KeyboardArrowDown,"下移$label") }
+                }
+            }
+        }
+    }
+    if (settings.source==CommentPreference.ORIGINAL) {
+        Text("仅使用本集自带或手动导入的弹幕。",style=typography.bodySmall)
+    } else if (playback && rematch!=null) {
+        Text("仅发送片名，不能确定年份或集号时请手动选择。",style=typography.bodySmall)
+        Action("立即匹配",Icons.Outlined.ManageSearch,true,onClick=rematch)
+    }
+    Text("聚合弹幕源",style=typography.titleMedium)
+    Panel {
+        for (provider in CommentPreference.providers) {
+            Toggle(provider.label,checked=provider in settings.aggregate) {
+                store.put(CommentPreference.switch(provider),it)
+            }
+        }
+    }
+    if (settings.aggregate.isEmpty()) Text("聚合来源已全部关闭，智能匹配时跳过该组。",style=typography.bodySmall)
+    if (consent) Confirm("允许自动匹配弹幕？","播放仓库影片时，会将片名发送给你启用的弹幕来源。不会发送播放地址、文件路径或账号信息。可随时关闭。",
+        "允许",{ consent=false }) { consent=false; store.put("dm.auto",true) }
+}
+
+internal class CommentRequest(val key: String, val automatic: Boolean, val preferences: CommentPreference)
+
+@Composable internal fun SmartComments(state: Overlay, item: Playback, pref: CommentPreference, privateMode: Boolean) {
+    val request=state.request ?: return
+    val visible=state.showComments && !state.activity.inPip
+    LaunchedEffect(item.historyKey,request,visible,pref,privateMode) {
+        fun current() = state.request===request && state.engine.current?.historyKey==request.key
+        if (!current()) return@LaunchedEffect
+        if (!visible || pref!=request.preferences || request.automatic && (!pref.auto || privateMode)) {
+            state.cancelMatch()
+            return@LaunchedEffect
+        }
+        val hasAccount=state.store.string(CommentCatalog.KEY).isNotBlank()
+        val groups=pref.groups(hasAccount)
+        val api=CommentCatalog(credentials={ state.store.string(CommentCatalog.KEY) })
+        try {
+            if (groups.isEmpty()) throw UserProblem(if (pref.source==CommentPreference.DANDAN)
+                "请先设置弹弹play 凭据" else "请先启用弹幕来源")
+            val found=CommentMatcher.match(api,item,groups,state.commentStyle.stamp(state.pos),state.duration) {
+                if (current()) state.searchStatus="正在匹配 · $it"
+            }
+            ensureActive()
+            if (!current()) return@LaunchedEffect
+            if (found==null) throw UserProblem("未找到确定的分集，请手动搜索")
+            state.clearComments()
+            state.window=found.window
+            state.comments=found.cues
+            state.commentStatus="${found.window.match.source.label} · ${found.window.match.episode.title} · ${found.cues.size} 条"
+            if (!request.automatic) state.model.alert("已匹配 ${found.window.match.source.label} 弹幕")
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) {
+            if (current()) {
+                state.request=null
+                state.searchStatus=e.forUser()
+                if (!request.automatic) state.model.alert(state.searchStatus)
+            }
+        }
     }
 }

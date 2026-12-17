@@ -1,3 +1,5 @@
 <resources>
     <string name="downloads">离线下载</string>
+    <string name="widget_continue_description">流光影院 · 继续观看：展示最近观看的影片、分集与进度，一键继续播放</string>
+    <string name="widget_hub_description">流光影院 · 快捷与联动：展示电脑联动状态，并直达搜索、点播、直播与我的频道</string>
 </resources>

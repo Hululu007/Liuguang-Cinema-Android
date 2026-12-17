@@ -19,6 +19,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.*
@@ -30,6 +31,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.requiresDirectory
 import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.*
 
@@ -326,10 +328,18 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
             if (history.isNotEmpty() && landing && !duplicate && (!page.loading || films.isNotEmpty())) full("recent") { ResumeRail(model,history) }
             if (site == null) full("link") { LinkCard(model) }
             if (site != null && page.problem.isNotEmpty()) full("problem") {
-                val trust = !model.catalog.authorized(site)
-                CatalogNotice(if (trust) "需要核对片源" else if (page.more) "下一页未能加载" else "暂时无法加载",
+                val trust = site.requiresDirectory && !model.catalog.authorized(site)
+                val context = androidx.compose.ui.platform.LocalContext.current
+                val verify = site.bili && page.problem == BiliDirectory.verification
+                CatalogNotice(if (trust) "启用仓库站点" else if (page.more) "下一页未能加载" else "暂时无法加载",
                     page.problem,if (trust) Icons.Outlined.VerifiedUser else Icons.Outlined.CloudOff,
-                    if (trust) "核对片源" else "重试",{ if (trust) model.go(Screen.Sources) else model.load(more = page.more) },
+                    if (trust) "启用本站" else if (verify) "到 B 站验证" else "重试",{
+                        when {
+                            trust -> model.prepareDirectories(target=site)
+                            verify -> model.startBiliVerification(page.category) { model.load(page.category, page.filters, more = page.more) }
+                            else -> model.load(more = page.more)
+                        }
+                    },
                     { model.picker = true })
             }
             if (remaining.isNotEmpty() && (landing || !showMenu)) full("picks") {
@@ -352,11 +362,45 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                     { model.load(page.category,emptyMap()) },{ model.picker = true })
             }
             if (page.loading && films.isEmpty()) full("starting") {
+                val reduce = layout.reduce
+                val shimmerPhase = if (reduce) 0.5f else {
+                    val transition = rememberInfiniteTransition(label = "骨架扫光")
+                    transition.animateFloat(
+                        initialValue = -0.35f,
+                        targetValue = 1.35f,
+                        animationSpec = infiniteRepeatable(tween(1150, easing = LinearEasing)),
+                        label = "扫光进度"
+                    ).value
+                }
+                val baseFill = palette.surfaceVariant.copy(alpha = 0.62f)
+                val highlight = palette.onSurface.copy(alpha = if (LocalGlass.current.light) 0.08f else 0.12f)
+                fun Modifier.shimmer(shape: Shape): Modifier = this.clip(shape).drawWithCache {
+                    onDrawBehind {
+                        drawRect(baseFill)
+                        if (!reduce && size.width > 0f) {
+                            val cx = shimmerPhase * size.width
+                            val band = size.width * 0.42f
+                            drawRect(Brush.linearGradient(
+                                listOf(Color.Transparent, highlight, Color.Transparent),
+                                start = androidx.compose.ui.geometry.Offset(cx - band, 0f),
+                                end = androidx.compose.ui.geometry.Offset(cx + band, size.height * 0.35f)
+                            ))
+                        }
+                    }
+                }
                 Column(Modifier.padding(16.dp),verticalArrangement = Arrangement.spacedBy(13.dp)) {
-                    Text("正在读取 " + site?.name.orEmpty(),style = typography.bodyMedium,color = palette.onSurfaceVariant)
-                    Box(Modifier.fillMaxWidth().aspectRatio(1.92f).glass(largeRadius,Optic.Card,palette.surfaceVariant))
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = palette.secondary)
+                        Text("正在读取 " + site?.name.orEmpty(),style = typography.bodyMedium,color = palette.onSurfaceVariant)
+                    }
+                    Box(Modifier.fillMaxWidth().aspectRatio(1.92f).shimmer(largeRadius))
                     Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        repeat(columns) { Box(Modifier.weight(1f).aspectRatio(.7f).glass(radius,Optic.Card,palette.surfaceVariant)) }
+                        repeat(columns) {
+                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Box(Modifier.fillMaxWidth().aspectRatio(.7f).shimmer(radius))
+                                Box(Modifier.fillMaxWidth(.74f).height(12.dp).shimmer(glassPill))
+                            }
+                        }
                     }
                     Action("切换站点",Icons.Outlined.Layers) { model.picker = true }
                 }

@@ -4,6 +4,7 @@ import cn.liuguang.cinema.BuildConfig
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
 import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
 import java.security.MessageDigest
@@ -11,7 +12,8 @@ import java.util.Base64
 import java.util.UUID
 
 internal enum class CommentSource(val label: String) {
-    Iqiyi("爱奇艺"), Tencent("腾讯视频"), Bili("哔哩哔哩"), Dandan("弹弹play")
+    Iqiyi("爱奇艺"), Tencent("腾讯视频"), Bili("哔哩哔哩"), Dandan("弹弹play"),
+    Aiyifan("爱壹帆"), Renren("人人")
 }
 internal data class CommentEpisode(val id: String, val title: String, val number: Int?)
 internal data class CommentSeries(val source: CommentSource, val id: String, val title: String,
@@ -20,19 +22,23 @@ internal data class CommentMatch(val source: CommentSource, val episode: Comment
 internal data class CommentResults(val shows: List<CommentSeries>, val failures: Map<CommentSource,String>) {
     val unavailable get() = failures.keys
 }
+internal data class CommentConnection(val ok: Boolean, val message: String, val latencyMs: Long, val target: String = "")
 internal fun interface CommentHttp {
     suspend fun fetch(url: String, headers: Map<String,String>, body: String?, limit: Int): ByteArray
 }
 
-/** User-initiated public lookups. No site login, episode URL, file hash or account identifier. */
+/** User-initiated or explicitly enabled public lookups. No site login, episode URL, file hash or account identifier. */
 internal class CommentCatalog(private val credentials: () -> String = { "" },
     private val http: CommentHttp = CommentHttp { url, headers, body, limit ->
         Net.read(url, headers, limit, publicOnly = true, method = if (body == null) "GET" else "POST",
             body = body?.toRequestBody("application/json".toMediaType()), timeoutSeconds = 7,
             follow = false, singleAttempt = body != null || headers.containsKey("X-Signature")).bytes
-    }) {
+    },
+    private val relay: () -> String = { "" }) {
     companion object {
         const val KEY = "comments.dandan"
+        const val RELAY_KEY = "comments.dandan.relay"
+        const val DEFAULT_RELAY = "https://danmaku.cryoconite.cn"
         private const val SEARCH = "https://pbaccess.video.qq.com/trpc.videosearch.mobile_search.MultiTerminalSearch/MbSearch?vplatform=2"
         private const val DETAIL = "https://pbaccess.video.qq.com/trpc.universal_backend_service.page_server_rpc.PageServer/GetPageData?video_appid=3000010&vplatform=2"
         private const val BILI = "https://api.bilibili.com"
@@ -48,33 +54,177 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
         private val extra = Regex("预告|花絮|先导片|试看|片花|预览|(?i)trailer")
         fun validAccount(app: String, secret: String) = app.length in 1..128 && secret.length in 1..512 &&
             app.all { it.code in 33..126 } && secret.none { it.isISOControl() }
+        internal fun normalizeRelay(address: String): String? {
+            val raw = address.trim()
+            if (raw.isEmpty()) return null
+            val uri = runCatching { java.net.URI(raw) }.getOrNull() ?: return null
+            if (!uri.scheme.equals("https", true) || uri.rawUserInfo != null || uri.rawQuery != null || uri.rawFragment != null ||
+                uri.rawAuthority.isNullOrBlank() || uri.port != -1 && uri.port != 443 || '@' in uri.rawAuthority) return null
+            val host = uri.host?.lowercase()?.trimEnd('.') ?: return null
+            if (!host.contains('.') || host.endsWith(".local") || host.endsWith(".localhost")) return null
+            val parsed = raw.toHttpUrlOrNull() ?: return null
+            if (!Net.publicTarget(parsed)) return null
+            val path = uri.rawPath.orEmpty()
+            if (path.length > 64 || ".." in path || '\\' in path || path.any { it.code <= 32 || it.code > 126 }) return null
+            val basePath = if (path.isBlank() || path == "/") "" else "/" + path.trim('/')
+            return "https://$host$basePath"
+        }
+        fun parseRelays(raw: String?, strict: Boolean = false): List<String> {
+            if (raw.isNullOrBlank()) return emptyList()
+            val out = LinkedHashSet<String>()
+            for (part in raw.split(',', ';', '\r', '\n')) {
+                val value = part.trim()
+                if (value.isEmpty()) continue
+                val normalized = normalizeRelay(value)
+                if (normalized == null) {
+                    if (strict) return emptyList()
+                    continue
+                }
+                out.add(normalized)
+            }
+            return out.toList()
+        }
+        fun buildRelayUrl(base: String, pathAndQuery: String): String =
+            base.trimEnd('/') + "/" + pathAndQuery.trimStart('/')
+        internal fun allowedDelivery(target: String, path: String): Boolean {
+            if (!path.startsWith("/api/v2/comment/")) return false
+            val uri = runCatching { java.net.URI(target) }.getOrNull() ?: return false
+            return uri.scheme.equals("https", true) && (uri.port == -1 || uri.port == 443) &&
+                uri.host.equals("cas2.dandanplay.net", true) && uri.rawUserInfo == null && uri.rawFragment == null &&
+                (uri.rawQuery?.length ?: 0) <= 4096 &&
+                uri.path == "/api" + path.removePrefix("/api/v2")
+        }
         fun signature(app: String, timestamp: String, path: String, secret: String): String {
             val bytes = (app + timestamp + path + secret).toByteArray()
             return Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))
         }
     }
 
+    internal val publicComments = PublicComments(http)
+    @Volatile private var preferredDefault = 0
+
+    private fun config(): JSONObject? = credentials().trim().takeIf { it.startsWith("{") }
+        ?.let { runCatching { JSONObject(it) }.getOrNull() }
+    private fun credentialPair(): Pair<String,String>? {
+        val data = config() ?: return null
+        val app = data.text("app")
+        val secret = data.text("secret")
+        return if (validAccount(app,secret)) app to secret else null
+    }
+    private fun relays(): List<String> {
+        val custom = parseRelays(relay().trim().ifEmpty { config()?.text("relay").orEmpty() })
+        val defaults = parseRelays(DEFAULT_RELAY)
+        val ordered = ArrayList<String>(custom.size + defaults.size)
+        ordered.addAll(custom)
+        if (defaults.isNotEmpty()) {
+            val start = preferredDefault.coerceIn(0, defaults.size - 1)
+            for (i in defaults.indices) {
+                val next = defaults[(start + i) % defaults.size]
+                if (next !in ordered) ordered.add(next)
+            }
+        }
+        return ordered
+    }
+    private fun dandanHeaders(url: String, app: String, secret: String): Map<String,String> {
+        require(url.startsWith("$DD/api/v2/"))
+        val seconds = (System.currentTimeMillis()/1000).toString()
+        return mapOf("X-AppId" to app,"X-Timestamp" to seconds,
+            "X-Signature" to signature(app,seconds,url.removePrefix(DD).substringBefore('?'),secret),
+            "User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (DanDanPlay-OpenAPI)")
+    }
+    private fun relayHeaders(path: String, direct: Boolean): Map<String,String> {
+        val out = linkedMapOf("User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (DanDanPlay Relay)")
+        if (direct && path.startsWith("/api/v2/comment/")) out["X-Relay-Delivery"] = "direct"
+        return out
+    }
+    private fun validateRelay(bytes: ByteArray, path: String) {
+        val text = bytes.toString(Charsets.UTF_8).trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+        if (!text.startsWith("{")) return
+        val doc = runCatching { JSONObject(RepositoryInput.normalizeJson(text)) }.getOrNull() ?: return
+        if (doc.optBoolean("success", true).not()) throw IllegalStateException("relay error")
+        if (path.startsWith("/api/v2/search/episodes") && doc.optJSONArray("animes") == null &&
+            doc.has("success"))
+            throw IllegalStateException("relay search invalid")
+    }
+    private suspend fun viaRelay(relay: String, path: String, query: String, body: String?, limit: Int): ByteArray {
+        val headers = relayHeaders(path, true)
+        val address = buildRelayUrl(relay, query)
+        val payload = http.fetch(address, headers, body, limit)
+        validateRelay(payload, path)
+        if (path.startsWith("/api/v2/comment/") && headers.containsKey("X-Relay-Delivery")) {
+            val doc = runCatching {
+                JSONObject(RepositoryInput.normalizeJson(payload.toString(Charsets.UTF_8)))
+            }.getOrNull()
+            val delivery = doc?.text("deliveryUrl").orEmpty()
+            if (delivery.isNotBlank() && allowedDelivery(delivery, path)) {
+                try {
+                    return http.fetch(delivery, mapOf("Accept" to "application/json",
+                        "User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME}"), null, limit)
+                } catch (ex: CancellationException) { throw ex }
+                catch (_: Exception) {
+                    return http.fetch(address, relayHeaders(path, false), body, limit)
+                }
+            }
+        }
+        return payload
+    }
+    private suspend fun dandanRequest(url: String, body: String?, limit: Int): ByteArray {
+        val pathAndQuery = url.removePrefix(DD)
+        val relays = relays()
+        val pair = credentialPair()
+        if (pair != null) {
+            try {
+                return http.fetch(url, dandanHeaders(url, pair.first, pair.second), body, limit)
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) {
+                if (relays.isEmpty()) throw ex
+            }
+        }
+        if (relays.isEmpty()) throw UserProblem("请先在字幕与弹幕设置中填写弹弹play凭据或签名中继地址")
+        var last: Exception? = null
+        for (relay in relays) {
+            try {
+                val result = viaRelay(relay, url.removePrefix(DD).substringBefore('?'), pathAndQuery, body, limit)
+                val defaults = parseRelays(DEFAULT_RELAY)
+                val index = defaults.indexOf(relay)
+                if (index >= 0) preferredDefault = index
+                return result
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) { last = ex }
+        }
+        throw UserProblem("弹弹play 签名中继暂不可用，请检查网络或更换中继地址")
+    }
+    suspend fun testConnection(): CommentConnection {
+        val started = System.nanoTime()
+        val target = if (credentialPair() != null) "官方 API" else relays().firstOrNull().orEmpty()
+        return try {
+            val path = "/api/v2/search/episodes"
+            val url = "$DD$path?anime=" + java.net.URLEncoder.encode("你的名字", "UTF-8") + "&v2=true"
+            val payload = dandanRequest(url, null, 512 * 1024)
+            val data = JSONObject(RepositoryInput.normalizeJson(payload.toString(Charsets.UTF_8)))
+            val ok = data.optBoolean("success", true) && data.optJSONArray("animes") != null
+            val latency = (System.nanoTime() - started) / 1_000_000L
+            CommentConnection(ok, if (ok) "弹弹play 服务连接正常 · ${latency} ms" else "服务未返回有效剧集列表", latency, target)
+        } catch (ex: CancellationException) { throw ex }
+        catch (ex: Exception) {
+            val latency = (System.nanoTime() - started) / 1_000_000L
+            CommentConnection(false, ex.forUser(), latency, target)
+        }
+    }
+
     private fun headers(source: CommentSource, url: String) = when (source) {
+        CommentSource.Renren, CommentSource.Aiyifan -> error("Separate comment transport")
         CommentSource.Iqiyi -> mapOf("Referer" to "https://www.iqiyi.com/")
         CommentSource.Tencent -> mapOf("Origin" to "https://v.qq.com", "Referer" to "https://v.qq.com/")
         CommentSource.Bili -> mapOf("Referer" to "https://www.bilibili.com/")
-        CommentSource.Dandan -> {
-            require(url.startsWith("$DD/api/v2/"))
-            val config = credentials().takeIf { it.isNotBlank() }?.let(::JSONObject)
-                ?: throw UserProblem("请先在字幕与弹幕设置中填写弹弹play凭据")
-            val app = config.text("app")
-            val secret = config.text("secret")
-            require(validAccount(app,secret))
-            val seconds = (System.currentTimeMillis()/1000).toString()
-            mapOf("X-AppId" to app,"X-Timestamp" to seconds,
-                "X-Signature" to signature(app,seconds,url.removePrefix(DD).substringBefore('?'),secret),
-                "User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (DanDanPlay-OpenAPI)")
-        }
+        CommentSource.Dandan -> error("Signed DanDanPlay transport")
     }
     internal suspend fun bytes(source: CommentSource, url: String, limit: Int = 2*1024*1024) =
-        http.fetch(url,headers(source,url),null,limit)
+        if (source == CommentSource.Dandan) dandanRequest(url,null,limit)
+        else http.fetch(url,headers(source,url),null,limit)
     private suspend fun json(source: CommentSource, url: String, body: JSONObject? = null): JSONObject {
-        val response = http.fetch(url,headers(source,url),body?.toString(),4*1024*1024)
+        val response = if (source == CommentSource.Dandan) dandanRequest(url,body?.toString(),4*1024*1024)
+        else http.fetch(url,headers(source,url),body?.toString(),4*1024*1024)
         val data = JSONObject(RepositoryInput.normalizeJson(response.toString(Charsets.UTF_8)))
         if (source == CommentSource.Dandan && !data.optBoolean("success",true))
             throw UserProblem("弹弹play 未返回结果，请核对本机凭据")
@@ -95,6 +245,8 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
         CommentResults(shows,jobs.filter { it.third.isNotEmpty() }.associate { it.first to it.third })
     }
     private suspend fun lookup(source: CommentSource, query: String): List<CommentSeries> = when (source) {
+        CommentSource.Aiyifan -> publicComments.searchIyf(query)
+        CommentSource.Renren -> publicComments.searchRr(query)
         CommentSource.Iqiyi -> {
             val url = urlParams("https://search.video.iqiyi.com/o?if=html5&pageNum=1&pageSize=10","key" to query)
             json(source,url).getJSONObject("data").objects("docinfos").take(12).mapNotNull { item ->
@@ -139,7 +291,17 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                     clean(show.text("animeTitle")),clean(show.text("typeDescription")),list)
             }
         CommentSource.Bili -> {
-            if (!biliId.matches(query)) throw UserProblem("请输入 BV、av 或 ss 编号")
+            if (!biliId.matches(query)) {
+                val result=json(source,urlParams("$BILI/x/web-interface/search/all/v2","keyword" to query))
+                if (result.optInt("code")!=0) throw UserProblem("公开搜索暂不可用，可手动输入节目编号")
+                result.getJSONObject("data").objects("result").asSequence()
+                    .filter { it.text("result_type") in setOf("media_bangumi","media_ft") }
+                    .flatMap { it.objects("data") }.take(12).mapNotNull { entry ->
+                        val season=entry.text("season_id").takeIf(numeric::matches) ?: return@mapNotNull null
+                        CommentSeries(source,"ss"+season,clean(entry.text("title")),
+                            entry.text("pubtime").takeIf { it.length==4 }.orEmpty(),emptyList())
+                    }.toList()
+            } else {
             val season = query.startsWith("ss")
             val url = when {
                 season -> "$BILI/pgc/view/web/season?season_id=${query.drop(2)}"
@@ -152,6 +314,7 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                     if (season) ep.text("title") + " " + ep.text("long_title") else ep.text("part"),ep.optInt("page"))
             }
             listOf(CommentSeries(source,query,clean(row.text("title")),query,list))
+            }
         }
     }
 
@@ -178,6 +341,9 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
             return@withContext known.distinctBy { it.id }
         val expanded = try {
             when (show.source) {
+                CommentSource.Aiyifan -> publicComments.episodesIyf(show.id)
+                CommentSource.Renren -> publicComments.episodesRr(show.id)
+                CommentSource.Bili -> if (biliId.matches(show.id)) lookup(show.source,show.id).firstOrNull()?.embedded.orEmpty() else emptyList()
                 CommentSource.Iqiyi -> {
                     if (!numeric.matches(show.id)) emptyList() else {
                         val url = "https://pcw-api.iqiyi.com/albums/album/avlistinfo?page=1&size=100&aid=${show.id}"

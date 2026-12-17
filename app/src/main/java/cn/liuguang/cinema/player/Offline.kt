@@ -22,6 +22,8 @@ import androidx.media3.exoplayer.scheduler.Scheduler
 import androidx.media3.exoplayer.offline.Download
 import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.FocusIslandNotifier
+import cn.liuguang.cinema.platform.NotificationChannels
 import kotlinx.coroutines.*
 import okhttp3.OkHttpClient
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -34,14 +36,35 @@ import java.util.concurrent.TimeUnit
 object MediaNetwork {
     private val base = OkHttpClient.Builder().followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private fun isAllowedPublicMedia(url: okhttp3.HttpUrl): Boolean =
+        Net.publicEndpoint(url) || runCatching { CinemaData.catalog.isOwnProxy(url) }.getOrDefault(false)
     private val publicTransport by lazy {
-        Net.publicClient.newBuilder()
+        Net.publicEndpointClient.newBuilder()
             .addNetworkInterceptor { chain ->
-                if (!Net.publicTarget(chain.request().url)) throw IOException("禁止访问本地媒体")
+                if (!Net.publicEndpoint(chain.request().url)) throw IOException("禁止访问本地媒体")
                 val response = chain.proceed(chain.request())
                 if (response.isRedirect) {
                     val destination = response.header("Location")?.let(chain.request().url::resolve)
-                    if (destination == null || !Net.publicTarget(destination)) {
+                    if (destination == null || !Net.publicEndpoint(destination)) {
+                        response.close()
+                        throw IOException("媒体重定向目标无效")
+                    }
+                }
+                response
+            }.followRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
+    }
+    private val proxyPublicTransport by lazy {
+        base.newBuilder().proxy(java.net.Proxy.NO_PROXY)
+            .addInterceptor { chain ->
+                if (!isAllowedPublicMedia(chain.request().url)) throw IOException("禁止访问本地媒体")
+                chain.proceed(chain.request())
+            }
+            .addNetworkInterceptor { chain ->
+                if (!isAllowedPublicMedia(chain.request().url)) throw IOException("禁止访问本地媒体")
+                val response = chain.proceed(chain.request())
+                if (response.isRedirect) {
+                    val destination = response.header("Location")?.let(chain.request().url::resolve)
+                    if (destination == null || !isAllowedPublicMedia(destination)) {
                         response.close()
                         throw IOException("媒体重定向目标无效")
                     }
@@ -65,7 +88,12 @@ object MediaNetwork {
             key.lowercase() in setOf("origin","authorization","cookie","referer","user-agent","x-emby-token","accept-language") &&
                 value.all { it.code in 32..126 }
         }
-        val transport = if (item?.publicOnly == true) publicTransport else base
+        val ownProxy = origin != null && runCatching { CinemaData.catalog.isOwnProxy(origin) }.getOrDefault(false)
+        val transport = when {
+            item?.publicOnly == true && ownProxy -> proxyPublicTransport
+            item?.publicOnly == true -> publicTransport
+            else -> base
+        }
         val client = if (headers.isEmpty()) transport else transport.newBuilder().addNetworkInterceptor { chain ->
             val req = chain.request()
             val same = req.url.host == origin?.host && req.url.port == origin.port && req.url.scheme == origin.scheme
@@ -245,11 +273,45 @@ object Offline {
 class TransferService : DownloadService(306, DEFAULT_FOREGROUND_NOTIFICATION_UPDATE_INTERVAL,
     "downloads", R.string.downloads, 0) {
     private val notices by lazy { DownloadNotificationHelper(this, "downloads") }
+    override fun onCreate() {
+        super.onCreate()
+        NotificationChannels.ensure(this)
+    }
+    override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            "island_pause" -> {
+                Offline.pauseAll(this, true)
+                return START_NOT_STICKY
+            }
+            "island_resume" -> {
+                Offline.pauseAll(this, false)
+                return START_NOT_STICKY
+            }
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
     override fun getDownloadManager(): DownloadManager {
         CinemaData.initialize(this)
         return Offline.get(this)
     }
     override fun getScheduler(): Scheduler? = null
-    override fun getForegroundNotification(downloads: List<Download>, notMetRequirements: Int): Notification =
-        notices.buildProgressNotification(this, R.drawable.notification, null, "流光影院 · 离线下载", downloads, notMetRequirements)
+    override fun getForegroundNotification(downloads: List<Download>, notMetRequirements: Int): Notification {
+        val base = notices.buildProgressNotification(this, R.drawable.notification, null,
+            "流光影院 · 离线下载", downloads, notMetRequirements)
+        val active = downloads.firstOrNull { it.state == Download.STATE_DOWNLOADING } ?: downloads.firstOrNull()
+        val title = active?.let { Offline.label(it.request.id) } ?: "离线下载"
+        val total = active?.contentLength?.takeIf { it > 0L } ?: 100L
+        val done = if (active != null && active.contentLength > 0L) active.bytesDownloaded
+            else (active?.percentDownloaded?.toLong() ?: 0L).coerceIn(0L, 100L)
+        val paused = active?.state != Download.STATE_DOWNLOADING &&
+            downloads.any { it.state == Download.STATE_STOPPED }
+        val hasActive = downloads.any { it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_QUEUED || it.state == Download.STATE_STOPPED }
+        FocusIslandNotifier.updateDownloadIsland(this, runCatching { CinemaData.vault }.getOrNull(), title, done, total, hasActive, paused)
+        return FocusIslandNotifier.augment(this, base,
+            FocusIslandNotifier.downloadPayload(title, done, total, paused))
+    }
+    override fun onDestroy() {
+        FocusIslandNotifier.cancelDownloadIsland(this)
+        super.onDestroy()
+    }
 }

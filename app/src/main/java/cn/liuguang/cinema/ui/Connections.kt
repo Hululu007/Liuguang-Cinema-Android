@@ -14,7 +14,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
-import cn.liuguang.cinema.catalog.DirectoryHost
+import cn.liuguang.cinema.catalog.requiresDirectory
 import cn.liuguang.cinema.data.*
 import com.journeyapps.barcodescanner.*
 import kotlinx.coroutines.Dispatchers
@@ -24,6 +24,7 @@ import kotlinx.coroutines.withContext
     val context = LocalContext.current
     val repos by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
+    val pending = remember(repos,generation) { model.catalog.pending(repos) }
     var input by remember { mutableStateOf("") }
     val addresses = remember(input) { RepositoryInput.addresses(input) }
     var confirmBatch by remember { mutableStateOf<List<String>?>(null) }
@@ -31,9 +32,6 @@ import kotlinx.coroutines.withContext
     var metered by remember { mutableStateOf(model.store.flag("repo.metered")) }
     var remove by remember { mutableStateOf<Repository?>(null) }
     var expanded by rememberSaveable { mutableStateOf("") }
-    var review by remember { mutableStateOf<Pair<Site, String>?>(null) }
-    var requesting by remember { mutableStateOf<Site?>(null) }
-    var preparing by remember { mutableStateOf(false) }
     var keyword by rememberSaveable { mutableStateOf("") }
     val local = rememberLauncherForActivityResult(ReadDocument()) { uri ->
         if (uri != null) model.work {
@@ -64,17 +62,6 @@ import kotlinx.coroutines.withContext
                     }
                 }
             }
-        }
-    }
-    val binary = rememberLauncherForActivityResult(ReadDocument()) { uri ->
-        val site = requesting
-        if (uri != null && site != null) model.work {
-            preparing = true
-            try {
-                val bytes = withContext(Dispatchers.IO) { context.contentResolver.openInputStream(uri)?.use { it.bounded(DirectoryHost.MAX_JAR) } }
-                    ?: throw UserProblem("无法读取组件文件")
-                review = site to model.catalog.review(site, bytes)
-            } finally { preparing = false }
         }
     }
     val scan = rememberLauncherForActivityResult(ScanContract()) { result -> result.contents?.let { input = it.trim() } }
@@ -110,9 +97,16 @@ import kotlinx.coroutines.withContext
                         }
                         Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
                     }
-                    Text("可一次粘贴多条链接，每行一条。请只导入有权使用的来源，目录代码需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
-                    if (model.busy || preparing) LinearProgressIndicator(Modifier.fillMaxWidth())
+                    Text("每行一条仓库链接。内置目录可直接使用，其他组件在导入后集中确认。", color = palette.onSurfaceVariant, style = typography.bodySmall)
+                    if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (model.busy) TextButton({ model.cancelImport() }) { Text("取消") }
+                }
+            }
+            if (pending.isNotEmpty()) item {
+                Panel {
+                    Entry("批量启用站点","${pending.size} 个组件 · 涵盖 ${pending.sumOf { it.count }} 个站点",Icons.Outlined.VerifiedUser) {
+                        if (!model.busy) model.prepareDirectories()
+                    }
                 }
             }
             item { Section("已导入 · ${repos.size}") }
@@ -131,23 +125,23 @@ import kotlinx.coroutines.withContext
                     val authorized = remember(generation, site) { model.catalog.authorized(site) }
                     Panel {
                         Entry(site.name, when {
-                            authorized && site.isSpider -> "已授权 · Android 目录"
+                            site.curated -> "内置片单 · 可搜索其他来源"
+                            authorized && site.script -> "已启用 · ${site.scriptSource?.typeName}"
+                            authorized && site.requiresDirectory -> "已启用 · Android 目录"
                             authorized -> if (site.searchable) "可浏览与搜索" else "仅浏览"
-                            site.isSpider -> "需要核对目录组件"
+                            site.requiresDirectory -> "点按启用共用组件"
                             else -> "没有可用的原生目录"
                         }, if (model.selected?.hash == site.hash) Icons.Outlined.CheckCircle else Icons.Outlined.Movie) {
-                            model.select(site); model.go(Screen.Home)
+                            model.chooseSite(site)
                         }
-                        if (site.isSpider && site.directApi.isBlank()) {
+                        if (site.requiresDirectory && authorized) {
                             FlowRow(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                if (site.jar.startsWith("https://")) TextButton({
-                                    model.work {
-                                        preparing = true
-                                        try { review = site to model.catalog.review(site) } finally { preparing = false }
-                                    }
-                                }, enabled = !preparing) { Text(if (authorized) "核对更新" else "核对来源") }
-                                TextButton({ requesting = site; runCatching { binary.launch(arrayOf("*/*")) }.onFailure { requesting = null; model.alert("找不到文件选择器") } }, enabled = !preparing) { Text("选择 JAR") }
-                                if (authorized) TextButton({ model.catalog.revoke(site); model.alert("已撤销这个目录组件的授权") }) { Text("撤销授权") }
+                                TextButton({ model.prepareDirectories(listOf(repo),site,update=true) }) { Text("核对更新") }
+                                TextButton({
+                                    model.catalog.revoke(site)
+                                    model.work { model.catalog.discardStaging() }
+                                    model.alert("已撤销这个目录组件的授权")
+                                }) { Text("撤销授权") }
                             }
                         }
                     }
@@ -170,13 +164,8 @@ import kotlinx.coroutines.withContext
             model.remove(repo); remove = null
         }
     }
-    review?.let { (site, hash) ->
-        Confirm("确认信任目录组件", "${site.name} · ${site.jar.label()}\n\nSHA-256\n$hash\n\n请与可信发布者核对摘要。此授权适用于同仓库使用该文件的站点。组件在独立进程中读取目录，可通过宿主访问公共网站。", "信任此版本", { review = null }) {
-            model.work { model.catalog.trust(site, hash); if (site.hash == model.selected?.hash) model.load() }
-            review = null
-        }
-    }
 }
 
 fun scanOptions(prompt: String): ScanOptions = ScanOptions().setDesiredBarcodeFormats(ScanOptions.QR_CODE)
     .setPrompt(prompt).setBeepEnabled(false).setOrientationLocked(false)
+    .setCaptureActivity(QrScannerActivity::class.java)

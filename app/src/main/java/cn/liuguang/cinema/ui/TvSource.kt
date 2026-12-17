@@ -21,6 +21,7 @@ import androidx.compose.ui.window.Popup
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.Screen
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.requiresDirectory
 
 internal fun CinemaModel.refreshFromRemote(repo: Repository) {
     when {
@@ -148,11 +149,11 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
                         Box(Modifier.then(if (i==initial) Modifier.focusRequester(row) else Modifier).focusProperties { left=group }) {
                             Entry(site.name,when {
                                 used -> "使用中"
-                                !model.catalog.authorized(site) -> "需要核对组件"
+                                !model.catalog.authorized(site) -> if (site.requiresDirectory) "确认启用" else "没有可读目录"
                                 site.searchable -> "可搜索"
                                 else -> "仅浏览"
                             },if(used) Icons.Outlined.CheckCircle else Icons.Outlined.Movie) {
-                                if (model.catalog.find(site.hash) === site) model.select(site)
+                                if (model.catalog.find(site.hash) === site) model.chooseSite(site)
                             }
                         }
                     }

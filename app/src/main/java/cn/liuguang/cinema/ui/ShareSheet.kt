@@ -52,6 +52,17 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
         close()
         model.go(Screen.Cloud)
     }
+    LaunchedEffect(link, account, initial) {
+        if (initial.isBlank() || link == null || reading != null || job != null) return@LaunchedEffect
+        if (link.provider == Provider.BAIDU && account == null) return@LaunchedEffect
+        val api = ShareBrowser(link, account)
+        val password = code
+        operation {
+            api.connect(password)
+            val folder = api.list()
+            withContext(Dispatchers.Main.immediate) { reading = Browsing(api, emptyList(), folder) }
+        }
+    }
     val current = reading
     val selected = choice
     Form(link?.let { "${it.provider.label}分享" } ?: "打开网盘分享",{ close() }) {

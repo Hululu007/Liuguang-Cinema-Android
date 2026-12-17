@@ -21,14 +21,14 @@ internal object RepositoryTransport {
     private val headers = mapOf("User-Agent" to "okhttp/4.12.0")
 
     suspend fun fetch(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23) =
-        Net.read(address,headers,publicOnly=publicOnly,timeoutSeconds=timeoutSeconds)
+        Net.read(address,headers,publicOnly=publicOnly,timeoutSeconds=timeoutSeconds,allowAnyPort=true)
 
     /** Retry a directly entered GET once within its remaining budget. Never retry a
      * status response, a TLS or parsing error, a child URL, a peer request or a refresh. */
-    suspend fun fetchImport(address: String, publicOnly: Boolean): WebResult {
-        if (publicOnly) return fetch(address,true)
+    suspend fun fetchImport(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23): WebResult {
+        if (publicOnly) return fetch(address,true,timeoutSeconds)
         val started = System.nanoTime()
-        return try { fetch(address,false) }
+        return try { fetch(address,false,timeoutSeconds) }
         catch (failure: IOException) {
             currentCoroutineContext().ensureActive()
             // OkHttp wraps a dropped connection before the response headers in a plain
@@ -37,11 +37,11 @@ internal object RepositoryTransport {
                 .firstOrNull { it.javaClass != IOException::class.java }
             if (cause !is SocketException && cause !is SocketTimeoutException &&
                 cause !is UnknownHostException && cause !is EOFException) throw failure
-            val remaining = 23_000L - (System.nanoTime() - started) / 1_000_000L
+            val remaining = timeoutSeconds * 1000L - (System.nanoTime() - started) / 1_000_000L
             if (remaining < 1500L) throw failure
             withTimeoutOrNull(minOf(8000L,remaining)) {
                 delay(360)
-                fetch(address,false)
+                fetch(address,false,minOf(timeoutSeconds,8L))
             } ?: throw failure
         }
     }

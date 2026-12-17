@@ -37,10 +37,25 @@ import com.journeyapps.barcodescanner.ScanContract
 import kotlinx.coroutines.*
 import kotlin.math.*
 
-private enum class PathChoice(val title: String, val prompt: String) {
-    LAN("局域网", "两端连到同一路由器，在电脑上选局域网。"),
-    USB("数据线", "接上数据线，打开 USB 网络共享，再在电脑上选共享网络。"),
-    RADIO("蓝牙", "先在系统中配对电脑，再选下方的设备。电脑也要打开蓝牙联动。")
+private typealias PathChoice = LinkPath
+internal fun matchPairedComputer(expected: String, radios: List<BondedComputer>, singleFallback: Boolean = false): BondedComputer? {
+    if (radios.isEmpty()) return null
+    fun clean(value: String) = value.lowercase().filter { it.isLetterOrDigit() }
+    val target = clean(expected)
+    if (target.isNotEmpty()) {
+        radios.firstOrNull { clean(it.name) == target }?.let { return it }
+        val partial = radios.filter {
+            val name = clean(it.name)
+            name.isNotEmpty() && (name.contains(target) || target.contains(name))
+        }
+        if (partial.size == 1) return partial.single()
+    }
+    return if (singleFallback) radios.singleOrNull() else null
+}
+private val LinkPath.prompt get() = when (this) {
+    LinkPath.LAN -> "两端连接同一路由器，在电脑选择「局域网」。"
+    LinkPath.USB -> "连接数据线，电脑选择「数据线」。首次打开手机 USB 调试，只授权你信任的电脑。"
+    LinkPath.RADIO -> "电脑选择「蓝牙」，在系统蓝牙设置配对后选中这台电脑。"
 }
 
 /** The three paths are different silhouettes even in monochrome. A single pulse travels on a change of state. */
@@ -101,15 +116,33 @@ private enum class PathChoice(val title: String, val prompt: String) {
 
 @Composable private fun RouteSelector(path: PathChoice, change: (PathChoice) -> Unit) {
     val day = LocalDaylight.current
-    Row(Modifier.fillMaxWidth().clip(glassPill).glass(glassPill,Optic.Rail).padding(4.dp)) {
+    Row(Modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Rail).padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(4.dp)) {
         for (route in PathChoice.entries) {
             val chosen = route == path
-            Box(Modifier.weight(1f).heightIn(min = 48.dp).focusRing(glassPill).clip(glassPill)
-                .then(if (chosen) Modifier.glass(glassPill,Optic.Control,day.choice) else Modifier)
-                .semantics { selected = chosen }.clickable(role = Role.Tab) { change(route) },
-                contentAlignment = Alignment.Center) {
-                Text(route.title, style = typography.titleMedium, fontWeight = if (chosen) FontWeight.SemiBold else FontWeight.Normal,
-                    color = if (chosen) day.onChoice else palette.onSurfaceVariant)
+            val icon = when (route) {
+                PathChoice.LAN -> Icons.Outlined.Wifi
+                PathChoice.USB -> Icons.Outlined.Usb
+                PathChoice.RADIO -> Icons.Outlined.Bluetooth
+            }
+            val sub = when (route) {
+                PathChoice.LAN -> "同网极速"
+                PathChoice.USB -> "免配直连"
+                PathChoice.RADIO -> "独立通道"
+            }
+            val tint = if (chosen) day.onChoice else palette.onSurfaceVariant
+            Column(Modifier.weight(1f).heightIn(min = 56.dp).focusRing(radius).clip(radius)
+                .then(if (chosen) Modifier.glass(radius,Optic.Control,day.choice) else Modifier)
+                .semantics { selected = chosen }.clickable(role = Role.Tab) { change(route) }
+                .padding(vertical = 7.dp, horizontal = 4.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(2.dp, Alignment.CenterVertically)) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Icon(icon, null, Modifier.size(16.dp), tint = tint)
+                    Text(route.title, style = typography.titleSmall,
+                        fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium, color = tint, maxLines = 1)
+                }
+                Text(sub, style = typography.labelSmall, color = tint.copy(if (chosen) .86f else .70f), maxLines = 1)
             }
         }
     }
@@ -128,7 +161,7 @@ private enum class PathChoice(val title: String, val prompt: String) {
     var radioHint by remember { mutableStateOf("") }
     var requestRadio by remember { mutableStateOf<Invitation?>(null) }
     var searching by remember { mutableStateOf(false) }
-    var backup by rememberSaveable(peer?.pin) { mutableStateOf(peer?.radio?.isNotEmpty() == true && peer.preferRadio.not()) }
+    var backup by rememberSaveable(peer?.pin) { mutableStateOf(peer?.standby == true) }
     val scope = rememberCoroutineScope()
     val needsRadio = path == PathChoice.RADIO || backup
     var allowed by remember { mutableStateOf(BluetoothRoute.permitted(context)) }
@@ -152,22 +185,43 @@ private enum class PathChoice(val title: String, val prompt: String) {
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) { radioHint = e.forUser(); radios = emptyList() }
     }
+    // Keep the scanned invitation in memory while the user grants Nearby devices or pairs in Settings.
+    LaunchedEffect(requestRadio) {
+        val waiting=requestRadio ?: return@LaunchedEffect
+        delay(120_000)
+        if (requestRadio===waiting) {
+            requestRadio=null
+            model.alert("配对码已过期，请在电脑刷新")
+        }
+    }
+    LaunchedEffect(radios,requestRadio) {
+        val expected=requestRadio?.peer?.name ?: peer?.name ?: return@LaunchedEffect
+        val bt = requestRadio?.peer?.path==PathChoice.RADIO || requestRadio==null && path==PathChoice.RADIO ||
+            requestRadio!=null && (backup || path==PathChoice.RADIO)
+        val match=matchPairedComputer(expected,radios,singleFallback = bt)
+        if (match!=null && (picked.isEmpty() || requestRadio!=null || path==PathChoice.RADIO && picked.isEmpty()))
+            picked=match.address
+    }
     val device = radios.firstOrNull { it.address == picked }
     fun review(text: String) {
         try {
             val request = Invitation.parse(text)
             code = ""
-            if (needsRadio && !request.offersRadio) throw UserProblem("请在电脑上选择蓝牙或开启蓝牙备用，然后刷新配对码")
-            if (request.peer.host.isBlank() && path != PathChoice.RADIO) {
-                select(PathChoice.RADIO)
-                requestRadio = request
+            val target=if (path==PathChoice.RADIO && request.offersRadio) LinkPath.RADIO else request.peer.path
+            val fallback=target!=LinkPath.RADIO && backup && request.offersRadio
+            backup=fallback
+            select(target)
+            val bt=target==LinkPath.RADIO || fallback
+            val ready=target!=LinkPath.LAN || LocalNetwork.allowed(context)
+            val known=matchPairedComputer(request.peer.name, radios, singleFallback = bt)
+                ?: device?.takeIf { target==path }
+            if (!ready || bt && known==null) {
+                requestRadio=request
+                if (bt && known!=null) picked=known.address
                 return
             }
-            if (needsRadio && device == null) {
-                requestRadio = request
-                return
-            }
-            if (needsRadio) confirm(request.withRadio(device!!.address,path == PathChoice.RADIO)) else confirm(request)
+            requestRadio=null
+            confirm(if (bt) request.withRadio(known!!.address,target==LinkPath.RADIO) else request)
         } catch (e: UserProblem) { model.alert(e.forUser()) }
     }
     val scanner = rememberLauncherForActivityResult(ScanContract()) { it.contents?.let(::review) }
@@ -191,8 +245,24 @@ private enum class PathChoice(val title: String, val prompt: String) {
                 else -> status
             },Modifier.padding(top=4.dp),style=typography.bodyMedium,
                 color = if (connected) LocalPositive.current else palette.onSurfaceVariant)
-            if (peer != null && connected) TextButton({ expanded = !expanded }, Modifier.align(Alignment.End)) {
-                Text(if (expanded) "收起" else "切换连接方式")
+            if (peer != null && connected) {
+                val sharedCount = remember(model.catalog.generation.collectAsState().value) { model.catalog.sharedSites().size }
+                Row(
+                    Modifier.fillMaxWidth().padding(top = 10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                        Box(Modifier.clip(glassPill).background(LocalPositive.current.copy(alpha = 0.14f))
+                            .padding(horizontal = 9.dp, vertical = 4.dp)) {
+                            Text("${current.title}已连通 · $sharedCount 站就绪", style = typography.labelSmall,
+                                color = LocalPositive.current, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    TextButton({ expanded = !expanded }) {
+                        Text(if (expanded) "收起" else "切换连接方式")
+                    }
+                }
             }
         }
         if (setup) {
@@ -206,15 +276,18 @@ private enum class PathChoice(val title: String, val prompt: String) {
                 Text(route.prompt, style = typography.bodyMedium, color = palette.onSurfaceVariant)
             }
             if (path == PathChoice.USB) {
-                Action("打开网络设置", Icons.Outlined.Usb) {
-                    runCatching { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) }
-                        .onFailure { model.alert("请在系统设置中查找 USB 网络共享") }
+                Row(verticalAlignment=Alignment.CenterVertically) {
+                    TextButton({
+                        runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+                            .onFailure { model.alert("在设置中搜索开发者选项，打开 USB 调试") }
+                    }) { Text("开发者选项") }
+                    Text("无需共享网络",style=typography.bodySmall,color=palette.onSurfaceVariant)
                 }
             }
             if (path != PathChoice.RADIO) {
-                Toggle("蓝牙备用","网络断开时尝试蓝牙，两端都需开启",backup) {
+                Toggle("蓝牙备用","断开时自动切换，两端均需开启",backup) {
                     backup = it
-                    requestRadio = null
+                    if (it && requestRadio?.offersRadio==false) requestRadio = null
                 }
             }
             if (needsRadio) {
@@ -240,28 +313,34 @@ private enum class PathChoice(val title: String, val prompt: String) {
                     if (allowed) TextButton({ reload++ }) { Text("刷新列表") }
                 }
             }
-            val canNetwork = path == PathChoice.RADIO ||
-                localAccess("局域网和 USB 网络共享都需要本地网络权限。也可以选择蓝牙。") {
+            val canNetwork = path != PathChoice.LAN ||
+                localAccess("通过局域网连接需要本地网络权限，可改用数据线或蓝牙。") {
                     if (enabled && peer != null) model.work { LinkService.retry(context) }
                 }
             val canPair = (!needsRadio || device != null) && canNetwork
             if (peer == null) {
                 Text("电脑打开「设置 → 片源 → 站点解析深度联动」，在这里扫码。", style = typography.bodySmall,
                     color = palette.onSurfaceVariant)
-                val scanned = requestRadio
-                Action(if (scanned != null) "核对电脑" else "扫描电脑配对码", Icons.Outlined.QrCodeScanner, true,
-                    canPair, Modifier.fillMaxWidth()) {
-                    if (scanned != null && device != null) {
-                        confirm(scanned.withRadio(device.address,path == PathChoice.RADIO))
-                        requestRadio = null
-                    } else scanner.launch(scanOptions("扫描站点联动二维码"))
+                val scanned=requestRadio
+                if (scanned!=null) {
+                    Text("已识别 · "+scanned.peer.name,style=typography.titleMedium)
+                    if (!canPair && needsRadio) Text("请选择已配对的电脑，选择后无需重扫。",style=typography.bodySmall)
                 }
+                Action(if (scanned!=null) "核对电脑" else "扫描电脑配对码",Icons.Outlined.QrCodeScanner,true,
+                    scanned==null || canPair,Modifier.fillMaxWidth()) {
+                    if (scanned!=null) {
+                        confirm(if (needsRadio) scanned.withRadio(device!!.address,path==PathChoice.RADIO) else scanned)
+                        requestRadio=null
+                    } else runCatching { scanner.launch(scanOptions("扫描站点联动二维码")) }
+                        .onFailure { model.alert("无法打开相机，可改用配对串") }
+                }
+                if (scanned!=null) TextButton({requestRadio=null}) { Text("换一个配对码") }
                 TextButton({ manual = !manual; requestRadio = null }) { Text(if (manual) "收起配对串" else "改用配对串") }
                 if (manual) {
                     OutlinedTextField(code, { code = it.take(768) }, Modifier.fillMaxWidth(), shape = radius, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(), label = { Text("电脑端配对串") },
                         trailingIcon = { if (code.isEmpty()) PasteButton(768) { code = it } })
-                    Action("核对电脑", enabled = code.isNotBlank() && canPair) { review(code) }
+                    Action("核对电脑", enabled = code.isNotBlank()) { review(code) }
                 }
             } else {
                 Action(if (searching) "正在查找电脑…" else if (enabled) "按此方式重连" else "开启并连接",
@@ -269,11 +348,11 @@ private enum class PathChoice(val title: String, val prompt: String) {
                     scope.launch {
                         searching = true
                         try {
-                            val host = if (peer.host.isEmpty() && path != PathChoice.RADIO) {
+                            val host = if (peer.host.isEmpty() && path == PathChoice.LAN) {
                                 withContext(Dispatchers.IO) { LinkClient.discover(peer) } ?: throw UserProblem("请在电脑上选择对应网络并打开联动，再试一次")
                             } else peer.host
-                            val target = peer.copy(host = host, usb = path == PathChoice.USB || path == PathChoice.RADIO && peer.usb,
-                                preferRadio = path == PathChoice.RADIO, radio = if (needsRadio) device!!.address else "")
+                            val target=peer.copy(host=host,path=path,standby=path!=PathChoice.RADIO && backup,
+                                radio=if (needsRadio) device!!.address else peer.radio)
                             if (Peer.read(model.store.json("link.peer"))?.key != peer.key) return@launch
                             model.store.put("link.enabled",true)
                             LinkService.retry(context, target)
@@ -302,11 +381,7 @@ private enum class PathChoice(val title: String, val prompt: String) {
     val sites = remember(generation, repositories, revision) { model.catalog.sites().filter(model.catalog::authorized) }
     var pending by remember { mutableStateOf<Invitation?>(null) }
     var forget by remember { mutableStateOf(false) }
-    var path by rememberSaveable(peer?.pin) { mutableStateOf(when {
-        peer?.preferRadio == true -> PathChoice.RADIO
-        peer?.usb == true -> PathChoice.USB
-        else -> PathChoice.LAN
-    }) }
+    var path by rememberSaveable(peer?.pin) { mutableStateOf(peer?.path ?: PathChoice.LAN) }
     var showScope by rememberSaveable { mutableStateOf(false) }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) model.alert("可在系统设置中开启常驻通知，随时查看和停止连接")
@@ -364,11 +439,12 @@ private enum class PathChoice(val title: String, val prompt: String) {
                 }
             }, Modifier.semantics { contentDescription = "允许辅助电脑读取" })
         }
+        val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 750.dp
             Row(Modifier.fillMaxSize().padding(horizontal = layout.edge), horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
-                if (wide) Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom=18.dp)) { controls() }
-                LazyColumn(Modifier.weight(1f),contentPadding = PaddingValues(bottom=22.dp),
+                if (wide) Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = navPad + 20.dp)) { controls() }
+                LazyColumn(Modifier.weight(1f),contentPadding = PaddingValues(bottom = navPad + 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (!wide) item { controls() }
                     syncControls()
@@ -378,16 +454,16 @@ private enum class PathChoice(val title: String, val prompt: String) {
     }
     pending?.let { request ->
         val target = request.peer
-        val via = when {
-            target.preferRadio -> "蓝牙 · " + target.radio.takeLast(5)
-            target.usb -> "数据线 · " + target.host
+        val via = when (target.path) {
+            LinkPath.RADIO -> "蓝牙 · " + target.radio.takeLast(5)
+            LinkPath.USB -> "数据线 · USB 直连"
             else -> "局域网 · " + target.host
         }
         Confirm("绑定 ${target.name}？", "$via\n\n请核对电脑上的证书指纹\n${target.pin.chunked(8).joinToString(" ")}\n\n确认后开启联动。这台电脑可查询已允许的站点，并同步双方开启的项目。",
             "确认绑定", { pending = null }) {
             pending = null
-            if (!request.peer.preferRadio && !LocalNetwork.allowed(context)) {
-                model.alert("请先允许访问局域网，或改用蓝牙")
+            if (request.peer.path==LinkPath.LAN && !LocalNetwork.allowed(context)) {
+                model.alert("请先允许访问局域网，或改用数据线、蓝牙")
                 return@Confirm
             }
             model.work { LinkService.connect(context,request) }

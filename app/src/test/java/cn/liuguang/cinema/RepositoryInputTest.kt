@@ -157,7 +157,7 @@ class RepositoryInputTest {
         val play = Playback(movie,1)
         val resolved = EpisodeAddress.result(site,play,origin,
             """{"url":"./clip.mp4","header":{"Cookie":"secret","Authorization":"secret","User-Agent":"test"}}""")
-        assertEquals(mapOf("User-Agent" to "test"),resolved.headers)
+        assertEquals(mapOf("Cookie" to "secret", "Authorization" to "secret", "User-Agent" to "test"),resolved.headers)
         assertEquals("https://example.org/movie/clip.mp4",resolved.episode.url)
         assertEquals("https://example.org/clip.mp4",resolved.selectEpisode(0,0).episode.url)
         for (unsafe in listOf("""{"parse":1,"url":"/clip.mp4"}""","""{"url":"http://127.0.0.1/clip.mp4"}""",

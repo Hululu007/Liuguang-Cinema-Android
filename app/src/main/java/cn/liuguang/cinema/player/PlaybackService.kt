@@ -3,6 +3,7 @@
 package cn.liuguang.cinema.player
 
 import android.app.PendingIntent
+import android.app.Notification
 import android.content.Intent
 import androidx.compose.runtime.*
 import androidx.media3.common.*
@@ -17,10 +18,44 @@ import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
+import androidx.media3.session.CommandButton
+import androidx.media3.session.DefaultMediaNotificationProvider
+import androidx.media3.session.MediaNotification
+import com.google.common.collect.ImmutableList
 import cn.liuguang.cinema.MainActivity
+import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.FocusIslandNotifier
+import cn.liuguang.cinema.platform.NotificationChannels
+import cn.liuguang.cinema.widget.CinemaWidgets
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+
+/** Applies the local cloud acceleration settings to playback buffering and connections. */
+internal object CloudPlayback {
+    fun isCloud(store: Vault, item: Playback): Boolean {
+        if (!item.film.site.startsWith("server:")) return false
+        val account = Account.read(store).firstOrNull { it.source == item.film.site } ?: return false
+        return account.type !in setOf(Provider.DAV, Provider.JELLY, Provider.EMBY)
+    }
+    fun adjustPlan(base: BufferPlan, config: CloudSettings.Accel, cloud: Boolean): BufferPlan {
+        if (!cloud || !config.enabled) return base
+        val extra = config.threads.toLong() * config.chunkMb * 1024 * 1024
+        val bytes = (base.bytes.toLong() + extra).coerceAtMost(96L * 1024 * 1024).toInt()
+        val ceiling = (base.ceiling.toLong() + extra).coerceAtMost(128L * 1024 * 1024).toInt().coerceAtLeast(bytes)
+        return base.copy(bytes = bytes, ceiling = ceiling)
+    }
+    /** Bounds simultaneous upstream media connections for cloud links. */
+    fun limiter(config: CloudSettings.Accel): okhttp3.Interceptor? {
+        if (!config.enabled) return null
+        val permits = java.util.concurrent.Semaphore(config.threads.coerceIn(1, 6), true)
+        return okhttp3.Interceptor { chain ->
+            if (!permits.tryAcquire(5500, java.util.concurrent.TimeUnit.MILLISECONDS))
+                throw java.io.IOException("网盘连接数已满")
+            try { chain.proceed(chain.request()) } finally { permits.release() }
+        }
+    }
+}
 
 class PlaybackService : MediaSessionService() {
     companion object {
@@ -132,6 +167,47 @@ class PlaybackService : MediaSessionService() {
         owned?.setPlaybackSpeed(rate)
     }
     val captions = LiveCaptions()
+    private var islandTicker: Job? = null
+
+    private fun refreshIsland() {
+        val item = current
+        val pos = runCatching { if (owned != null) player.currentPosition.coerceAtLeast(0L) else 0L }.getOrDefault(0L)
+        val dur = runCatching { if (owned != null) player.duration.coerceAtLeast(0L) else 0L }.getOrDefault(0L)
+        FocusIslandNotifier.updatePlaybackIsland(this, store, item, playing, pos, dur, canAdvance(1))
+    }
+
+    private fun syncIslandTicker() {
+        if (playing && current != null && !closing) {
+            if (islandTicker?.isActive != true) {
+                islandTicker = scope.launch {
+                    while (isActive && playing && current != null && !closing) {
+                        refreshIsland()
+                        delay(4000)
+                    }
+                }
+            }
+        } else {
+            islandTicker?.cancel()
+            islandTicker = null
+            if (current != null && !closing) refreshIsland()
+        }
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            "island_toggle" -> if (owned != null && current != null) {
+                if (player.isPlaying) player.pause() else player.play()
+                refreshIsland()
+                return START_NOT_STICKY
+            }
+            "island_next" -> if (owned != null && canAdvance(1)) {
+                advance(1)
+                return START_NOT_STICKY
+            }
+        }
+        return super.onStartCommand(intent, flags, startId)
+    }
+
     private val listener = object : Player.Listener {
         override fun onSurfaceSizeChanged(width: Int, height: Int) {
             if (width > 0 && height > 0) videoOutput?.complete(Unit)
@@ -160,6 +236,8 @@ class PlaybackService : MediaSessionService() {
         override fun onIsPlayingChanged(isPlaying: Boolean) {
             playing = isPlaying
             if (!isPlaying) { stopPrefetch(); persist() }
+            syncIslandTicker()
+            runCatching { CinemaWidgets.updateAll(this@PlaybackService) }
         }
         override fun onPlaybackStateChanged(playbackState: Int) {
             val nextBuffering = playbackState == Player.STATE_BUFFERING
@@ -284,6 +362,14 @@ class PlaybackService : MediaSessionService() {
                                         enableAudioTrackPlaybackParams: Boolean) =
                 androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
                     .setEnableFloatOutput(enableFloatOutput)
+                    .apply {
+                        // PCM already queued at the old tempo must play out before Sonic can switch.
+                        // Keep Media3's platform minimum, 250 ms floor and encoded output buffers.
+                        if (android.os.Build.VERSION.SDK_INT>=29 && !config.tunnel && !plan.weak)
+                            setAudioOutputProvider(androidx.media3.exoplayer.audio.AudioTrackAudioOutputProvider.Builder(context)
+                                .setAudioTrackBufferSizeProvider(androidx.media3.exoplayer.audio.DefaultAudioTrackBufferSizeProvider.Builder()
+                                    .setMaxPcmBufferDurationUs(290_000).build()).build())
+                    }
                     .setEnableAudioOutputPlaybackParameters(enableAudioTrackPlaybackParams)
                     .setAudioProcessors(arrayOf(androidx.media3.exoplayer.audio.TeeAudioProcessor(captions))).build()
         }.setEnableDecoderFallback(true)
@@ -352,6 +438,8 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         CinemaData.initialize(this)
+        NotificationChannels.ensure(this)
+        setMediaNotificationProvider(CinemaNotificationProvider())
         options = PlaybackOptions.read(store)
         plan = BufferPlan.choose(this,options,false)
         owned = if (options.engine == "ijk") IjkEngine(this) else buildExo()
@@ -362,6 +450,7 @@ class PlaybackService : MediaSessionService() {
         transport = SessionTransport(player,this)
         session = MediaSession.Builder(this, transport).setSessionActivity(open).build()
         instance.value = this
+        runCatching { CinemaWidgets.updateAll(this) }
         scope.launch {
             while (isActive) {
                 delay(if (viewing.loopEnd > 0 && playing) 110 else 800)
@@ -507,7 +596,10 @@ class PlaybackService : MediaSessionService() {
         val effective = requested.copy(engine = if (reason.isEmpty()) desired else "exo",
             decoder = if (recoveredDecoder && (desired == "exo" || reason.isNotEmpty())) "soft" else requested.decoder)
         if (reason.isNotEmpty()) explanation = reason
-        val nextPlan = BufferPlan.choose(this, effective,item.live)
+        val nextPlan = CloudPlayback.adjustPlan(
+            BufferPlan.choose(this, effective, item.live),
+            CloudSettings.read(store),
+            CloudPlayback.isCloud(store, item))
         // A previous EXO graph must never carry over from SDR to HDR or another title.
         if (options == effective && plan == nextPlan && (ijk != null) == (effective.engine == "ijk") &&
             (ijk != null || !effective.clarity && !effective.restoreColor)) return
@@ -540,7 +632,7 @@ class PlaybackService : MediaSessionService() {
             item.stream==choice.url || item.cast!=null || item.live || item.cacheId.isNotBlank()) return
         val site=CinemaData.catalog.find(item.film.site) ?: return
         if (!CinemaData.catalog.authorized(site) || !choice.url.web() ||
-            (item.publicOnly || site.publicOnly) && !Net.isPublicWeb(choice.url)) return
+            (item.publicOnly || site.publicOnly) && !Net.isPublicEndpoint(choice.url) && !CinemaData.catalog.isOwnProxy(choice.url)) return
         reopen(item.copy(stream=choice.url,publicOnly=item.publicOnly || site.publicOnly),options.engine)
     }
 
@@ -732,12 +824,14 @@ class PlaybackService : MediaSessionService() {
         val media = MediaItem.Builder().setMediaId(item.historyKey).setUri(item.episode.url)
             .setStreamKeys(item.cachedTracks.map { androidx.media3.common.StreamKey(it.first,it.second,it.third) })
             .setMediaMetadata(MediaMetadata.Builder().setTitle(item.title).setArtist(item.film.actor.ifBlank { "流光影院" }).build()).build()
+        val cloud = CloudPlayback.isCloud(store, item)
+        val cloudLimiter = if (cloud) CloudPlayback.limiter(CloudSettings.read(store)) else null
         val data = when {
             item.discImage -> DiscSource.forPlayback(this,item,options.agent)
             item.film.site == "ephemeral:magnet" -> MagnetStream.source(item.film.id)
             item.cacheId.isNotBlank() -> Offline.source(this,item.cacheId)
             options.preload && !store.flag("private") && WarmCache.eligible(item) -> WarmCache.source(this,item,options.agent)
-            item.episode.url.web() -> MediaNetwork.source(item,options.agent)
+            item.episode.url.web() -> MediaNetwork.source(item,options.agent,cloudLimiter)
             else -> DefaultDataSource.Factory(this)
         }
         // Wait for a known duration before seeking to an opening mark. An intro
@@ -780,6 +874,7 @@ class PlaybackService : MediaSessionService() {
         player.setPlaybackSpeed(speed)
         player.playWhenReady = playNow && !(firstCast && item.cast?.paused == true)
         transport.refresh()
+        syncIslandTicker()
     }
     fun canAdvance(delta: Int): Boolean {
         val item = current ?: return false
@@ -839,6 +934,7 @@ class PlaybackService : MediaSessionService() {
         if (pos == lastSaved || pos == 0L && !ended) return
         lastSaved = pos
         store.record(item, pos, player.duration)
+        runCatching { CinemaWidgets.updateAll(this) }
     }
     private fun releaseMagnet() {
         current?.film?.takeIf { it.site == "ephemeral:magnet" }?.let { MagnetStream.close(it.id) }
@@ -863,7 +959,39 @@ class PlaybackService : MediaSessionService() {
         player.stop()
         exo?.clearMediaItems()
         restoreLocalLevel()
+        islandTicker?.cancel()
+        islandTicker = null
+        FocusIslandNotifier.cancelPlaybackIsland(this)
+        runCatching { CinemaWidgets.updateAll(this) }
         stopSelf()
+    }
+    private inner class CinemaNotificationProvider : MediaNotification.Provider {
+        private val base = DefaultMediaNotificationProvider(
+            this@PlaybackService,
+            DefaultMediaNotificationProvider.NotificationIdProvider { 1001 },
+            NotificationChannels.MEDIA,
+            R.string.app_name
+        ).apply { setSmallIcon(R.drawable.notification) }
+        override fun createNotification(
+            session: MediaSession,
+            mediaButtonPreferences: ImmutableList<CommandButton>,
+            actionFactory: MediaNotification.ActionFactory,
+            callback: MediaNotification.Provider.Callback
+        ): MediaNotification {
+            val created = base.createNotification(session, mediaButtonPreferences, actionFactory, callback)
+            val item = current
+            val position = runCatching { if (owned != null) player.currentPosition else 0L }.getOrDefault(0L)
+            val duration = runCatching { if (owned != null) player.duration.coerceAtLeast(0L) else 0L }.getOrDefault(0L)
+            val payload = FocusIslandNotifier.playbackPayload(item, playing, position, duration)
+            val share = PendingIntent.getActivity(this@PlaybackService, 52,
+                Intent(this@PlaybackService, MainActivity::class.java).setAction("share_playback")
+                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            val notification = FocusIslandNotifier.augment(this@PlaybackService, created.notification, payload, share)
+            return MediaNotification(created.notificationId, notification)
+        }
+        override fun handleCustomCommand(session: MediaSession, command: String, extras: android.os.Bundle): Boolean =
+            base.handleCustomCommand(session, command, extras)
     }
     override fun onTaskRemoved(rootIntent: Intent?) {
         if (!player.playWhenReady || current?.audio != true && store.string("backgroundMode") != "audio") end()
@@ -874,6 +1002,9 @@ class PlaybackService : MediaSessionService() {
         releaseMagnet()
         captions.stop()
         closing = true
+        islandTicker?.cancel()
+        islandTicker = null
+        FocusIslandNotifier.cancelPlaybackIsland(this)
         videoOutput?.cancel()
         videoOutput = null
         instance.compareAndSet(this, null)

@@ -7,4 +7,10 @@
         <item name="android:windowActionModeOverlay">true</item>
         <item name="android:windowNoTitle">true</item>
     </style>
+    <style name="Theme.Cinema.Scanner" parent="Theme.Cinema.Base">
+        <item name="android:windowBackground">#05070D</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+    </style>
 </resources>

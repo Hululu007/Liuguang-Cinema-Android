@@ -28,6 +28,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.CinemaShare
 
 @Composable internal fun LensBar(model: CinemaModel, page: Screen, title: String, back: () -> Unit,
                                  solid: Boolean = true, actions: @Composable RowScope.(Boolean) -> Unit = {}) {
@@ -78,7 +79,7 @@ import cn.liuguang.cinema.data.*
     val scale = LocalDensity.current.fontScale
     val compact = layout.small
     val small = compact || layout.width < 360.dp || scale > 1.19f
-    val tools = 1 + (if(change == null) 0 else 1) + (if(download == null) 0 else 1)
+    val tools = 2 + (if(change == null) 0 else 1) + (if(download == null) 0 else 1)
     val compressed = compact || layout.width.value < 118f + 72f * scale + 56f * tools || scale > 1.35f
     val poster = if (compact) (layout.width * .24f).coerceIn(59.dp,91.dp) else (layout.width * .29f).coerceIn(78.dp,147.dp)
     Box(Modifier.fillMaxWidth().background(light.skyTop)) {
@@ -109,6 +110,23 @@ import cn.liuguang.cinema.data.*
                             color = pearl.copy(.90f),maxLines = 2,overflow = TextOverflow.Ellipsis)
                         if (small && film.year.isNotBlank()) Text(film.year,style = typography.bodySmall,color = pearl.copy(.92f))
                     }
+                    if (!compact && (film.lines.isNotEmpty() || model.catalog.find(film.site) != null)) {
+                        val siteName = model.catalog.find(film.site)?.name.orEmpty()
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                            if (siteName.isNotBlank()) {
+                                Box(Modifier.clip(glassPill).background(pearl.copy(.14f)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text(siteName, style = typography.labelSmall, color = pearl.copy(.94f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                            if (film.lines.isNotEmpty()) {
+                                val epCount = film.lines.getOrNull(state.line)?.episodes?.size ?: 0
+                                val meta = if (film.lines.size > 1) "${film.lines.size} 条线路 · $epCount 集" else "$epCount 集"
+                                Box(Modifier.clip(glassPill).background(Color(0xff72e4ff).copy(.18f)).padding(horizontal = 8.dp, vertical = 2.dp)) {
+                                    Text(meta, style = typography.labelSmall, color = Color(0xffb8f3ff), maxLines = 1)
+                                }
+                            }
+                        }
+                    }
                     if (small) {
                         val details = film.subtitle.split('·').map(String::trim).filter { it.isNotEmpty() && it != film.year }
                         if (details.isNotEmpty()) Text(details.joinToString(" · "),style = typography.bodySmall,
@@ -127,6 +145,9 @@ import cn.liuguang.cinema.data.*
             val controls: @Composable RowScope.() -> Unit = {
                 HeaderTool(if (favorite) "已收藏" else "收藏",if (favorite) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,favorite) {
                     model.store.toggleFavorite(film)
+                }
+                HeaderTool("分享", Icons.Outlined.Share) {
+                    if (!CinemaShare.shareFilm(context, film)) model.alert("无法打开系统分享")
                 }
                 if (change != null) HeaderTool("换源",Icons.Outlined.SwapHoriz,action = change)
                 if (download != null) HeaderTool("下载",Icons.Outlined.Download,action = download)
@@ -196,8 +217,9 @@ import cn.liuguang.cinema.data.*
     val others = remember(film.identity,model.page.current) {
         model.page.current.films.filter { it.site == film.site && it.id != film.id }.take(12)
     }
+    val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(),list,contentPadding = PaddingValues(bottom = 30.dp)) {
+        LazyColumn(Modifier.fillMaxSize(),list,contentPadding = PaddingValues(bottom = navPad + 30.dp)) {
             item("film") {
                 FilmHeader(model,state,favorite, if (site == null) null else ({
                     showSources = true

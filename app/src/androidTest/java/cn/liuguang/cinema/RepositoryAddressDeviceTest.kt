@@ -46,8 +46,8 @@ class RepositoryAddressDeviceTest {
                     val onDisk = Catalog(context,Vault(context))
                     onDisk.load()
                     assertTrue(onDisk.sites().map { it.hash } == source.sites().map { it.hash })
-                    if (imported.entries.any { repo -> repo.sites.any { it.directApi.isNotEmpty() } })
-                        assertTrue(imported.preferred(null)?.directApi?.isNotEmpty() == true)
+                    if (imported.entries.any { repo -> repo.sites.any { it.builtIn } })
+                        assertTrue(imported.preferred(null)?.builtIn == true)
                 }
                 for ((i,url) in urls.withIndex()) {
                     var phase = "import"

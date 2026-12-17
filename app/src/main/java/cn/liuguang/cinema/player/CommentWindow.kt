@@ -20,6 +20,7 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     private val segment = Regex("[0-9a-zA-Z_-][0-9a-zA-Z_.-]{0,159}")
     init {
         require(when (source) {
+            CommentSource.Aiyifan, CommentSource.Renren -> id.matches(Regex("[a-zA-Z0-9_-]{1,96}"))
             CommentSource.Iqiyi -> id.matches(Regex("[0-9]{4,24}"))
             CommentSource.Tencent -> id.matches(Regex("[a-zA-Z0-9_-]{1,48}"))
             else -> id.matches(Regex("[1-9][0-9]{0,19}"))
@@ -42,6 +43,7 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
             CommentSource.Iqiyi -> List(288) { part ->
                 part * 300_000L to "https://cmts.iqiyi.com/bullet/${id.takeLast(4).take(2)}/${id.takeLast(2)}/${id}_300_${part+1}.z"
             }
+            CommentSource.Aiyifan,CommentSource.Renren -> listOf(0L to id)
             CommentSource.Bili -> listOf(0L to "https://api.bilibili.com/x/v1/dm/list.so?oid=$id")
             CommentSource.Dandan -> listOf(0L to "https://api.dandanplay.net/api/v2/comment/$id?withRelated=true&chConvert=1")
         }
@@ -64,7 +66,7 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
         val next = current+1
         suspend fun render() {
             val list = (current-1..next).flatMap { cache[it].orEmpty() }
-            val visible = withContext(Dispatchers.Default) { list.sortedBy { it.start }.distinctBy { it.start to it.text } }
+            val visible = withContext(Dispatchers.Default) { list.sortedBy { it.start }.distinctBy { Triple(it.start,it.text,it.mode) } }
             currentCoroutineContext().ensureActive()
             deliver(visible)
             shown = current
@@ -86,23 +88,27 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     }
 
     private suspend fun fetch(url: String): List<TimedText.Cue> {
-        val data = api.bytes(source,url,if (source == CommentSource.Tencent) 2*1024*1024 else 5*1024*1024)
+        val data = when(source) {
+            CommentSource.Aiyifan,CommentSource.Renren -> null
+            else -> api.bytes(source,url,if (source == CommentSource.Tencent) 2*1024*1024 else 5*1024*1024)
+        }
         val cues = when (source) {
-            CommentSource.Iqiyi -> TimedText.filtered(iqiyi(data),words,rules)
-            CommentSource.Tencent -> TimedText.filtered(tencent(data),words,rules)
-            CommentSource.Bili -> TimedText.comments(data.toString(Charsets.UTF_8),words,rules)
-            CommentSource.Dandan -> TimedText.comments(RepositoryInput.normalizeJson(data.toString(Charsets.UTF_8)),words,rules)
+            CommentSource.Aiyifan,CommentSource.Renren -> TimedText.filtered(api.publicComments.comments(source,id),words,rules)
+            CommentSource.Iqiyi -> TimedText.filtered(iqiyi(data!!),words,rules)
+            CommentSource.Tencent -> TimedText.filtered(tencent(data!!),words,rules)
+            CommentSource.Bili -> TimedText.comments(CommentPayload.decode(data!!),words,rules)
+            CommentSource.Dandan -> TimedText.comments(RepositoryInput.normalizeJson(data!!.toString(Charsets.UTF_8)),words,rules)
         }
         currentCoroutineContext().ensureActive()
-        // Bound both burst density and total text measurement on the render thread.
+        // Bound both burst density and total text measurement on the background layout worker.
         var bucket = -1L
         var used = 0
         val limited = cues.filter { cue ->
             if (cue.start/1000 != bucket) { bucket = cue.start/1000; used = 0 }
-            ++used <= 10
+            ++used <= 32
         }
-        if (limited.size <= 4800) return limited
-        return List(4800) { i -> limited[i*limited.size/4800] }
+        if (limited.size <= 12000) return limited
+        return List(12000) { i -> limited[i*limited.size/12000] }
     }
 
     private fun cue(time: Double, color: String, content: String): TimedText.Cue? {

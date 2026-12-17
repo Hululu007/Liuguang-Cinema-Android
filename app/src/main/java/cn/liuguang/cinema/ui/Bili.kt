@@ -1,15 +1,32 @@
 package cn.liuguang.cinema.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ArrowForward
+import androidx.compose.material.icons.automirrored.outlined.Logout
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
@@ -17,6 +34,30 @@ import cn.liuguang.cinema.player.PlaybackService
 import com.google.zxing.BarcodeFormat
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import kotlinx.coroutines.*
+import org.json.JSONObject
+
+internal object BiliSessionCheck {
+    suspend fun verify(session: String): BiliClient.Profile {
+        if (session.length !in 1..4096 || session.any { it.isISOControl() || it == ';' || it.isWhitespace() })
+            throw UserProblem("SESSDATA 格式不正确")
+        val response = Net.read("https://api.bilibili.com/x/web-interface/nav",
+            mapOf("Referer" to "https://www.bilibili.com/", "Cookie" to "SESSDATA=$session"),
+            publicOnly = true, timeoutSeconds = 12)
+        val doc = JSONObject(response.text())
+        val data = BiliClient.data(doc)
+        if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) throw UserProblem("SESSDATA 无效或已过期")
+        return BiliClient.Profile(data.getLong("mid"), data.text("uname").ifBlank { "哔哩哔哩用户" })
+    }
+}
+
+internal object BiliPreferences {
+    const val ORDER = "ui.bilibili.favoriteOrder"
+    const val FOLLOW = "ui.bilibili.followStatus"
+    fun order(store: Vault): Int = store.string(ORDER).toIntOrNull()?.takeIf { it in 0..2 } ?: 0
+    fun follow(store: Vault): Int = store.string(FOLLOW).toIntOrNull()?.takeIf { it in 0..3 } ?: 0
+    fun setOrder(store: Vault, value: Int) { if (value in 0..2) store.put(ORDER, value.toString()) }
+    fun setFollow(store: Vault, value: Int) { if (value in 0..3) store.put(FOLLOW, value.toString()) }
+}
 
 @Composable fun QrImage(value: String, label: String, modifier: Modifier = Modifier) {
     val image = remember(value) { BarcodeEncoder().encodeBitmap(value, BarcodeFormat.QR_CODE, 608, 608).asImageBitmap() }
@@ -28,11 +69,10 @@ import kotlinx.coroutines.*
     val layout = LocalLayout.current
     var profile by remember { mutableStateOf(BiliClient.profile(store)) }
     var loggingOut by remember { mutableStateOf(false) }
-    var login by remember { mutableIntStateOf(0) }
-    var qr by remember { mutableStateOf("") }
-    var note by remember { mutableStateOf("") }
     var tab by rememberSaveable { mutableIntStateOf(0) }
-    var order by rememberSaveable { mutableIntStateOf(0) }
+    var favOrder by rememberSaveable { mutableIntStateOf(BiliPreferences.order(store)) }
+    var followOrder by rememberSaveable { mutableIntStateOf(BiliPreferences.follow(store)) }
+    val order = if (tab == 0) favOrder else followOrder
     var folder by rememberSaveable { mutableLongStateOf(0L) }
     var folders by remember { mutableStateOf<List<BiliClient.Folder>>(emptyList()) }
     var term by rememberSaveable { mutableStateOf("") }
@@ -46,22 +86,18 @@ import kotlinx.coroutines.*
     var sort by remember { mutableStateOf(false) }
     val session = profile
     fun reset() { page = 1; refresh++; items = emptyList(); more = false; error = "" }
-    LaunchedEffect(login) {
-        if (login <= 0 || session != null) return@LaunchedEffect
-        qr = ""; note = "正在生成登录码"
-        try {
-            val challenge = BiliClient.challenge()
-            qr = challenge.address
-            note = "请用已登录的哔哩哔哩客户端扫码"
-            profile = BiliClient.login(store,challenge) { note = it }
-            qr = ""; login = 0; note = ""; reset()
-        } catch (ex: Exception) {
-            if (ex is CancellationException) throw ex
-            note = ex.forUser(); qr = ""
+    if (session == null) {
+        AuthorizationPage(model,LoginSite.BILI,{ model.back() }) { result ->
+            if (result is LoginStep.Bili) {
+                BiliClient.saveLogin(store,result)
+                profile = result.profile
+                reset()
+                model.alert("已登录哔哩哔哩")
+            }
         }
+        return
     }
     LaunchedEffect(session, tab, folder, order, term, page, refresh) {
-        if (session == null) return@LaunchedEffect
         loading = true
         error = ""
         try {
@@ -77,48 +113,137 @@ import kotlinx.coroutines.*
         } catch (ex: Exception) { if (ex is CancellationException) throw ex else error = ex.forUser() }
         finally { loading = false }
     }
+    val light = LocalDaylight.current
+    val biliAccent = Color(0xfffb7299)
+    val biliTint = if (LocalGlass.current.light) Color(0xffffeff4) else Color(0xff231420)
     Column(Modifier.fillMaxSize()) {
         Head("哔哩哔哩", { model.back() }) {
-            if (session != null) {
-                Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
-                Tool(Icons.Outlined.Refresh,"刷新") { reset() }
-                Tool(Icons.Outlined.Logout,"退出账号") { loggingOut = true }
-            }
+            Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
+            Tool(Icons.Outlined.Refresh,"刷新") { reset() }
+            Tool(Icons.AutoMirrored.Outlined.Logout,"退出账号") { loggingOut = true }
         }
-        if (session == null) Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 560.dp).verticalScroll(rememberScrollState())
-            .padding(layout.edge), verticalArrangement = Arrangement.spacedBy(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-            if (qr.isEmpty()) Hero(Film("bili","login","你的收藏与追番",remark = "扫码后在这台设备访问"),action = if (login == 0) "扫码登录" else "刷新二维码") { login++ }
-            else QrImage(qr,"哔哩哔哩登录二维码")
-            if (note.isNotBlank()) Text(note, style = typography.titleMedium)
-            if (qr.isNotBlank()) Buttons {
-                Action("刷新二维码",Icons.Outlined.Refresh) { login++ }
-                Action("取消") { login = 0; qr = ""; note = "" }
+        Column(
+            Modifier.fillMaxSize().padding(horizontal = layout.edge),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Flagship account summary banner matching Cloud Drive redesign
+            Box(
+                Modifier.fillMaxWidth().clip(largeRadius)
+                    .glass(largeRadius, Optic.Card, biliTint.copy(alpha = 0.86f))
+                    .background(Brush.horizontalGradient(listOf(biliAccent.copy(alpha = 0.14f), Color.Transparent)))
+                    .padding(horizontal = 14.dp, vertical = 12.dp)
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Box(
+                        Modifier.size(44.dp).clip(CircleShape)
+                            .background(Brush.linearGradient(listOf(biliAccent, Color(0xff23ade5)))),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Outlined.SmartDisplay, null, Modifier.size(24.dp), tint = Color.White)
+                    }
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(session.name, style = typography.titleMedium, fontWeight = FontWeight.Bold,
+                                maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Box(
+                                Modifier.clip(glassPill).background(LocalPositive.current.copy(alpha = 0.14f))
+                                    .padding(horizontal = 7.dp, vertical = 2.dp)
+                            ) {
+                                Text("已登录", style = typography.labelSmall, color = LocalPositive.current, fontWeight = FontWeight.SemiBold)
+                            }
+                        }
+                        Text("UID ${session.id} · 站内 B 站源自动复用本机凭证", style = typography.bodySmall,
+                            color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                }
             }
-            Text("只向哔哩哔哩的官方服务读取个人内容。观看权限以当前账号为准。登录会话在本机加密保存。", color = palette.onSurfaceVariant)
-        } else Column(Modifier.fillMaxSize().padding(horizontal = layout.edge)) {
-            Text(session.name, style = typography.labelLarge,color = palette.secondary)
-            Tags(listOf("收藏夹","追番","追剧"),tab) { tab = it; term = ""; input = ""; order = 0; reset() }
+
+            // Segmented glass tab rail
+            val tabLabels = listOf("收藏夹", "追番", "追剧")
+            Row(Modifier.fillMaxWidth().clip(glassPill).glass(glassPill, Optic.Rail).padding(4.dp)) {
+                tabLabels.forEachIndexed { idx, label ->
+                    val chosen = idx == tab
+                    Box(
+                        Modifier.weight(1f).heightIn(min = 42.dp).focusRing(glassPill).clip(glassPill)
+                            .then(if (chosen) Modifier.glass(glassPill, Optic.Control, light.choice) else Modifier)
+                            .semantics { selected = chosen }
+                            .clickable(role = Role.Tab) {
+                                if (tab != idx) { tab = idx; term = ""; input = ""; reset() }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(label, style = typography.titleSmall,
+                            fontWeight = if (chosen) FontWeight.Bold else FontWeight.Medium,
+                            color = if (chosen) light.onChoice else palette.onSurfaceVariant)
+                    }
+                }
+            }
+
             if (tab == 0) {
-                if (folders.isNotEmpty()) Tags(folders.map { it.name },folders.indexOfFirst { it.id == folder }) {
-                    folder = folders[it].id; reset()
+                if (folders.isNotEmpty()) {
+                    Tags(folders.map { it.name }, folders.indexOfFirst { it.id == folder }) {
+                        folder = folders[it].id; reset()
+                    }
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { Field("在收藏夹中搜索",input,limit = 128) { input = it } }
-                    Tool(Icons.Outlined.Search,"搜索收藏夹") { term = input.trim(); reset() }
+                Row(
+                    Modifier.fillMaxWidth().clip(glassPill).glass(glassPill, Optic.Control)
+                        .padding(start = 14.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Outlined.Search, null, Modifier.size(19.dp), tint = palette.onSurfaceVariant)
+                    Box(Modifier.weight(1f)) {
+                        Field("在收藏夹中搜索视频", input, limit = 128) { input = it }
+                    }
+                    if (input.isNotEmpty() || term.isNotEmpty()) {
+                        Tool(Icons.Outlined.Close, "清空搜索") { input = ""; term = ""; reset() }
+                    }
+                    Tool(Icons.AutoMirrored.Outlined.ArrowForward, "搜索收藏夹") { term = input.trim(); reset() }
                 }
             }
-            Tags(if (tab == 0) listOf("最近收藏","最近发布","播放量") else listOf("全部","想看","在看","看过"),order) {
-                order = it; reset()
+
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Box(Modifier.weight(1f)) {
+                    Tags(if (tab == 0) listOf("最近收藏","最近发布","播放量") else listOf("全部","想看","在看","看过"), order) {
+                        if (tab == 0) { favOrder = it; BiliPreferences.setOrder(store, it) }
+                        else { followOrder = it; BiliPreferences.setFollow(store, it) }
+                        reset()
+                    }
+                }
+                if (items.isNotEmpty()) {
+                    Text("${items.size} 项", style = typography.labelSmall, color = palette.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 8.dp))
+                }
             }
-            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
+
+            if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = biliAccent, trackColor = Color.Transparent)
             if (error.isNotBlank()) Hint(error,"重试") { refresh++ }
-            else if (items.isEmpty() && !loading) Hint("当前分组还没有内容。")
-            val grid = key(tab,folder,order,term) { rememberLazyGridState() }
-            LazyVerticalGrid(GridCells.Adaptive(if (tab == 0) layout.minPoster * 1.35f else layout.minPoster), Modifier.weight(1f),
-                state = grid, verticalArrangement = Arrangement.spacedBy(layout.gap),
-                horizontalArrangement = Arrangement.spacedBy(layout.gap), contentPadding = PaddingValues(vertical = 10.dp)) {
-                items(items,key = { it.id }) { film -> Poster(film,wide = tab == 0) { model.open(film) } }
-                if (more) item(span = { GridItemSpan(maxLineSpan) }) { Action("下一页",enabled = !loading && error.isEmpty()) { page++ } }
+            else if (items.isEmpty() && !loading) Hint("当前分组还没有内容，可切换收藏夹或刷新。")
+            val reduce = layout.reduce
+            val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
+            AnimatedContent(
+                targetState = Triple(tab, folder, order),
+                modifier = Modifier.weight(1f),
+                transitionSpec = {
+                    val ms = if (reduce) 0 else 160
+                    fadeIn(tween(ms)) togetherWith fadeOut(tween(ms / 2))
+                },
+                label = "B站分组切换"
+            ) { (activeTab, activeFolder, activeOrder) ->
+                val grid = key(activeTab, activeFolder, activeOrder, term) { rememberLazyGridState() }
+                LazyVerticalGrid(
+                    GridCells.Adaptive(if (activeTab == 0) layout.minPoster * 1.35f else layout.minPoster),
+                    Modifier.fillMaxSize(),
+                    state = grid,
+                    verticalArrangement = Arrangement.spacedBy(layout.gap),
+                    horizontalArrangement = Arrangement.spacedBy(layout.gap),
+                    contentPadding = PaddingValues(top = 4.dp, bottom = navPad + 20.dp)
+                ) {
+                    items(items, key = { it.id }) { film -> Poster(film, wide = activeTab == 0) { model.open(film) } }
+                    if (more) item(span = { GridItemSpan(maxLineSpan) }) {
+                        Action("加载下一页", Icons.Outlined.ExpandMore, enabled = !loading && error.isEmpty(), modifier = Modifier.fillMaxWidth()) { page++ }
+                    }
+                }
             }
         }
     }
@@ -129,7 +254,7 @@ import kotlinx.coroutines.*
     }
     if (loggingOut) Confirm("退出哔哩哔哩？","将移除此设备的登录会话和个人列表。已保存的播放历史与本地收藏单独管理。","退出",{ loggingOut = false }) {
         if (PlaybackService.instance.value?.current?.film?.site == "bili") PlaybackService.instance.value?.end()
-        store.put("bili.session",null); store.put("bili.profile",null); profile = null; login = 0
-        folders = emptyList(); folder = 0; input = ""; term = ""; qr = ""; note = ""; reset(); loggingOut = false
+        store.put("bili.session",null); store.put("bili.profile",null); profile = null
+        folders = emptyList(); folder = 0; input = ""; term = ""; reset(); loggingOut = false
     }
 }

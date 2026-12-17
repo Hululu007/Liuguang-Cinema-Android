@@ -21,6 +21,7 @@ import androidx.compose.ui.unit.*
  */
 internal class PageLayer(val layer: GraphicsLayer,val density: Density) {
     var origin by mutableStateOf(Offset.Zero)
+    var paused by mutableStateOf(false)
 }
 
 @Composable internal fun rememberPageLayer(active: Boolean): PageLayer? {
@@ -35,7 +36,7 @@ internal class PageLayer(val layer: GraphicsLayer,val density: Density) {
 
 internal fun Modifier.pageLayer(page: PageLayer?) = if (page == null) this else
     onGloballyPositioned { page.origin = it.positionInRoot() }.drawWithContent {
-        if (size.isEmpty() || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) drawContent()
+        if (page.paused || size.isEmpty() || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) drawContent()
         else {
             val bounds = IntSize(size.width.toInt(),size.height.toInt())
             val direction = layoutDirection
@@ -45,6 +46,7 @@ internal fun Modifier.pageLayer(page: PageLayer?) = if (page == null) this else
     }
 
 @Composable internal fun BoxScope.GlassSample(page: PageLayer) {
+    if (page.paused) return
     var origin by remember { mutableStateOf(Offset.Zero) }
     val radius = with(LocalDensity.current) { 13.dp.toPx() }
     val soften = remember(radius) { BlurEffect(radius,radius,TileMode.Clamp) }

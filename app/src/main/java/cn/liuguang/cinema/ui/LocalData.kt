@@ -24,6 +24,33 @@ import java.time.LocalDate
 
 private enum class Transfer { Export, Open, Restore, Diagnostics }
 
+internal object LocalMaintenance {
+    val resettableKeys = listOf(
+        "theme","scale","motion","optics","tilt","size","layoutMode","backgroundMode","mix","tunnel","aac",
+        "buffer","weak","ua","routes","preload","adaptive","color","clarity","restoreColor","render","aspect",
+        "engine","decoder","speed","seek","intro","outro","resume","next","awake","netPreview","gestureBoost",
+        "gestureLight","faceDown","subtitlePlain","danmaku","subSize","dm.source","dm.auto","dm.order",
+        "ai.international","ai.asr","ai.mt","ai.target","ai.source","ai.dual","ai.liveMt","bili.quality",
+        "ui.bilibili.favoriteOrder","ui.bilibili.followStatus","discovery.popular","discovery.suggest",
+        "douban.enabled","vod.recommendations","updates.autoCheck","search.concurrency",
+        "cloud.accel","cloud.threads","cloud.chunkMb","download.unmetered","downloadHeight","repo.metered",
+        "live.source","board.active","preferredWidget","tablet.side","tablet.sideFirst","musicOrder","private")
+    val preservedKeys = setOf(
+        "accounts","repos","history","favorites","progress","downloads","folders","searches","live",
+        "active","recentSites","pinnedSites","bili.session","bili.profile","ai.key",
+        "comments.dandan","comments.dandan.relay")
+    private val resetCloud = setOf("cloud.accel","cloud.threads","cloud.chunkMb")
+    val preservedPrefixes = listOf("site.session.","source.","mediaserver.","link.","share.",
+        "directory.","script.local.","subtitle.","catalogLayout.","folder.","guide.","live.last.","font.")
+    fun preserved(key: String): Boolean =
+        key in preservedKeys || key.startsWith("cloud.") && key !in resetCloud ||
+            preservedPrefixes.any { key.startsWith(it) }
+    fun reset(store: Vault) {
+        for (key in resettableKeys) if (!preserved(key)) store.put(key, null)
+        store.put("private", null)
+    }
+}
+
 @Composable private fun ArchiveChoices(data: PortableLibrary, include: Int, restore: Boolean, change: (Int) -> Unit) {
     fun toggle(bit: Int) = change(include xor bit)
     if (data.choices.isNotEmpty()) Toggle("个性偏好","${data.choices.size} 项外观与播放设置",
@@ -75,6 +102,7 @@ private enum class Transfer { Export, Open, Restore, Diagnostics }
     var busy by remember { mutableStateOf(false) }
     var storage by remember { mutableStateOf<StorageUsage?>(null) }
     var clear by remember { mutableStateOf("") }
+    var resetDefaults by remember { mutableStateOf(false) }
     var refresh by remember { mutableIntStateOf(0) }
     val scope = rememberCoroutineScope()
     fun reset() {
@@ -128,8 +156,17 @@ private enum class Transfer { Export, Open, Restore, Diagnostics }
     FormPage(model, Screen.Data.title) {
         Panel {
             storage?.let { CacheBar(it) } ?: LinearProgressIndicator(Modifier.fillMaxWidth().padding(14.dp))
-            Entry("清理临时缓存","清除海报和播放预存，保留离线文件",Icons.Outlined.CleaningServices) { clear = "cache" }
+            Entry("海报缓存","清除可重新下载的海报与图片缓存",Icons.Outlined.Image) { clear = "posters" }
+            Entry("目录与搜索缓存","清除临时目录、搜索与详情缓存",Icons.Outlined.CleaningServices) { clear = "catalog" }
+            Entry("播放预存","清除播放预读分块，不影响离线下载",Icons.Outlined.PlayCircle) { clear = "preload" }
+            Entry("搜索记录","清除本机搜索历史关键词",Icons.Outlined.SearchOff) { clear = "search" }
+            Entry("诊断记录","清除本次启动的播放性能记录",Icons.Outlined.DeleteOutline) { clear = "report" }
             Entry("管理下载","查看离线剧集和下载进度",Icons.Outlined.Download) { model.go(Screen.Downloads) }
+        }
+        Section("恢复默认")
+        Panel {
+            Entry("恢复默认设置","重置播放、画质、界面、网络与搜索偏好，保留账号、仓库、历史、收藏与离线下载",
+                Icons.Outlined.RestartAlt) { resetDefaults = true }
         }
         Section("迁移数据")
         Panel {
@@ -162,22 +199,64 @@ private enum class Transfer { Export, Open, Restore, Diagnostics }
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
     }
     if (clear.isNotEmpty()) {
-        val cache = clear == "cache"
-        Confirm(if (cache) "清理临时缓存？" else "清空诊断记录？",
-            if (cache) "重新浏览需要再次下载海报。离线下载、字幕与本机账号将保留。" else "本次启动记录的播放性能数据将清空。",
-            "清理",{ clear = "" }) {
+        val title = when (clear) {
+            "posters" -> "清理海报缓存？"
+            "catalog" -> "清理目录与搜索缓存？"
+            "preload" -> "清理播放预存？"
+            "search" -> "清除搜索记录？"
+            else -> "清空诊断记录？"
+        }
+        val detail = when (clear) {
+            "posters" -> "重新浏览时会按需再次下载海报，不影响收藏、历史和离线下载。"
+            "catalog" -> "再次打开分类或搜索会重新请求站点，不影响片源授权与账号。"
+            "preload" -> "播放中的预存需先结束播放；离线下载文件将保留。"
+            "search" -> "仅清除本机搜索历史关键词。"
+            else -> "本次启动记录的播放性能数据将清空。"
+        }
+        Confirm(title, detail, "清理", { clear = "" }) {
+            val kind = clear
             clear = ""
             runTask {
-                if (cache) {
-                    if (PlaybackService.instance.value?.current != null) throw UserProblem("请先结束播放再清理预存")
-                    val loader = SingletonImageLoader.get(context)
-                    val remaining = WarmCache.clear(context.applicationContext)
-                    loader.memoryCache?.clear()
-                    withContext(Dispatchers.IO) { loader.diskCache?.clear() }
-                    refresh++
-                    model.alert(if (remaining == 0L) "临时缓存已清理" else "仍有预存正在使用，稍后可以重试")
-                } else { PlaybackHealth.clear(); model.alert("诊断记录已清空") }
+                when (kind) {
+                    "posters" -> {
+                        val loader = SingletonImageLoader.get(context)
+                        loader.memoryCache?.clear()
+                        withContext(Dispatchers.IO) { loader.diskCache?.clear() }
+                        CoverArt.clearCache(model.store)
+                        refresh++
+                        model.alert("海报缓存已清理")
+                    }
+                    "catalog" -> {
+                        model.catalog.clearLookupCache()
+                        model.clearSearch()
+                        refresh++
+                        model.alert("目录与搜索缓存已清理")
+                    }
+                    "preload" -> {
+                        if (PlaybackService.instance.value?.current != null) throw UserProblem("请先结束播放再清理预存")
+                        val remaining = WarmCache.clear(context.applicationContext)
+                        refresh++
+                        model.alert(if (remaining == 0L) "播放预存已清理" else "仍有预存正在使用，稍后可以重试")
+                    }
+                    "search" -> { model.store.put("searches", null); model.clearSearch(); model.alert("搜索记录已清除") }
+                    else -> { PlaybackHealth.clear(); model.alert("诊断记录已清空") }
+                }
             }
+        }
+    }
+    if (resetDefaults) Confirm("恢复默认设置？",
+        "将重置播放、画质、界面、网络、搜索与内容偏好，以及分集跳过和弹幕样式。账号与登录凭据、仓库、历史、收藏和离线下载都会保留。",
+        "恢复默认", { resetDefaults = false }) {
+        resetDefaults = false
+        runTask {
+            LocalMaintenance.reset(model.store)
+            model.reloadPreferences()
+            if (PlaybackService.instance.value?.current == null) {
+                val loader = SingletonImageLoader.get(context)
+                loader.memoryCache?.clear()
+            }
+            refresh++
+            model.alert("已恢复默认设置；账号、仓库、历史、收藏与离线下载均已保留")
         }
     }
     mode?.let { step ->

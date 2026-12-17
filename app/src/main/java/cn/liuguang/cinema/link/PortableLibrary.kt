@@ -97,7 +97,8 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
 
     companion object {
         private val booleans = setOf("motion","next","resume","awake","adaptive","tilt","gestureBoost","gestureLight",
-            "subtitlePlain","danmaku","mix","tunnel","aac","weak","faceDown","preload","filter")
+            "subtitlePlain","danmaku","mix","tunnel","aac","weak","faceDown","preload","filter",
+            "dm.outline","dm.bold","dm.scroll","dm.top","dm.bottom","dm.colorful")
         private val values = mapOf(
             "size" to setOf("小","中","大"), "optics" to setOf("auto","rest","off"),
             "theme" to setOf("system","classicLight","classicDark","summerLight","summerNight"),
@@ -107,7 +108,11 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             "backgroundMode" to setOf("pause","pip","audio"), "buffer" to setOf("1","2","3","4"),
             "speed" to setOf("0.5","0.75","1.0","1.25","1.5","1.75","2.0","2.5","3.0"),
             "seek" to setOf("5","10","15","30"), "subSize" to setOf("14","16","19","22","26","30"),
-            "danmakuSize" to setOf("14","16","18","21","24","28"), "danmakuAlpha" to setOf("102","153","204","224","255")
+            "danmakuSize" to ((14..36 step 2).map { it.toString() } + "21").toSet(),
+            "danmakuAlpha" to ((20..100 step 5).map { ((it*255+50)/100).toString() } + "224").toSet(),
+            "dm.speed" to setOf("0.6","0.8","1.0","1.25","1.5"),
+            "dm.area" to setOf("25","50","75","100"), "dm.density" to setOf("0","1","2","3"),
+            "dm.color" to setOf("0","1","2","3"), "dm.advance" to (-15000..15000 step 500).map { it.toString() }.toSet()
         )
         private val fields = booleans + values.keys + setOf("intro","outro","scale")
         private fun valid(key: String, value: String) = when (key) {

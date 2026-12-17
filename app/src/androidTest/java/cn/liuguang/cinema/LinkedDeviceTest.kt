@@ -19,9 +19,24 @@ import org.junit.Test
 class LinkedDeviceTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
     private val app: Context = instrumentation.targetContext
-    private fun testArchive(): ByteArray {
+    private fun testArchive(optional: Boolean = false, library: Boolean = false): ByteArray {
         val bytes = ByteArrayOutputStream()
         ZipOutputStream(bytes).use { jar ->
+            if (library) {
+                ZipFile(app.applicationInfo.sourceDir).use { appFile ->
+                    val abi = android.os.Build.SUPPORTED_ABIS.first { value ->
+                        appFile.getEntry("lib/$value/libandroidx.graphics.path.so") != null
+                    }
+                    val entry = appFile.getEntry("lib/$abi/libandroidx.graphics.path.so")
+                    jar.putNextEntry(ZipEntry("lib/$abi/libdirectory_sample.so"))
+                    appFile.getInputStream(entry).use { it.copyTo(jar) }
+                    jar.closeEntry()
+                }
+            }
+            if (optional) {
+                jar.putNextEntry(ZipEntry("fixture/optional"))
+                jar.closeEntry()
+            }
             ZipFile(instrumentation.context.applicationInfo.sourceDir).use { apk ->
                 apk.entries().asSequence().filter { it.name.matches(Regex("classes[0-9]*\\.dex")) }.forEach { entry ->
                     jar.putNextEntry(ZipEntry(entry.name))
@@ -43,6 +58,63 @@ class LinkedDeviceTest {
         catalog.trust(site,catalog.review(site,testArchive()))
         assertTrue(catalog.authorized(site))
         return repo
+    }
+
+    @Test fun nativeDirectoryLibrary() {
+        check(BuildConfig.DEBUG)
+        assumeTrue(android.os.Build.VERSION.SDK_INT >= 30)
+        CinemaData.initialize(app)
+        runBlocking {
+            val catalog = CinemaData.catalog
+            val raw = JSONObject().put("spider","https://example.org/native.jar")
+                .put("sites",JSONArray().put(JSONObject().put("key","native").put("name","本地库")
+                    .put("api","csp_NativeExample").put("type",3)))
+            val repo = catalog.import("https://example.org/native.json",raw.toString(),"库测试").entries.single()
+            val site = repo.sites.single()
+            try {
+                catalog.trust(site,catalog.review(site,testArchive(library=true)))
+                val row = catalog.query(site,CatalogRequest("home")).films.single()
+                assertEquals("native-test",row.id)
+            } finally { catalog.remove(repo); CinemaData.vault.flush() }
+        }
+    }
+
+    @Test fun directorySessionBoundaries() {
+        check(BuildConfig.DEBUG)
+        CinemaData.initialize(app)
+        runBlocking {
+            val catalog = CinemaData.catalog
+            val sites = JSONArray()
+            for (key in listOf("a","b")) sites.put(JSONObject().put("key",key).put("name",key)
+                .put("api","csp_Stateful").put("ext",key).put("type",3))
+            val raw = JSONObject().put("spider","https://example.org/test.jar").put("sites",sites)
+            val repo = catalog.import("https://example.org/sessions.json",raw.toString(),"目录会话").entries.single()
+            val first = repo.sites.first()
+            try {
+                catalog.trust(first,catalog.review(first,testArchive(optional=true)))
+                suspend fun home(site: Site = first, peer: Boolean = false) =
+                    catalog.query(site,CatalogRequest("home"),peer).films.single().id
+                val pid = home().substringBefore('-')
+                assertEquals("$pid-a-2",home())
+                assertEquals("$pid-b-1",home(repo.sites.last()))
+                val pages = (1..3).map { async { home() } }.awaitAll().sorted()
+                assertEquals(listOf("$pid-a-3","$pid-a-4","$pid-a-5"),pages)
+                val remote = home(peer=true)
+                assertNotEquals(pid,remote.substringBefore('-'))
+                assertTrue(remote.endsWith("-a-1"))
+                if (android.os.Build.VERSION.SDK_INT >= 29) assertEquals("$pid-a-6",home())
+                val slow = withTimeoutOrNull(700) { catalog.query(first,CatalogRequest("category","hang")) }
+                assertNull(slow)
+                assertTrue(withTimeout(6000) { home() }.endsWith("-a-1"))
+                catalog.share(first,false)
+                assertTrue(home().endsWith("-a-1"))
+                catalog.revoke(first)
+                assertTrue(runCatching { home() }.exceptionOrNull() is UserProblem)
+            } finally {
+                catalog.remove(repo)
+                CinemaData.vault.flush()
+            }
+        }
     }
 
     @Test fun isolatedCatalogAndScope() {
@@ -75,6 +147,7 @@ class LinkedDeviceTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("windows") == "1")
         check(BuildConfig.DEBUG && app.packageName.endsWith(".debug"))
         val invite = File(app.filesDir,"invite.tmp")
+        val usb = InstrumentationRegistry.getArguments().getString("cable")=="1"
         val radio = InstrumentationRegistry.getArguments().getString("radioAddress").orEmpty()
         val invitation = try {
             val raw = invite.readText().trim()
@@ -84,6 +157,7 @@ class LinkedDeviceTest {
                 Invitation.parse(raw.replace("host=10.0.2.2","host=") + "&bt=1").withRadio(radio, true)
             }
         } finally { invite.delete() }
+        if (usb) check(invitation.peer.path==LinkPath.USB && invitation.peer.host.isEmpty() && !invitation.offersRadio)
         CinemaData.initialize(app)
         val store = CinemaData.vault
         val catalog = CinemaData.catalog
@@ -129,9 +203,14 @@ class LinkedDeviceTest {
                     withTimeout(100000) {
                         while (connections.get() < 2 || !LinkService.syncStatus.value.contains("本机更新")) delay(100)
                     }
+                    if (usb) {
+                        assertEquals(listOf(LinkPath.USB),Peer.read(store.json("link.peer"))?.routes())
+                        assertEquals(0,wireless.get())
+                        assertTrue(LinkService.status.value.contains("数据线"))
+                    }
                     if (radio.isNotEmpty()) {
                         assertTrue(wireless.get() >= 2)
-                        assertEquals(listOf(true), Peer.read(store.json("link.peer"))?.routes())
+                        assertEquals(listOf(LinkPath.RADIO), Peer.read(store.json("link.peer"))?.routes())
                     }
                     assertEquals("summerNight",store.string("theme"))
                     assertTrue(store.flag("motion"))

@@ -18,9 +18,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineBreak
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.flow.drop
 
 @Composable private fun Shortcut(label: String, icon: ImageVector, modifier: Modifier, action: () -> Unit) {
@@ -31,9 +34,36 @@ import kotlinx.coroutines.flow.drop
     }
 }
 
+@Composable private fun StatusPill(
+    label: String,
+    icon: ImageVector,
+    active: Boolean,
+    dot: Color? = null,
+    onClick: () -> Unit
+) {
+    Row(
+        Modifier.heightIn(min = 34.dp).focusRing(glassPill, Optic.Cinema).clip(glassPill)
+            .glass(glassPill, Optic.Cinema, if (active) Color(0xb0122a38) else Color(0x780c1722))
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        if (dot != null) Box(Modifier.size(7.dp).background(dot, CircleShape))
+        else Icon(icon, null, Modifier.size(15.dp), tint = if (active) Color(0xff72e4ff) else pearl.copy(.78f))
+        Text(label, style = typography.labelMedium, color = pearl.copy(if (active) .96f else .84f),
+            maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
 @Composable internal fun ScreeningRoom(model: CinemaModel, insetCard: Boolean = false, openSearch: () -> Unit) {
     val revision by model.store.revision.collectAsState()
+    val linkStatus by LinkService.status.collectAsState()
     val counts = remember(revision) { model.store.array("history").length() to model.store.array("favorites").length() }
+    val cloudCount = remember(revision) { Account.read(model.store).count { acc -> !acc.type.server } }
+    val biliSigned = remember(revision) { BiliClient.profile(model.store) != null }
+    val downloadCount = remember(revision) { model.store.json("downloads").length() }
+    val linkConnected = linkStatus.startsWith("已连接")
     val narrow = LocalDensity.current.fontScale > 1.21f || LocalLayout.current.width < 332.dp
     val privacy = remember(revision) { model.store.flag("private") }
     Box(Modifier.fillMaxWidth().background(ink)) {
@@ -53,12 +83,41 @@ import kotlinx.coroutines.flow.drop
                 }
                 LensButton(Icons.Outlined.Search,"查找设置",action = openSearch)
             }
-            Spacer(Modifier.height(30.dp))
+            Spacer(Modifier.height(24.dp))
             Text("我的放映室",style = typography.headlineLarge,color = pearl,fontWeight = FontWeight.Bold)
             Spacer(Modifier.height(6.dp))
-            Text(if(privacy) "无痕观看中" else "看过 ${counts.first} 部   ·   收藏 ${counts.second} 部",
+            Text(if(privacy) "无痕观看中 · 暂停记录进度与历史" else "看过 ${counts.first} 部   ·   收藏 ${counts.second} 部",
                 color = pearl.copy(.88f),style = typography.bodyMedium)
-            Spacer(Modifier.height(24.dp))
+            Spacer(Modifier.height(14.dp))
+            Row(
+                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatusPill(
+                    label = if (linkConnected) "电脑已联动" else "电脑联动",
+                    icon = Icons.Outlined.Devices,
+                    active = linkConnected,
+                    dot = if (linkConnected) Color(0xff71eaba) else null
+                ) { model.go(Screen.Link) }
+                StatusPill(
+                    label = if (cloudCount > 0) "云盘 $cloudCount 个" else "连接云盘",
+                    icon = Icons.Outlined.CloudDone,
+                    active = cloudCount > 0
+                ) { model.go(Screen.Cloud) }
+                StatusPill(
+                    label = if (biliSigned) "B 站已登录" else "B 站",
+                    icon = Icons.Outlined.SmartDisplay,
+                    active = biliSigned
+                ) { model.go(Screen.Bili) }
+                if (downloadCount > 0) {
+                    StatusPill(
+                        label = "离线 $downloadCount 项",
+                        icon = Icons.Outlined.DownloadDone,
+                        active = true
+                    ) { model.go(Screen.Downloads) }
+                }
+            }
+            Spacer(Modifier.height(16.dp))
             Row(Modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Cinema,Color(0x970d151f))
                 .padding(vertical = 5.dp),verticalAlignment = Alignment.CenterVertically) {
                 Shortcut(if (narrow) "历史" else "观看记录",Icons.Outlined.History,Modifier.weight(1f)) { model.libraryTab = 0; model.go(Screen.Library) }
@@ -68,6 +127,25 @@ import kotlinx.coroutines.flow.drop
             }
         }
         if (!insetCard) StageEdge(Modifier.align(Alignment.BottomCenter))
+    }
+}
+
+/** The panel can be much narrower than the window on tablets or in a split pane. */
+@Composable internal fun SettingSummary(
+    caption: String, value: String, stacked: Boolean, modifier: Modifier = Modifier
+) {
+    FlowRow(
+        modifier,
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalArrangement = Arrangement.spacedBy(3.dp),
+        maxItemsInEachRow = if (stacked) 1 else 2
+    ) {
+        Text(caption, Modifier.align(Alignment.CenterVertically)
+            .padding(end = if (stacked || value.isBlank()) 0.dp else 11.dp),
+            style = typography.titleMedium.copy(lineBreak = LineBreak.Heading))
+        if (value.isNotBlank()) Text(value, Modifier.align(Alignment.CenterVertically),
+            style = (if (stacked) typography.bodySmall else typography.labelMedium).copy(lineBreak = LineBreak.Heading),
+            color = palette.onSurfaceVariant)
     }
 }
 
@@ -85,10 +163,11 @@ import kotlinx.coroutines.flow.drop
             "classicLight" -> "经典浅色"; "classicDark" -> "经典深色"
             "summerLight" -> "晴夏"; "summerNight" -> "夏夜"; else -> "跟随系统"
         }
-        Screen.Sources,Screen.About -> item.note
+        Screen.Sources,Screen.About,Screen.Link -> item.note
         Screen.Data -> "备份与诊断"
         Screen.Ai -> "转写与翻译"
         Screen.Cast -> "发送与接收"
+        Screen.SystemAdapt -> "权限、超级岛与小部件"
         else -> ""
     }
     val tint = when(index % 4) { 0 -> palette.tertiary; 1 -> palette.secondary; 2 -> LocalPositive.current
@@ -100,13 +179,7 @@ import kotlinx.coroutines.flow.drop
         Box(Modifier.size(36.dp).glass(controlRadius,Optic.Control,tint.copy(.11f)),contentAlignment = Alignment.Center) {
             Icon(item.icon,null,Modifier.size(21.dp),tint = tint)
         }
-        Column(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(3.dp)) {
-            Text(caption,style = typography.titleMedium)
-            if (large && (value.isNotBlank() || link)) Text(if (link) item.note else value,style = typography.bodySmall,
-                color = palette.onSurfaceVariant,maxLines = 2,overflow = TextOverflow.Ellipsis)
-        }
-        if (!large && value.isNotBlank()) Text(value,Modifier.widthIn(max = 132.dp),style = typography.labelMedium,
-            color = palette.onSurfaceVariant,maxLines = 1,overflow = TextOverflow.Ellipsis)
+        SettingSummary(caption, value, large, Modifier.weight(1f))
         if (link && item.note.startsWith("已连接")) Box(Modifier.size(8.dp).background(LocalPositive.current,CircleShape))
         Icon(Icons.Outlined.ChevronRight,null,Modifier.size(19.dp),tint = palette.onSurfaceVariant)
     }
@@ -115,7 +188,7 @@ import kotlinx.coroutines.flow.drop
 @Composable internal fun PhoneMine(model: CinemaModel,preferences: List<Preference>) {
     val groups = remember { listOf(
         "观影设置" to listOf(Screen.PlayerSettings,Screen.Settings,Screen.Caption,Screen.Ai),
-        "片源与设备" to listOf(Screen.Sources,Screen.Link,Screen.Cast),
+        "片源与设备" to listOf(Screen.Sources,Screen.Link,Screen.Cast,Screen.SystemAdapt),
         "我的服务" to listOf(Screen.Server,Screen.Cloud,Screen.Bili,Screen.Data,Screen.About)
     ) }
     val list = rememberLazyListState()

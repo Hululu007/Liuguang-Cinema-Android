@@ -15,66 +15,122 @@ import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.*
 import kotlinx.coroutines.*
+import org.json.JSONObject
+
+internal val SUBTITLE_TARGETS = listOf(
+    "中文" to "Chinese", "英语" to "English", "日语" to "Japanese", "韩语" to "Korean",
+    "法语" to "French", "德语" to "German", "西班牙语" to "Spanish", "俄语" to "Russian")
 
 @Composable fun CaptionSettings(model: CinemaModel, screen: Screen) {
-    val store = model.store
     if (screen == Screen.Ai) { Intelligence(model); return }
-    var words by remember { mutableStateOf(store.string("blocked")) }
-    var patterns by remember { mutableStateOf(store.string("regex")) }
-    var warning by remember { mutableStateOf("") }
     FormPage(model, screen.title) {
+        Section("弹幕")
+        Panel { SavedToggle(model, "danmaku", "默认显示弹幕", "播放中也可用 D 键切换", true) }
+        DanmakuControls(model)
+        Section("在线账号")
+        CommentAccount(model)
         Section("字幕")
         SavedChoice(model, "subSize", "外部字幕字号", listOf("14","16","19","22","26","30"), initial = "19")
         Panel { Entry("智能字幕", "实时转写、生成字幕、翻译与导出", Icons.Outlined.Translate) { model.go(Screen.Ai) } }
-        Section("在线匹配")
-        CommentAccount(model)
-        Section("弹幕")
-        Panel {
-            SavedToggle(model, "danmaku", "默认显示弹幕", "可在播放器内单独切换", true)
-            SavedToggle(model, "filter", "基础屏蔽", "过滤整条招揽信息，不替换普通句子", true)
-        }
-        SavedChoice(model, "danmakuSize", "弹幕字号", listOf("14","16","18","21","24","28"), initial = "18")
-        SavedChoice(model, "danmakuAlpha", "不透明度", listOf("40%","60%","80%","88%","100%"), listOf("102","153","204","224","255"),"224")
-        Field("普通屏蔽词 · 换行或逗号分隔", words, lines = 3) { words = it }
-        Field("正则表达式 · 每行一条", patterns, lines = 3) { patterns = it; warning = "" }
-        Text("使用 RE2 语法，最多 64 条。已打开的播放页请重新载入弹幕。", style = typography.bodySmall)
-        if (warning.isNotBlank()) Text(warning, color = palette.error)
-        Action("保存屏蔽规则", Icons.Outlined.Check, true) {
-            val rules = patterns.lines().map(String::trim).filter(String::isNotBlank)
-            val bad = rules.indexOfFirst { runCatching { com.google.re2j.Pattern.compile(it) }.isFailure }
-            when {
-                rules.size > 64 -> warning = "最多保存 64 条规则"
-                bad >= 0 -> warning = "第 ${bad+1} 条正则表达式有误"
-                else -> { store.put("blocked", words); store.put("regex", rules.joinToString("\n")); model.alert("屏蔽规则已保存") }
-            }
-        }
     }
 }
 
 @Composable private fun CommentAccount(model: CinemaModel) {
     val context = LocalContext.current
     val store = model.store
-    var enabled by remember { mutableStateOf(store.string(CommentCatalog.KEY).isNotEmpty()) }
+    val scope = rememberCoroutineScope()
+    var enabled by remember { mutableStateOf(store.string(CommentCatalog.KEY).isNotEmpty() || store.string(CommentCatalog.RELAY_KEY).isNotEmpty()) }
     var edit by remember { mutableStateOf(false) }
     var app by remember { mutableStateOf("") }
     var secret by remember { mutableStateOf("") }
-    Panel {
-        Entry("弹弹play", if (enabled) "已配置 · 仅保存在此设备" else "可选 · 使用你获准使用的开放接口凭据",Icons.Outlined.Key) { edit = true }
+    var relay by remember { mutableStateOf("") }
+    var status by remember { mutableStateOf("") }
+    var testing by remember { mutableStateOf<Job?>(null) }
+    fun savedConfig() = runCatching { JSONObject(store.string(CommentCatalog.KEY)) }.getOrNull()
+    fun savedRelay() = store.string(CommentCatalog.RELAY_KEY).ifBlank { savedConfig()?.text("relay").orEmpty() }
+    fun closeForm() {
+        app = ""; secret = ""; status = ""; edit = false
     }
-    if (edit) Form("弹弹play 开放弹幕网络", { secret = ""; app = ""; edit = false }) {
+    Panel {
+        Entry("弹弹play",
+            when {
+                savedRelay().isNotBlank() -> "已配置自定义签名中继 · 仅保存在此设备"
+                enabled -> "已配置官方凭据 · 仅保存在此设备"
+                else -> "默认签名中继已就绪 · 可选填官方凭据或自定义中继"
+            },Icons.Outlined.Key) { relay = savedRelay(); edit = true }
+        Entry("测试弹弹play 连接","通过当前凭据或签名中继实际请求一次并显示延迟",Icons.Outlined.NetworkCheck) {
+            if (testing != null) return@Entry
+            val config = store.string(CommentCatalog.KEY)
+            val relayValue = savedRelay()
+            testing = scope.launch {
+                status = "正在测试连接…"
+                try {
+                    val result = CommentCatalog(credentials = { config }, relay = { relayValue }).testConnection()
+                    status = result.message + if (result.target.isNotBlank()) " · ${result.target}" else ""
+                } finally { if (isActive) testing = null }
+            }
+        }
+        if (status.isNotEmpty()) Text(status,style=typography.bodySmall,color=palette.onSurfaceVariant)
+    }
+    if (edit) Form("弹弹play 开放弹幕网络", { closeForm() }) {
         Text("不配置也可使用其他来源。凭据只供本机签名，不会随片库同步或备份。")
         TextButton({ launchBrowser(context,model,"https://doc.dandanplay.com/open/") }) { Text("查看官方说明") }
+        Text("默认签名中继：${CommentCatalog.DEFAULT_RELAY}。可填写多个 HTTPS 地址，用逗号分隔自动故障转移。",style=typography.bodySmall)
         Field("AppId",app,limit = 128,paste = true) { app = it.trim() }
         Field("AppSecret",secret,secret = true,limit = 512,paste = true) { secret = it.trim() }
+        Field("签名中继地址（逗号分隔）",relay,limit = 1024,paste = true) { relay = it.trim() }
+        if (status.isNotEmpty()) Text(status,style=typography.bodySmall,color=palette.onSurfaceVariant)
         Buttons {
-            Action("保存",Icons.Outlined.Check,true,CommentCatalog.validAccount(app,secret)) {
-                store.put(CommentCatalog.KEY,org.json.JSONObject().put("app",app).put("secret",secret).toString())
-                app = ""; secret = ""; enabled = true; edit = false
+            Action("保存",Icons.Outlined.Check,true,testing == null) {
+                val existing = savedConfig()
+                val nextApp = app.trim().ifEmpty { existing?.text("app").orEmpty() }
+                val nextSecret = secret.trim().ifEmpty { existing?.text("secret").orEmpty() }
+                val nextRelay = if (relay.trim().isEmpty()) "" else CommentCatalog.parseRelays(relay.trim(), strict = true).joinToString(",")
+                when {
+                    relay.trim().isNotEmpty() && nextRelay.isEmpty() -> {
+                        status = "请输入有效的公网 HTTPS 中继地址，多个地址用逗号分隔"; return@Action
+                    }
+                    (nextApp.isNotEmpty() || nextSecret.isNotEmpty()) && !CommentCatalog.validAccount(nextApp, nextSecret) -> {
+                        status = "请同时填写有效的 AppId 和 AppSecret"; return@Action
+                    }
+                }
+                if (nextApp.isEmpty() && nextSecret.isEmpty() && nextRelay.isEmpty()) {
+                    store.put(CommentCatalog.KEY, null)
+                    store.put(CommentCatalog.RELAY_KEY, null)
+                    enabled = false
+                } else {
+                    val config = JSONObject().put("app", nextApp).put("secret", nextSecret).put("relay", nextRelay)
+                    store.put(CommentCatalog.KEY, config.toString())
+                    store.put(CommentCatalog.RELAY_KEY, nextRelay)
+                    enabled = true
+                }
+                app = ""; secret = ""; status = "已加密保存弹弹play设置"; edit = false
+            }
+            Action("测试连接",Icons.Outlined.NetworkCheck,enabled = testing == null) {
+                if (testing != null) return@Action
+                val config = store.string(CommentCatalog.KEY)
+                val relayValue = relay.trim()
+                testing = scope.launch {
+                    status = "正在测试连接…"
+                    try {
+                        val result = CommentCatalog(credentials = { config }, relay = { relayValue }).testConnection()
+                        status = result.message + if (result.target.isNotBlank()) " · ${result.target}" else ""
+                    } finally { if (isActive) testing = null }
+                }
             }
             if (enabled) TextButton({
-                store.put(CommentCatalog.KEY,null)
-                app = ""; secret = ""; enabled = false; edit = false
+                val keepRelay = savedRelay()
+                if (keepRelay.isBlank()) store.put(CommentCatalog.KEY, null)
+                else store.put(CommentCatalog.KEY, JSONObject().put("app","").put("secret","").put("relay",keepRelay).toString())
+                if (keepRelay.isBlank()) store.put(CommentCatalog.RELAY_KEY, null) else store.put(CommentCatalog.RELAY_KEY, keepRelay)
+                app = ""; secret = ""; enabled = keepRelay.isNotBlank(); status = "已移除官方凭据"; edit = false
             }) { Text("移除凭据") }
+            TextButton({
+                store.put(CommentCatalog.KEY,null)
+                store.put(CommentCatalog.RELAY_KEY,null)
+                app = ""; secret = ""; relay = ""; enabled = false; status = "已恢复默认弹弹play设置"
+                edit = false
+            }) { Text("恢复默认") }
         }
     }
 }
@@ -138,8 +194,8 @@ import kotlinx.coroutines.*
         SavedChoice(model, "ai.asr","语音识别",listOf("Qwen3 ASR","Paraformer V2"),listOf("qwen3-asr-flash-filetrans","paraformer-v2"))
         SavedChoice(model, "ai.source","音频语言",listOf("自动","中文","英文","日文","韩文"),listOf("auto","zh","en","ja","ko"))
         SavedChoice(model, "ai.mt","翻译模型",listOf("Qwen MT Flash","Qwen MT Plus"),listOf("qwen-mt-flash","qwen-mt-plus"))
-        SavedChoice(model, "ai.target","翻译目标",listOf("中文","英语","日语","韩语","法语","西班牙语"),
-            listOf("Chinese","English","Japanese","Korean","French","Spanish"))
+        SavedChoice(model, "ai.target","翻译目标",SUBTITLE_TARGETS.map { it.first },
+            SUBTITLE_TARGETS.map { it.second }, "Chinese")
         Panel {
             SavedToggle(model, "ai.dual","双语字幕","保留翻译前的原文",true)
             SavedToggle(model, "ai.liveMt","实时字幕翻译","完整句子才提交翻译，产生额外费用")

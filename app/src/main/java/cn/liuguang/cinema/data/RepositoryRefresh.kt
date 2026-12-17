@@ -27,7 +27,7 @@ object RepositoryRefresh {
             if (repo.origin.startsWith("https:",true) && !second.startsWith("https:",true))
                 throw UserProblem("主地址为 HTTPS，请使用 HTTPS 备用地址")
             if (second == repo.origin) throw UserProblem("备用地址与主地址相同")
-            if (repo.fromPeer && !Net.isPublicWeb(second)) throw UserProblem("同步仓库只能使用公开的备用地址")
+            if (repo.publicOrigin && !Net.isPublicWeb(second)) throw UserProblem("此仓库只能使用公开的备用地址")
         }
         return repo.copy(name = name,backup = second,automatic = automatic && repo.origin.web())
     }
@@ -38,11 +38,12 @@ object RepositoryRefresh {
         for ((index, target) in targets.withIndex()) {
             currentCoroutineContext().ensureActive()
             try {
-                val response = Net.read(target,publicOnly = previous.fromPeer,timeoutSeconds = if (targets.size == 2) 12 else 20)
-                val doc = RepositoryInput.document(response.catalogText(),response.url)
+                val response = RepositoryTransport.fetch(target,publicOnly = previous.publicOrigin,timeoutSeconds = if (targets.size == 2) 12 else 20)
+                val doc = RepositoryInput.document(RepositoryTransport.content(response),response.url)
                 val fresh = CatalogCodec.repository(previous.origin,previous.name,doc,previous.fromPeer,response.url)
                 if (fresh.sites.isEmpty() && fresh.lives.isEmpty()) throw UserProblem("没有有效站点，已保留上次的仓库")
-                return fresh.copy(backup = previous.backup,automatic = previous.automatic,usingBackup = index > 0)
+                return fresh.copy(backup = previous.backup,automatic = previous.automatic,
+                    usingBackup = index > 0,nested = previous.nested)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
                 if (index == targets.lastIndex) {

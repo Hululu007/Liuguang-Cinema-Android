@@ -24,6 +24,8 @@ import kotlinx.coroutines.withContext
     val repos by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
     var input by remember { mutableStateOf("") }
+    val addresses = remember(input) { RepositoryInput.addresses(input) }
+    var confirmBatch by remember { mutableStateOf<List<String>?>(null) }
     var editing by remember { mutableStateOf<Repository?>(null) }
     var metered by remember { mutableStateOf(model.store.flag("repo.metered")) }
     var remove by remember { mutableStateOf<Repository?>(null) }
@@ -35,10 +37,32 @@ import kotlinx.coroutines.withContext
     val local = rememberLauncherForActivityResult(ReadDocument()) { uri ->
         if (uri != null) model.work {
             val raw = withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.use { RepositoryInput.text(it.bounded(RepositoryInput.LIMIT)) }
+                context.contentResolver.openInputStream(uri)?.use { RepositoryTransport.content(it.bounded(RepositoryInput.LIMIT)) }
                     ?: throw UserProblem("无法读取配置文件")
             }
-            model.importSource("file:" + raw.sha256(), raw, "本地仓库")
+            val links = RepositoryInput.addresses(raw)
+            if (links.isNotEmpty()) {
+                input = if (links.size > RepositoryInput.ADDRESS_LIMIT) raw else links.joinToString("\n")
+                model.alert("已填入文件中的链接，请核对后点导入")
+            } else model.importSource("file:" + raw.sha256(), raw, "本地仓库")
+        }
+    }
+    confirmBatch?.let { links ->
+        Form("确认这 ${links.size} 个仓库地址", { confirmBatch = null }) {
+            Text("按列表顺序保存。已有仓库会更新内容，保留原来的名称和设置。",color=palette.onSurfaceVariant)
+            links.forEachIndexed { i,url ->
+                val host = runCatching { java.net.URI(url).rawAuthority }.getOrNull() ?: url.label()
+                Text("${i+1}  $host",style=typography.bodyLarge)
+            }
+            Buttons {
+                Action("取消") { confirmBatch = null }
+                Action("确认导入",Icons.Outlined.Check,primary=true,enabled=!model.busy) {
+                    if (confirmBatch === links && addresses == links) {
+                        confirmBatch = null
+                        model.importAddresses(links)
+                    }
+                }
+            }
         }
     }
     val binary = rememberLauncherForActivityResult(ReadDocument()) { uri ->
@@ -67,15 +91,25 @@ import kotlinx.coroutines.withContext
                             if (input.isEmpty()) PasteButton(262144) { input = it }
                             else Tool(Icons.Outlined.Close, "清除") { input = "" }
                         })
-                    val access = !LocalNetwork.address(input) || localAccess("从家庭服务器读取仓库需要本地网络权限。")
+                    val multiple = addresses.size > 1
+                    val overflow = addresses.size > RepositoryInput.ADDRESS_LIMIT
+                    val access = !addresses.any(LocalNetwork::address) || localAccess("从家庭服务器读取仓库需要本地网络权限。")
+                    if (overflow) Text("一次最多导入 ${RepositoryInput.ADDRESS_LIMIT} 个地址，请分批导入",color=palette.error)
+                    else if (multiple) Text("已识别 ${addresses.size} 个地址，重复链接已合并",color=palette.secondary,style=typography.bodySmall)
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                        Action("导入", Icons.Outlined.Add, true, access && !model.busy && input.isNotBlank(), Modifier.weight(1f)) {
-                            val text = input.trim()
-                            if (text.web()) model.importSource(text) else model.importSource("file:" + text.sha256(), text, "粘贴的仓库")
+                        Action(if (multiple) "批量导入" else "导入", Icons.Outlined.Add, true,
+                            access && !overflow && !model.busy && input.isNotBlank(), Modifier.weight(1f)) {
+                            val text = input.trim().trim('\uFEFF','\u200B').trim()
+                            when {
+                                multiple -> confirmBatch = addresses
+                                addresses.size == 1 -> model.importSource(addresses.single())
+                                text.web() -> model.alert("仓库地址过长，请检查后再试")
+                                else -> model.importSource("file:" + text.sha256(), text, "粘贴的仓库")
+                            }
                         }
                         Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
                     }
-                    Text("请只导入你有权使用的来源。仓库中的目录代码需单独核对后才能运行。", color = palette.onSurfaceVariant, style = typography.bodySmall)
+                    Text("可一次粘贴多条链接，每行一条。请只导入有权使用的来源，目录代码需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
                     if (model.busy || preparing) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (model.busy) TextButton({ model.cancelImport() }) { Text("取消") }
                 }

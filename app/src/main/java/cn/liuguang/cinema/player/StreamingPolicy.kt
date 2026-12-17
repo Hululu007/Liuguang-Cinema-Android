@@ -13,7 +13,7 @@ import androidx.media3.database.StandaloneDatabaseProvider
 import androidx.media3.datasource.*
 import androidx.media3.datasource.cache.*
 import androidx.media3.exoplayer.DefaultLoadControl
-import androidx.media3.exoplayer.trackselection.AdaptiveTrackSelection
+import androidx.media3.exoplayer.LoadControl
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
 import androidx.media3.exoplayer.upstream.*
 import cn.liuguang.cinema.data.*
@@ -26,7 +26,8 @@ data class PlaybackOptions(
     val engine: String = "exo", val decoder: String = "hardware", val rendering: String = "surface",
     val ratio: Int = 0, val background: String = "pause", val mix: Boolean = false, val tunnel: Boolean = false,
     val aac: Boolean = false, val multiplier: Int = 2, val weakNetwork: Boolean = false, val agent: String = "",
-    val routes: String = "auto", val preload: Boolean = true, val adaptive: Boolean = true, val color: String = "auto"
+    val routes: String = "auto", val preload: Boolean = true, val adaptive: Boolean = true, val color: String = "auto",
+    val clarity: Boolean = false, val restoreColor: Boolean = false
 ) {
     val surface get() = rendering == "surface" || color == "hdr" || tunnel && decoder != "soft" && engine == "exo"
     companion object {
@@ -35,23 +36,37 @@ data class PlaybackOptions(
             store.string("backgroundMode","pip"),store.flag("mix"),store.flag("tunnel"),store.flag("aac"),
             store.string("buffer").toIntOrNull()?.coerceIn(1,4) ?: 2,store.flag("weak"),
             store.string("ua").takeIf { it.length <= 300 && it.all { c -> c.code in 32..126 } }.orEmpty(),
-            store.string("routes","auto"),store.flag("preload", true),store.flag("adaptive",true),store.string("color","auto"))
+            store.string("routes","auto"),store.flag("preload", true),store.flag("adaptive",true),store.string("color","auto"),store.flag("clarity"),store.flag("restoreColor"))
     }
 }
 data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: Int,
-                      val bytes: Int, val fraction: Float, val back: Int) {
-    fun loadControl() = DefaultLoadControl.Builder()
-        .setBufferDurationsMsForStreaming(min, max, start, resume)
-        .setBufferDurationsMsForLocalPlayback(2500, 16000, 180, 380)
-        .setTargetBufferBytes(bytes).setPrioritizeTimeOverSizeThresholds(false)
-        .setBackBuffer(back,false).build()
+                      val bytes: Int, val fraction: Float, val back: Int, val ceiling: Int = bytes,
+                      val live: Boolean = false) {
+    val weak get() = fraction < .7f
+    // The bundled IJK AVOptions reject values outside 100–5000 ms and 15 MiB.
+    // Its high-water marks wake the reader and are not EXO's target buffer time.
+    data class NativeQueue(val bytes: Int, val first: Int, val next: Int, val last: Int)
+    fun ijkQueue(factor: Int): NativeQueue {
+        val step = factor.coerceIn(1,4) - 1
+        val first = start.coerceIn(100,5000)
+        val next = (minOf(resume,4100) + step * 170).coerceIn(first,5000)
+        val last = (next + if (live) 600 + step * 110 else 980 + step * 190).coerceAtMost(5000)
+        return NativeQueue(bytes.coerceAtMost(15 * 1024 * 1024),first,next,last)
+    }
+    fun loadControl(): LoadControl {
+        val base = DefaultLoadControl.Builder()
+            .setBufferDurationsMsForStreaming(min, max, start, resume)
+            .setBufferDurationsMsForLocalPlayback(2500, 16000, 180, 380)
+            .setTargetBufferBytes(ceiling).setPrioritizeTimeOverSizeThresholds(false)
+            .setBackBuffer(back,false).build()
+        return if (live || ceiling == bytes) base else StreamLoadControl(this,base)
+    }
     fun selector(context: Context, options: PlaybackOptions): DefaultTrackSelector {
-        val adaptive = AdaptiveTrackSelection.Factory(if (fraction < .7f) 14000 else 9800,
-            if (fraction < .7f) 20000 else 24500, if (fraction < .7f) 18500 else 25000, fraction)
-        val selector = DefaultTrackSelector(context, adaptive)
+        val selector = DefaultTrackSelector(context, AdaptiveVideo.Factory(this))
         val builder = selector.buildUponParameters().setTunnelingEnabled(options.tunnel && options.decoder != "soft" && options.surface)
-            .setAllowVideoMixedMimeTypeAdaptiveness(true)
-            .setAllowVideoNonSeamlessAdaptiveness(true)
+            // Keep adaptive steps on a compatible decoder. A manual choice can still switch codecs.
+            .setAllowVideoMixedMimeTypeAdaptiveness(false)
+            .setAllowVideoNonSeamlessAdaptiveness(false)
             .setAllowVideoMixedDecoderSupportAdaptiveness(false)
             .setAllowAudioMixedMimeTypeAdaptiveness(true)
             .setForceHighestSupportedBitrate(!options.adaptive)
@@ -64,12 +79,15 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
             val multiple = factor.coerceIn(1,4)
             val limit = (heap / (if (lowRam) 7 else 4)).coerceIn(8,96)
             val bytes = minOf(limit, (if (live) 8 else 22) * multiple) * 1024 * 1024
+            // With a 60 Mbps source even six seconds of compressed history can exhaust
+            // the old 44 MiB budget. Keep memory forward-only and replay from WarmCache.
+            val ceiling = if (live || lowRam) bytes else minOf(limit,44 * multiple) * 1024 * 1024
             val max = if (live) 9000 * multiple else (if (weak) 43000 else 29000) * multiple
             val min = minOf(max, (if (live) 3500 else if (weak) 21000 else 12000) * multiple)
             return BufferPlan(min,max,
                 if (live) { if (weak) 1700 else 720 } else if (weak) 2450 else 1000,
                 if (live) { if (weak) 3100 else 1650 } else if (weak) 6500 else 2950,
-                bytes,if (weak) .57f else .76f,if (live || lowRam) 0 else minOf(12000,multiple * 3000))
+                bytes,if (weak) .57f else .76f,0,ceiling,live)
         }
         fun choose(context: Context, options: PlaybackOptions, live: Boolean): BufferPlan {
             val ram = context.getSystemService(ActivityManager::class.java)
@@ -98,7 +116,8 @@ object WarmCache {
     private lateinit var cache: SimpleCache
     private val process = UUID.randomUUID().toString()
     private val extensions = Regex("""(?i)\.(mp4|mkv|webm|mov|mp3|m4a|flac|ogg|aac|wav|m4v)$""")
-    fun eligible(item: Playback) = !item.live && item.cacheId.isBlank() && item.episode.url.web() &&
+    fun eligible(item: Playback) = !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
+        !item.film.site.startsWith("server:") && !item.episode.url.contains('@') &&
         item.headers.isEmpty() && !item.film.site.startsWith("ephemeral:") && !item.episode.url.contains('?') &&
         !item.episode.url.contains('#') && extensions.containsMatchIn(item.episode.url)
     @Synchronized private fun disk(context: Context): SimpleCache {
@@ -121,23 +140,41 @@ object WarmCache {
     }
     fun source(context: Context, play: Playback, userAgent: String): CacheDataSource.Factory =
         CacheDataSource.Factory().setCache(disk(context))
-            .setCacheKeyFactory { spec -> (process + play.film.site + spec.uri + userAgent).sha256() }
+            .setCacheKeyFactory { spec ->
+                listOf(process,play.film.site,play.publicOnly.toString(),spec.uri.toString(),userAgent)
+                    .joinToString("\u0000").sha256()
+            }
             .setUpstreamDataSourceFactory(MediaNetwork.source(play,userAgent))
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
-    suspend fun preload(context: Context, play: Playback, options: PlaybackOptions) = withContext(Dispatchers.IO) {
+    internal fun unmetered(context: Context): Boolean {
         val network = context.getSystemService(ConnectivityManager::class.java)
         val caps = network.getNetworkCapabilities(network.activeNetwork)
-        if (!eligible(play) || !options.preload || network.isActiveNetworkMetered ||
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) != true ||
-            context.cacheDir.usableSpace < 512L * 1024 * 1024) return@withContext false
+        return !network.isActiveNetworkMetered &&
+            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+    }
+    suspend fun preload(context: Context, play: Playback, options: PlaybackOptions, bytes: Long) = withContext(Dispatchers.IO) {
+        if (!eligible(play) || !options.preload || options.weakNetwork || bytes !in 1..8L * 1024 * 1024 ||
+            !unmetered(context) || context.cacheDir.usableSpace < 512L * 1024 * 1024) return@withContext false
         val data = source(context,play,options.agent).createDataSource()
         val spec = DataSpec.Builder().setUri(play.episode.url.toUri()).setPosition(0)
-            .setLength(1024L * 1024 * options.multiplier.coerceAtMost(3)).build()
-        val writer = CacheWriter(data,spec,null,null)
-        val stop = launch(start = CoroutineStart.UNDISPATCHED) {
-            try { awaitCancellation() } finally { writer.cancel() }
+            .setLength(bytes).build()
+        val owner = currentCoroutineContext()
+        // CacheWriter can retry a rejected bounded range as an open-ended request.
+        // A speculative read must never turn into an entire multi-gigabyte episode.
+        runInterruptible {
+            val block = ByteArray(64*1024)
+            var left = bytes
+            try {
+                data.open(spec)
+                while (left > 0) {
+                    owner.ensureActive()
+                    val read = data.read(block,0,minOf(left,block.size.toLong()).toInt())
+                    if (read == C.RESULT_END_OF_INPUT) break
+                    if (read <= 0) return@runInterruptible false
+                    left -= read
+                }
+                left < bytes
+            } finally { data.close() }
         }
-        try { runInterruptible { writer.cache() }; true }
-        finally { stop.cancel() }
     }
 }

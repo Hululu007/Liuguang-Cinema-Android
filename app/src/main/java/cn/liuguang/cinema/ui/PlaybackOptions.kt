@@ -3,11 +3,15 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.animation.*
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -63,6 +67,11 @@ import kotlinx.coroutines.*
             val corners = if (wide) RoundedCornerShape(topStart = 26.dp,bottomStart = 26.dp)
                           else RoundedCornerShape(topStart = 26.dp,topEnd = 26.dp)
             val progress = remember { mutableFloatStateOf(0f) }
+            val rebound = remember { Animatable(0f) }
+            var settling by remember { mutableStateOf(false) }
+            LaunchedEffect(menu,wide) {
+                if (menu != null) { rebound.stop(); settling=false; progress.floatValue=0f }
+            }
             val threshold = with(LocalDensity.current) { 54.dp.toPx() }
             val visible = menu ?: last
             val offset = if (wide) Orientation.Horizontal else Orientation.Vertical
@@ -73,15 +82,32 @@ import kotlinx.coroutines.*
                 enter = slideIn(tween(enterMs,easing = glide)) { if (layout.tv) androidx.compose.ui.unit.IntOffset(shift,0) else if (wide) androidx.compose.ui.unit.IntOffset(it.width/2,0) else androidx.compose.ui.unit.IntOffset(0,it.height/3) },
                 exit = if (layout.tv) ExitTransition.None else slideOut(tween(exitMs)) { if (wide) androidx.compose.ui.unit.IntOffset(it.width/2,0) else androidx.compose.ui.unit.IntOffset(0,it.height/3) }
             ).graphicsLayer {
-                translationX = if (wide) progress.floatValue else 0f
-                translationY = if (wide) 0f else progress.floatValue
+                val distance = if (settling) rebound.value else progress.floatValue
+                translationX = if (wide) distance else 0f
+                translationY = if (wide) 0f else distance
             }.clip(corners).glass(corners,Optic.Standard,palette.surface.copy(.96f)),shape = corners,color = Color.Transparent,contentColor = palette.onSurface) {
                 val boundary = if (layout.tv) Modifier.focusProperties { onExit = { if (state.drawer!=null) cancelFocusChange() } }
                     .focusGroup().padding(vertical=(layout.safeTv*.48f).coerceAtMost(24.dp)) else Modifier
                 Column(Modifier.then(boundary).windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal = if (layout.tv) 24.dp else 6.dp)) {
-                    val handle = Modifier.draggable(drag,offset,enabled = !layout.tv,onDragStopped = { velocity ->
-                        if (progress.floatValue >= threshold || velocity > threshold*14) state.dismissDrawer()
-                        progress.floatValue = 0f
+                    val handle = Modifier.draggable(drag,offset,enabled = !layout.tv,onDragStarted = {
+                        if (settling) {
+                            progress.floatValue = rebound.value
+                            settling = false
+                            rebound.stop()
+                        }
+                    },onDragStopped = { velocity ->
+                        if (progress.floatValue >= threshold || velocity > threshold*14) {
+                            // Preserve the drag offset for the exit, including at high velocity.
+                            state.dismissDrawer()
+                        } else if (layout.reduce) progress.floatValue = 0f
+                        else if (progress.floatValue > 0) {
+                            rebound.snapTo(progress.floatValue)
+                            settling = true
+                            rebound.animateTo(0f,spring(dampingRatio=.91f,stiffness=430f),
+                                initialVelocity=velocity.coerceIn(-threshold*6,threshold*6))
+                            progress.floatValue = 0f
+                            settling = false
+                        }
                     })
                     Column(handle, horizontalAlignment = Alignment.CenterHorizontally) {
                         if (!wide) Box(Modifier.padding(top = 9.dp,bottom = 4.dp).size(36.dp,4.dp)
@@ -102,8 +128,11 @@ import kotlinx.coroutines.*
                     }
                     if (layout.tv) key(visible) { PlaybackOptions(model,item,state,visible,launch) }
                     else AnimatedContent(visible, transitionSpec = {
-                        fadeIn(tween(if(layout.reduce) 0 else 140)) togetherWith fadeOut(tween(if(layout.reduce) 0 else 90)) using
-                            SizeTransform(clip = true) { _,_ -> tween(if(layout.reduce) 0 else 180,easing = glide) }
+                        val direction = if (targetState==Drawer.More || initialState==Drawer.Match) -1 else 1
+                        val ms = if (layout.reduce) 0 else 215
+                        (fadeIn(tween(ms*3/4,ms/5)) + slideInHorizontally(tween(ms,easing=glide)) { direction*it/9 }) togetherWith
+                            (fadeOut(tween(ms/2)) + slideOutHorizontally(tween(ms,easing=glide)) { -direction*it/14 }) using
+                            SizeTransform(clip = true) { _,_ -> tween(ms,easing = glide) }
                     }, label = "播放面板切换") { page -> PlaybackOptions(model,item,state,page,launch) }
                 }
             }
@@ -176,7 +205,7 @@ import kotlinx.coroutines.*
         if (layout.tv && menu != Drawer.More && menu != Drawer.Speed && state.drawer == menu)
             runCatching { focus.requestFocus() }
     }
-    LazyColumn(Modifier.fillMaxWidth().focusRequester(focus), contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp),
+    LazyColumn(Modifier.fillMaxWidth().testTag("playback-options").focusRequester(focus), contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         when (menu) {
             Drawer.Match -> Unit
@@ -199,6 +228,7 @@ import kotlinx.coroutines.*
                 }
             }
             Drawer.Sources -> item { PlayerSources(state,item) }
+            Drawer.External -> item { ExternalPlayers(state,item) }
             Drawer.Schedule -> item { ScheduleControls(state,item) }
             Drawer.Timing -> item { TimingControls(state,item) }
             Drawer.Clip -> item { key(item.historyKey) { ClipEditor(state,item) } }
@@ -208,6 +238,13 @@ import kotlinx.coroutines.*
             Drawer.More -> {
                 if (layout.tv) item { TvQuickChoices(state,item) }
                 item { PlaybackSwitches(model,state,item) }
+                if (!item.audio) item { PictureSwitches(model,state,item) }
+                if (ExternalPlayback.allowed(item)) item {
+                    Entry("外部播放器",if (item.episode.url.startsWith("content://")) "用其他应用打开此文件"
+                        else "用其他应用打开此媒体", Icons.AutoMirrored.Outlined.OpenInNew) {
+                        state.drawer = Drawer.External
+                    }
+                }
                 if (!layout.tv && !item.live) item { Entry("播放速度", "${state.speed}×", Icons.Outlined.Speed) { state.drawer = Drawer.Speed } }
                 if (!layout.tv) item { Entry("定时与循环",service.viewing.sleepLabel,Icons.Outlined.Bedtime) { state.drawer = Drawer.Schedule } }
                 if (!item.live && !item.audio) item {
@@ -364,20 +401,31 @@ import kotlinx.coroutines.*
             Drawer.Info -> {
                 val video = service.exo?.videoFormat
                 val audio = service.exo?.audioFormat
+                val nativeQueue = service.ijk?.let { service.plan.ijkQueue(service.options.multiplier) }
+                val rate = service.ijk?.bitrate() ?: service.bitrate.toLong()
                 val metrics = listOf(
                     "播放核心" to service.options.engine.uppercase(),
                     "解码组件" to (service.ijk?.decoder() ?: service.decoderName),
-                    "渲染方式" to if (service.options.surface) "Surface" else "Texture",
+                    "渲染方式" to if (service.videoSurface) "Surface" else "Texture",
+                    "片源信号" to video?.let { PicturePolicy.signal(it).title }.orEmpty(),
+                    "屏幕能力" to if (!item.audio) DisplayProfile.read(state.activity.window.decorView.display).label else "",
+                    "画面处理" to if (item.audio) "" else when(service.pictureRoute) {
+                        PictureRoute.CLARITY -> if (service.drewClarity) "双尺度清晰度增强" else "正在准备增强"
+                        PictureRoute.TONE_MAP -> service.conversion
+                        PictureRoute.DIRECT -> "直出 · 由解码器和系统处理"
+                    },
                     "实际隧道模式" to if (service.exo?.isTunnelingEnabled == true) "开启" else "关闭",
-                    "当前码率" to if (service.bitrate > 0) "${service.bitrate / 1000} kbps" else "",
+                    "当前码率" to if (rate > 0) "${rate / 1000} kbps" else "",
                     "带宽估计" to if (service.exo != null && item.episode.url.web()) "${service.estimate / 1000} kbps" else "",
                     "解码输出" to service.ijk?.let { "${player.videoSize.width} × ${player.videoSize.height} · ${it.fps().toInt()} fps" }.orEmpty(),
-                    "目标缓冲" to "${service.plan.min / 1000}–${service.plan.max / 1000} 秒 · ${formatBytes(service.plan.bytes.toLong())}",
+                    "目标缓冲" to if (nativeQueue != null) "${nativeQueue.next} ms 恢复 · ${formatBytes(nativeQueue.bytes.toLong())} 上限"
+                        else "${service.plan.min / 1000}–${service.plan.max / 1000} 秒 · ${formatBytes(service.targetBytes.toLong())}",
                     "再次缓冲" to "${service.stalls} 次",
                     "下一集" to if (service.prefetched) "已预存开头" else "",
                     "来源" to item.episode.url.label(), "分集" to item.title, "线路" to item.currentLine.name,
                     "时长" to if (item.live) "直播" else formatTime(state.duration),
-                    "画面" to video?.let { "${it.width} × ${it.height} · ${it.sampleMimeType}" }.orEmpty(),
+                    "画面" to video?.let { "${it.width} × ${it.height} · ${it.sampleMimeType}" +
+                        (if (it.frameRate>0) " · ${it.frameRate} fps" else "") }.orEmpty(),
                     "色彩" to video?.colorInfo?.toString().orEmpty(),
                     "音频" to audio?.let { "${it.sampleMimeType} · ${it.channelCount} 声道 · ${it.sampleRate} Hz" }.orEmpty(),
                     "缓冲" to formatTime(player.totalBufferedDuration),
@@ -418,6 +466,8 @@ import kotlinx.coroutines.*
                             items(group.length) { i ->
                                 val fmt = group.getTrackFormat(i)
                                 val title = listOfNotNull(fmt.label, fmt.language, if (fmt.height > 0) "${fmt.height}p" else null,
+                                    if (fmt.frameRate >= 48f) "${kotlin.math.round(fmt.frameRate).toInt()} fps" else null,
+                                    if (PicturePolicy.nativeSignal(fmt)) PicturePolicy.signal(fmt).title else null,
                                     if (fmt.channelCount > 0) "${fmt.channelCount} 声道" else null,
                                     if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else null).distinct().joinToString(" · ")
                                 val supported = group.isTrackSupported(i)

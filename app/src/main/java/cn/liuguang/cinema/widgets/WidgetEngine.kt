@@ -1,5 +1,6 @@
 package cn.liuguang.cinema.widgets
 
+import cn.liuguang.cinema.BuildConfig
 import android.content.Context
 import androidx.javascriptengine.*
 import cn.liuguang.cinema.data.*
@@ -226,7 +227,7 @@ object WidgetEngine {
         val method = row.text("method")
         val address = row.text("url")
         if (!address.web() || method !in listOf("POST","GET") || address.length > 8192) throw UserProblem("组件请求地址或方法无效")
-        val headers = mutableMapOf("User-Agent" to "LiuguangCinema/3.0 (https://github.com/binchen6/Liuguang-Cinema-Android)")
+        val headers = mutableMapOf("User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (https://github.com/binchen6/Liuguang-Cinema-Android)")
         row.optJSONObject("headers")?.let { fields ->
             fields.keys().forEach { if (it.lowercase() in listOf("accept","accept-language","referer","user-agent")) headers[it] = fields.text(it).take(512) }
         }

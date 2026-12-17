@@ -33,6 +33,9 @@ import androidx.media3.common.VideoSize;
 import androidx.media3.common.text.Cue;
 import androidx.media3.common.text.CueGroup;
 import androidx.media3.datasource.DataSource;
+import androidx.media3.exoplayer.mediacodec.MediaCodecInfo;
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector;
+import androidx.media3.exoplayer.mediacodec.MediaCodecUtil;
 
 import cn.liuguang.cinema.data.Playback;
 import com.google.common.util.concurrent.Futures;
@@ -45,6 +48,7 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import tv.danmaku.ijk.media.player.IMediaPlayer;
 import tv.danmaku.ijk.media.player.IjkMediaPlayer;
+import tv.danmaku.ijk.media.player.IjkMediaMeta;
 import tv.danmaku.ijk.media.player.misc.ITrackInfo;
 import tv.danmaku.ijk.media.player.misc.IjkTrackInfo;
 
@@ -70,6 +74,9 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
     };
     private boolean ownsFocus, resumeOnGain;
     private IjkMediaPlayer core;
+    private float nominalRate;
+    private final Handler outputHandler = new Handler(Looper.getMainLooper());
+    private Runnable awaitingSurface;
     private IjkInput input;
     private MediaItem media;
     private PlaybackOptions settings;
@@ -137,6 +144,28 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
         }
         core.start();
     }
+    // IJK's legacy selector ranks every non-OMX name below its rejection threshold.
+    // Let Media3 enumerate regular non-secure, non-tunneled Codec2 hardware first.
+    // Called by the native decoder thread: never touch the activity, view or session.
+    private static String selectHardware(IMediaPlayer instance, String mime, int profile, int level) {
+        if (!"video/avc".equals(mime) && !"video/hevc".equals(mime)) return null;
+        try {
+            for (MediaCodecInfo codec : MediaCodecSelector.DEFAULT.getDecoderInfos(mime, false, false)) {
+                if (!codec.hardwareAccelerated || codec.softwareOnly || codec.secure) continue;
+                if (codec.name.regionMatches(true, 0, "c2.", 0, 3)) return codec.name;
+                // Keep the upstream vendor ranking for devices that prefer OMX.
+                break;
+            }
+        } catch (MediaCodecUtil.DecoderQueryException | RuntimeException ignored) {
+            // Fall through to the original selector on older devices.
+        }
+        try {
+            return IjkMediaPlayer.DefaultMediaCodecSelector.sInstance.onMediaCodecSelect(instance,mime,profile,level);
+        } catch (RuntimeException unusable) {
+            return null; // FFmpeg software decoder
+        }
+    }
+
     public void open(MediaItem item, Playback play, PlaybackOptions options, BufferPlan plan,
                      DataSource.Factory factory, long start) {
         disposeCore();
@@ -163,12 +192,14 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
             core = mp;
             mp.setAudioStreamType(AudioManager.STREAM_MUSIC);
             mp.setWakeMode(context, PowerManager.PARTIAL_WAKE_LOCK);
-            mp.setSurface(target);
+            if (target != null && target.isValid()) mp.setSurface(target);
             final int p = IjkMediaPlayer.OPT_CATEGORY_PLAYER;
             final int f = IjkMediaPlayer.OPT_CATEGORY_FORMAT;
             boolean hardware = !"soft".equals(options.getDecoder());
-            mp.setOption(p,"mediacodec", hardware ? 1 : 0);
+            if (hardware) mp.setOnMediaCodecSelectListener(IjkEngine::selectHardware);
+            mp.setOption(p,"mediacodec-avc", hardware ? 1 : 0);
             mp.setOption(p,"mediacodec-hevc", hardware ? 1 : 0);
+            mp.setOption(p,"mediacodec-auto-fallback",1);
             mp.setOption(p,"mediacodec-auto-rotate",1);
             mp.setOption(p,"mediacodec-handle-resolution-change",1);
             mp.setOption(p,"start-on-prepared",0);
@@ -180,18 +211,22 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
             mp.setOption(p,"opensles",0);
             mp.setOption(p,"soundtouch",1);
             mp.setOption(p,"subtitle",1);
+            // The upstream 31 fps threshold otherwise discards non-reference frames
+            // even with spare decoder capacity. Still drop genuinely late frames.
+            mp.setOption(p,"max-fps",120);
             mp.setOption(p,"framedrop",1);
             mp.setOption(p,"packet-buffering",1);
-            mp.setOption(p,"max-buffer-size",plan.getBytes());
-            mp.setOption(p,"first-high-water-mark-ms",plan.getStart());
-            mp.setOption(p,"next-high-water-mark-ms",plan.getResume());
-            mp.setOption(p,"last-high-water-mark-ms",plan.getMax());
+            BufferPlan.NativeQueue queue = plan.ijkQueue(options.getMultiplier());
+            mp.setOption(p,"max-buffer-size",queue.getBytes());
+            mp.setOption(p,"first-high-water-mark-ms",queue.getFirst());
+            mp.setOption(p,"next-high-water-mark-ms",queue.getNext());
+            mp.setOption(p,"last-high-water-mark-ms",queue.getLast());
             mp.setOption(p,"infbuf",0);
             mp.setOption(f,"reconnect",1);
             mp.setOption(f,"reconnect_streamed",1);
             mp.setOption(f,"reconnect_delay_max",5);
-            mp.setOption(f,"timeout",options.getWeakNetwork() ? 25000000L : 14000000L);
-            mp.setOption(f,"rw_timeout",options.getWeakNetwork() ? 25000000L : 14000000L);
+            mp.setOption(f,"timeout",plan.getWeak() ? 25000000L : 14000000L);
+            mp.setOption(f,"rw_timeout",plan.getWeak() ? 25000000L : 14000000L);
             mp.setOption(f,"dns_cache_clear",1);
             mp.setVolume(volume,volume);
             mp.setSpeed(parameters.speed);
@@ -200,6 +235,7 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
                 prepared = true;
                 duration = !live && mp.getDuration() > 0 ? mp.getDuration() : C.TIME_UNSET;
                 dimensions(mp);
+                nominalRate = sourceRate(mp);
                 populateTracks(mp);
                 playback = STATE_READY;
                 if (position > 0 && duration > 0 && position < duration) {
@@ -269,14 +305,14 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
                 // Set verification even for plain HTTP: a redirect, manifest,
                 // key or media segment may independently switch to HTTPS.
                 mp.setOption(f,"tls_verify",1);
-                prepareNetwork(mp,url);
+                prepareNetwork(mp,url,hardware && !play.getAudio());
                 invalidateState();
                 return;
             } else {
                 input = new IjkInput(factory,Uri.parse(url));
                 mp.setDataSource(input);
             }
-            mp.prepareAsync();
+            prepareOutput(mp,hardware && !play.getAudio());
             invalidateState();
         } catch (LinkageError e) {
             fail("IJK unavailable",PlaybackException.ERROR_CODE_DECODER_INIT_FAILED);
@@ -284,7 +320,34 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
             fail("IJK open",PlaybackException.ERROR_CODE_IO_UNSPECIFIED);
         }
     }
-    private void prepareNetwork(IjkMediaPlayer mp, String url) {
+    // C2 can consume the first key frame while a temporary output is attached.
+    // Bind once before prepare and never replay an old request on a replacement player.
+    private void prepareOutput(IjkMediaPlayer mp, boolean video) {
+        if (!video || (target != null && target.isValid())) {
+            mp.prepareAsync();
+            return;
+        }
+        awaitingSurface = new Runnable() {
+            @Override public void run() {
+                if (awaitingSurface != this || core != mp || released) return;
+                awaitingSurface = null;
+                outputHandler.removeCallbacks(this);
+                try {
+                    // A backgrounded session still needs audio, even if the view never attaches.
+                    if (target == null || !target.isValid()) {
+                        mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER,"mediacodec-avc",0);
+                        mp.setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER,"mediacodec-hevc",0);
+                    }
+                    mp.prepareAsync();
+                } catch (RuntimeException ex) {
+                    fail("IJK output",PlaybackException.ERROR_CODE_DECODING_FAILED);
+                }
+            }
+        };
+        outputHandler.postDelayed(awaitingSurface,1200);
+    }
+
+    private void prepareNetwork(IjkMediaPlayer mp, String url, boolean video) {
         java.util.concurrent.Executor main = ContextCompat.getMainExecutor(context);
         java.util.concurrent.ForkJoinPool.commonPool().execute(() -> {
             final String roots;
@@ -300,7 +363,7 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
                 try {
                     mp.setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT,"ca_file",roots);
                     mp.setDataSource(url);
-                    mp.prepareAsync();
+                    prepareOutput(mp,video);
                 } catch (Exception ex) { fail("IJK open",PlaybackException.ERROR_CODE_IO_UNSPECIFIED); }
             });
         });
@@ -338,6 +401,18 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
         if (core == null || !prepared) return "等待解码";
         return core.getVideoDecoder() == IjkMediaPlayer.FFP_PROPV_DECODER_MEDIACODEC ? "MediaCodec 硬解" : "FFmpeg 软解";
     }
+    private static float sourceRate(IjkMediaPlayer mp) {
+        try {
+            IjkMediaMeta data = mp.getMediaInfo().mMeta;
+            IjkMediaMeta.IjkStreamMeta video = data == null ? null : data.mVideoStream;
+            if (video != null && video.mFpsNum > 0 && video.mFpsDen > 0)
+                return (float) video.mFpsNum / video.mFpsDen;
+        } catch (RuntimeException invalid) { /* Unavailable or malformed optional frame rate. */ }
+        return 0;
+    }
+    public float sourceFps() { return nominalRate; }
+    public long bitrate() { return core == null || !prepared ? 0 : core.getBitRate(); }
+    public boolean hasVideoOutput() { return target != null && target.isValid() && firstFrame; }
     public float fps() { return core == null || !prepared ? 0 : core.getVideoOutputFramesPerSecond(); }
     public long renderedEvents() { return rendered; }
     private void fail(String message, int code) {
@@ -430,8 +505,11 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
     }
 
     private void bind(Surface next) {
+        if (next != null && !next.isValid()) next = null;
+        if (target == next) return;
         target = next;
         if (core != null && !released) core.setSurface(next);
+        if (next != null && awaitingSurface != null) awaitingSurface.run();
     }
     private void detach() {
         if (holder != null) holder.removeCallback(this);
@@ -481,7 +559,10 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
     @Override public void onSurfaceTextureSizeChanged(SurfaceTexture s,int width,int height) {}
     @Override public void onSurfaceTextureUpdated(SurfaceTexture s) {}
     private void disposeCore() {
+        if (awaitingSurface != null) outputHandler.removeCallbacks(awaitingSurface);
+        awaitingSurface = null;
         reconfigureOnPlay = null;
+        nominalRate = 0;
         IjkMediaPlayer old = core;
         IjkInput source = input;
         input = null;

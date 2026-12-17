@@ -19,6 +19,7 @@ import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -57,7 +58,7 @@ private val shading = Brush.verticalGradient(
 )
 internal val ratios = listOf("适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT, "裁切" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
     "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL, "按宽度" to AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH)
-internal enum class Drawer(val title: String) { Queue("播放队列"), More("更多播放选项"), Episodes("选集与线路"), Speed("播放速度"), Text("字幕与弹幕"), Match("匹配在线弹幕"), Info("媒体信息"), Tracks("清晰度与音轨"), Schedule("定时与循环"), Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源") }
+internal enum class Drawer(val title: String) { Queue("播放队列"), More("更多播放选项"), Episodes("选集与线路"), Speed("播放速度"), Text("字幕与弹幕"), Match("匹配在线弹幕"), Info("媒体信息"), Tracks("清晰度与音轨"), Schedule("定时与循环"), Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源"), External("选择外部播放器") }
 
 @Composable fun PlayerScreen(model: CinemaModel, activity: MainActivity) {
     val service by PlaybackService.instance.collectAsState()
@@ -74,7 +75,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         onDispose { alive = false; MediaController.releaseFuture(future) }
     }
     DisposableEffect(service) {
-        val detach = service?.attachVideoHost()
+        val detach = service?.attachVideoHost(activity.window.decorView.display)
         onDispose { detach?.invoke() }
     }
     LaunchedEffect(service, request) {
@@ -462,8 +463,10 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         Box(Modifier.fillMaxSize()) {
             Box(split.align(if(flipped) Alignment.TopEnd else Alignment.TopStart).testTag("video-pane").background(Color.Black)) {
                 if (item.audio) AudioBackdrop(item, state, pip)
-                else key(player, engine.options.surface) { AndroidView(factory = { context ->
-                    val view = if (engine.options.surface) PlayerView(context) else
+                // Replacing an EXO graph for the same item must not tear down the
+                // SurfaceView. Rebind only the player while the output kind is unchanged.
+                else key(engine.ijk != null, engine.videoSurface) { AndroidView(factory = { context ->
+                    val view = if (engine.videoSurface) PlayerView(context) else
                         android.view.LayoutInflater.from(context).inflate(cn.liuguang.cinema.R.layout.player_texture, android.widget.FrameLayout(context), false) as PlayerView
                     view.apply {
                         // API 34 can otherwise crop SurfaceView independently of its Compose parent.
@@ -477,6 +480,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                         activity.bindVideo(videoSurfaceView)
                     }
                 }, modifier = Modifier.fillMaxSize(), onRelease = { activity.unbindVideo(it.videoSurfaceView); it.player = null }, update = {
+                    if (it.player !== player) it.player = player
                     it.resizeMode = ratios[state.ratio].second
                     it.subtitleView?.visibility = if (state.showText && state.subtitle.isEmpty()) View.VISIBLE else View.GONE
                     it.subtitleView?.setBottomPaddingFraction(if(layout.tv && state.controls && !pip) .43f else .08f)
@@ -499,7 +503,20 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                                 else -> (model.store.string("subSize").toIntOrNull() ?: 19).sp }, textAlign = TextAlign.Center)
                     }
                 }
-                if (engine.buffering && !item.audio) CircularProgressIndicator(Modifier.align(Alignment.Center))
+                // A tiny seek or rendition switch shouldn't flash an indeterminate
+                // indicator over the picture. Animate controls, never the video surface.
+                var waiting by remember(player,item) { mutableStateOf(false) }
+                LaunchedEffect(engine.buffering,item,player,pip) {
+                    if (engine.buffering && !item.audio && !pip) {
+                        delay(235)
+                        waiting = true
+                    } else waiting = false
+                }
+                androidx.compose.animation.AnimatedVisibility(waiting,Modifier.align(Alignment.Center),
+                    enter=if (layout.reduce) EnterTransition.None else fadeIn(tween(120)) + scaleIn(tween(180,easing=glide),initialScale=.9f),
+                    exit=if (layout.reduce) ExitTransition.None else fadeOut(tween(96))) {
+                    CircularProgressIndicator(color=Color.White)
+                }
                 if (!pip && engine.explanation.isNotBlank() && (engine.buffering || state.controls)) {
                     Text(engine.explanation, Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(top = if(compact) 42.dp else 74.dp).glass(radius,Optic.Cinema).padding(horizontal = 14.dp,vertical = 8.dp),
@@ -510,8 +527,17 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                     if (connected) Text("实时转写中", Modifier.align(Alignment.TopStart).padding(start = 12.dp, top = if (state.controls) 78.dp else 22.dp)
                         .clip(radius).background(Color.Black.copy(.7f)).clickable { engine.captions.stop() }.padding(9.dp), color = Color.White, style = typography.labelMedium)
                     CompositionLocalProvider(LocalContentColor provides Color.White, LocalCinema provides true) {
-                        androidx.compose.animation.AnimatedVisibility(state.controls && state.drawer == null, enter = fadeIn(tween(if (layout.reduce) 0 else 140)),
-                            exit = if (layout.tv && state.drawer!=null) androidx.compose.animation.ExitTransition.None else fadeOut(tween(if (layout.reduce) 0 else 120))) {
+                        val chrome = remember {
+                            androidx.compose.animation.core.MutableTransitionState(layout.tv || layout.reduce)
+                        }.apply { targetState = state.controls && state.drawer == null }
+                        androidx.compose.animation.AnimatedVisibility(chrome,
+                            enter = when {
+                                layout.reduce -> EnterTransition.None
+                                layout.tv -> fadeIn(tween(110))
+                                else -> fadeIn(tween(158)) + slideInVertically(tween(225,easing=glide)) { it/38 }
+                            },
+                            exit = if (layout.reduce || layout.tv && state.drawer!=null) ExitTransition.None
+                                else fadeOut(tween(118))) {
                             Box(Modifier.fillMaxSize().background(if(layout.tv && layout.rail) tvShade else shading).then(if(compact) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.systemGestures)))
                                 .padding(horizontal = if (layout.tv && layout.rail) layout.safeTv else if (layout.small) 6.dp else 10.dp, vertical = if (layout.tv && layout.rail) layout.safeTv * .5f else 6.dp)) {
                                 if (locked) {
@@ -536,6 +562,9 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                             Text(engine.failure, color = palette.onSurface)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 Action("重试", Icons.Outlined.Refresh, true) { engine.retry() }
+                                if (ExternalPlayback.allowed(item)) Action("外部播放", Icons.AutoMirrored.Outlined.OpenInNew) {
+                                    state.drawer = Drawer.External
+                                }
                                 if (item.film.lines.size > 1) Action("切换线路") { state.drawer = Drawer.Episodes }
                                 if (state.canSwitch(item)) Action("换源") { state.drawer = Drawer.Sources }
                                 Action("返回") { state.close() }

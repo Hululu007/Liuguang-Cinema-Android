@@ -56,3 +56,40 @@ internal class DecoderHealth {
         return (misses >= 2 && lag >= 2100) || (still >= 3 && blank >= 3600)
     }
 }
+
+/** IJK reports instantaneous output rates, not Media3's cumulative rendered count.
+ * Reject a single low sample, short queue, discontinuity or intentionally slow display.
+ */
+internal class NativeVideoHealth {
+    private var lastTime = 0L
+    private var lastPosition = 0L
+    private var debt = 0L
+    private var samples = 0
+
+    fun reset() { lastTime = 0L; debt = 0L; samples = 0 }
+
+    fun observe(now: Long, position: Long, buffered: Long, source: Float, screen: Float, output: Float): Boolean {
+        val target = minOf(source,screen,60f)
+        if (source !in 23f..121f || target !in 23f..60f || !output.isFinite() || output < 0 ||
+            buffered < 1200 || position < 2000) {
+            reset()
+            return false
+        }
+        val elapsed = now - lastTime
+        val progress = position - lastPosition
+        if (lastTime == 0L || elapsed !in 350..2400 || progress !in 0..(elapsed + 500)) reset()
+        if (lastTime != 0L) {
+            // Never reopen on mildly uneven 60 Hz output or an isolated GPU pause.
+            if (progress < elapsed * .72 || output < target * .72f) {
+                debt += elapsed
+                samples++
+            } else {
+                debt = (debt - 2 * elapsed).coerceAtLeast(0)
+                if (debt == 0L) samples = 0
+            }
+        }
+        lastTime = now
+        lastPosition = position
+        return samples >= 6 && debt >= 5200
+    }
+}

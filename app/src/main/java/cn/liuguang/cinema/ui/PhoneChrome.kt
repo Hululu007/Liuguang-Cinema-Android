@@ -40,7 +40,7 @@ internal val signal = Color(0xffff6a53)
 internal val glassPill = RoundedCornerShape(50)
 internal fun Screen.underStatusBar(layout: Layout) = !layout.rail && when (this) {
     Screen.Home -> !layout.compactCatalog && !layout.tv && !layout.tablet
-    Screen.Detail, Screen.Mine, Screen.PlayerSettings, Screen.Live, Screen.Library, Screen.Downloads -> true
+    Screen.Detail, Screen.Mine, Screen.Live, Screen.Library, Screen.Downloads -> true
     else -> false
 }
 
@@ -161,7 +161,7 @@ private val destinations = listOf(
                         .testTag("nav-${tab.screen.name}").semantics {
                             selected = activeTab
                             if (iconsOnly || label != tab.screen.title) contentDescription = tab.screen.title
-                        }.clickable(role = Role.Tab) {
+                        }.clickable(enabled = model.stack.size == 1, role = Role.Tab) {
                             if (model.root == tab.screen) model.reselect++ else model.go(tab.screen)
                         }.padding(vertical = if (compact) 2.dp else 4.dp)
                     val content = @Composable {

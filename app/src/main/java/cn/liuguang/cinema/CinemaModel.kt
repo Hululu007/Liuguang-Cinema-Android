@@ -33,7 +33,8 @@ enum class Screen(val title: String) {
 data class PageState(
     val current: CatalogPage = CatalogPage(), val home: CatalogPage = CatalogPage(),
     val category: String = "", val filters: Map<String, String> = emptyMap(),
-    val loading: Boolean = false, val problem: String = "", val more: Boolean = false
+    val loading: Boolean = false, val problem: String = "", val more: Boolean = false,
+    val recovered: Boolean = false
 )
 data class DetailState(
     val film: Film, val line: Int = 0, val index: Int = 0, val loading: Boolean = false,
@@ -172,17 +173,31 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         try { block() } catch (ex: CancellationException) { throw ex }
         catch (ex: Exception) { message = ex.forUser() }
     }
-    fun importSource(origin: String, text: String? = null, name: String = "") {
+    fun importSource(origin: String, text: String? = null, name: String = "") =
+        importSelection { catalog.import(origin,text,name) }
+
+    fun importAddresses(addresses: List<String>) = importSelection { catalog.importAddresses(addresses) }
+
+    private fun importSelection(read: suspend () -> ImportResult) {
         importing?.cancel()
         importing = work {
             busy = true
             try {
-                val added = catalog.import(origin, text, name)
+                val added = read()
                 currentCoroutineContext().ensureActive()
-                val site = added.entries.flatMap { it.sites }.firstOrNull { it.source == selected?.source && it.key == selected?.key }
-                    ?: added.entries.firstNotNullOfOrNull { it.sites.firstOrNull() }
+                val site = added.preferred(selected)
                 afterCatalogChange(site)
-                message = "已导入 ${added.entries.size} 个仓库" + if (added.failed > 0) "，另有 ${added.failed} 个未能读取" else ""
+                val sites = added.entries.sumOf { it.sites.size }
+                val live = added.entries.sumOf { it.lives.size }
+                message = buildString {
+                    append("已导入 ${added.entries.size} 个仓库")
+                    if (sites > 0) append(" · $sites 个站点")
+                    if (live > 0) append(" · $live 个直播源")
+                    if (added.unread.isNotEmpty()) append("\n第 ${added.unread.joinToString("、")} 个地址未读到内容")
+                    val children = added.failed-added.unread.size
+                    if (children > 0) append("\n另有 $children 个子仓库未能读取")
+                    if (site?.isSpider == true && !catalog.authorized(site)) append("\n请在片源管理核对目录组件")
+                }
             } finally { if (currentCoroutineContext().isActive) busy = false }
         }
     }
@@ -319,6 +334,9 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         listing?.cancel()
         interruptedPage = null
         val keep = old.category == category && old.filters == filters
+        // Explicit retries also retain the old scroll anchor. Never use that offset
+        // as consent to fetch a second page after recovering from a failed request.
+        val recovering = automatic || (!more && keep && old.problem.isNotBlank())
         val number = if (more) old.current.page + 1 else 1
         page = old.copy(current = if (keep) old.current else CatalogPage(), category = category,
             filters = filters, loading = true, more = more && old.more, problem = "")
@@ -330,7 +348,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 ensureActive()
                 if (selected?.hash != site.hash) return@launch
                 val films = (if (more) old.current.films + result.films else result.films).distinctBy { it.identity }
-                page = PageState(result.copy(films = films, page = number), home, actual, filters,
+                page = PageState(result.copy(films = films, page = number), home, actual, filters, recovered = recovering,
                     more = result.pages > number && result.films.isNotEmpty() && (!more || films.size > old.current.films.size))
             } catch (ex: CancellationException) { throw ex }
             catch (ex: Exception) {

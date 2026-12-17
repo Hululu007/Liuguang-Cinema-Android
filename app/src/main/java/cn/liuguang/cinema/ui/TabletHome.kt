@@ -32,7 +32,6 @@ import cn.liuguang.cinema.data.*
     val filters = page.home.filtersFor(page.category).filter { site?.filterable == true && it.options.isNotEmpty() }
     val bottom = phoneDockClearance
     val edge = layout.edge
-    NextCatalog(model,state)
     BoxWithConstraints(Modifier.fillMaxSize().testTag("tablet-home").padding(horizontal = edge)) {
         val stageLimit = (maxHeight-137.dp).coerceAtLeast(265.dp)
         val hasSpace = maxWidth >= 730.dp && maxHeight >= 400.dp && maxWidth >= 608.dp * scale.coerceAtLeast(1f)
@@ -43,6 +42,7 @@ import cn.liuguang.cinema.data.*
             split -> films.take(if (films.size >= 10) 3 else 1)
             else -> films.take(1)
         }
+        NextCatalog(model,state,films.size - featured.size)
         val left = (maxWidth*.36f).coerceIn(284.dp,410.dp)
         val stackButtons = !hasSpace && maxWidth < 450.dp * scale || split && maxWidth < 855.dp * scale
         val roomy = maxWidth > 450.dp * scale.coerceAtLeast(1f)
@@ -131,6 +131,7 @@ import cn.liuguang.cinema.data.*
                         if (!split && history.isNotEmpty() && landing) full("history") { ResumeRail(model,history) }
                         if (page.problem.isNotBlank() || films.isEmpty()) full("status") { CatalogProblem(model) }
                         items(films.drop(featured.size),key = { it.identity }) { film -> CatalogPoster(model,film,layout=view) }
+                        recoveredPage(model, page)
                         if (page.loading && page.more) full("loading") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     }
                 }

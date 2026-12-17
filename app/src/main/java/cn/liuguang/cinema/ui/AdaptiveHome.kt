@@ -129,9 +129,23 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     }
 }
 
-@Composable internal fun NextCatalog(model: CinemaModel, state: LazyGridState) {
+// A short recovered page can fit a whole tablet. Keep the next page reachable without a gesture.
+internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
+    if (page.recovered && page.more && !page.loading && page.problem.isBlank()) full("recovered-next") {
+        Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
+            Action("加载下一页", Icons.Outlined.ExpandMore) {
+                if (model.screen == Screen.Home && model.page === page && !model.picker) model.load(more = true)
+            }
+        }
+    }
+}
+
+@Composable internal fun NextCatalog(model: CinemaModel, state: LazyGridState, posters: Int) {
     val page = model.page
-    NextPage(state,page.more && !page.loading && page.problem.isBlank()) { model.load(more = true) }
+    NextPage(state,model.screen == Screen.Home && !model.picker && page.more && !page.loading && page.problem.isBlank(),
+        awaitScroll = page.recovered, rows = posters) {
+        if (model.screen == Screen.Home && model.page === page && !model.picker) model.load(more = true)
+    }
     val reduce = LocalLayout.current.reduce
     LaunchedEffect(state,reduce) {
         snapshotFlow { model.reselect }.drop(1).collect { if(reduce) state.scrollToItem(0) else state.animateScrollToItem(0) }
@@ -159,7 +173,7 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
         compactText || view == CatalogLayout.Wide -> 1
         else -> 2
     }
-    NextCatalog(model,state)
+    NextCatalog(model,state,films.size)
     Column(Modifier.fillMaxSize().testTag("compact-home")) {
         Box(Modifier.padding(horizontal = margin)) {
             CatalogBar(model) {
@@ -208,6 +222,7 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
                 items(films.drop(if (banner) 1 else 0),key = { it.identity }) { film ->
                     CatalogPoster(model,film,layout = if (compactText && view == CatalogLayout.Poster) CatalogLayout.List else view)
                 }
+                recoveredPage(model, page)
                 if (page.loading && films.isNotEmpty()) full("next") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                 full("tools") {
                     Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(8.dp)) {

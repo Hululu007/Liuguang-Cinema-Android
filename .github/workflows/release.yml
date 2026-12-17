@@ -55,7 +55,8 @@ jobs:
       - name: Check application, launchers and native libraries
         shell: pwsh
         run: |
-          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { 'v3.0' }
+          $metadata = Get-Content -Raw app/build/outputs/apk/release/output-metadata.json | ConvertFrom-Json
+          $tag = if ($env:GITHUB_REF_TYPE -eq 'tag') { $env:GITHUB_REF_NAME } else { "v$($metadata.elements[0].versionName)" }
           $apk = 'app/build/outputs/apk/release/app-release-unsigned.apk'
           ./scripts/Test-ReleaseApk.ps1 -Apk $apk -Tag $tag
           New-Item -ItemType Directory -Path build/verified -Force | Out-Null

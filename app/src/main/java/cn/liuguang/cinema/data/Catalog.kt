@@ -11,7 +11,14 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.util.Base64
 
-data class ImportResult(val entries: List<Repository>, val failed: Int)
+data class ImportResult(val entries: List<Repository>, val failed: Int, val unread: List<Int> = emptyList()) {
+    /** Don't land on an inert placeholder while a usable built-in directory is available. */
+    fun preferred(previous: Site?): Site? {
+        val sites = entries.asSequence().flatMap { it.sites.asSequence() }
+        if (previous != null) sites.firstOrNull { it.source == previous.source && it.key == previous.key }?.let { return it }
+        return sites.firstOrNull { it.directApi.isNotEmpty() } ?: sites.firstOrNull { it.isSpider } ?: sites.firstOrNull()
+    }
+}
 
 class Catalog(context: Context, private val store: Vault) {
     private val host = DirectoryHost(context, store)
@@ -33,16 +40,29 @@ class Catalog(context: Context, private val store: Vault) {
     fun authorized(site: Site) = site.directApi.isNotEmpty() || site.isSpider && host.isTrusted(site)
     fun sharedSites(): List<Site> = sites().filter { authorized(it) && store.flag("share." + it.hash, true) }.distinctBy { it.hash }.take(4096)
 
-    suspend fun import(origin: String, raw: String? = null, name: String = ""): ImportResult = withContext(Dispatchers.IO) {
+    suspend fun import(origin: String, raw: String? = null, name: String = "") =
+        read(listOf(origin.trim()),raw,name)
+
+    internal suspend fun importAddresses(addresses: List<String>): ImportResult {
+        val roots = addresses.distinct()
+        if (roots.size !in 1..RepositoryInput.ADDRESS_LIMIT || roots.any { it.length > 4096 || !it.web() })
+            throw UserProblem("每行一个完整地址，单次最多导入 ${RepositoryInput.ADDRESS_LIMIT} 个")
+        return read(roots,null,"")
+    }
+
+    private suspend fun read(roots: List<String>, raw: String?, name: String): ImportResult = withContext(Dispatchers.IO) {
         load()
-        data class Document(val address: String, val inline: String?, val title: String)
+        data class Document(val address: String, val inline: String?, val title: String,
+                            val input: Int, val fromPeer: Boolean)
         val pending = ArrayDeque<Document>()
-        val root = origin.trim()
         // A refresh of a synchronized subscription must retain its network boundary.
         val originals = entries.value.associateBy { it.origin }
         val linkedOrigins = originals.values.filter { it.fromPeer }.map { it.origin }.toHashSet()
-        pending.add(Document(root, raw, name))
-        val seen = mutableSetOf(root)
+        roots.forEachIndexed { index,address ->
+            pending.add(Document(address,raw,name,index+1,address in linkedOrigins))
+        }
+        val seen = roots.toMutableSet()
+        val unread = mutableListOf<Int>()
         val accepted = mutableListOf<Repository>()
         var failed = 0
         var used = 0L
@@ -53,26 +73,38 @@ class Catalog(context: Context, private val store: Vault) {
             val results = batch.map { item -> async {
                 val (address, inline, title) = item
                 try {
-                    val linked = root in linkedOrigins || address in linkedOrigins
-                    val reply = if (inline == null) Net.read(address, publicOnly = linked || address != root) else null
+                    // Only addresses explicitly supplied by this user are roots. Documents
+                    // discovered in a collection are always restricted to public destinations.
+                    val linked = item.fromPeer || address in linkedOrigins
+                    val reply = if (inline == null) RepositoryTransport.fetch(address,publicOnly = linked || item.input == 0) else null
                     val base = reply?.url ?: address
-                    val doc = RepositoryInput.document(inline ?: requireNotNull(reply).catalogText(),base)
+                    val doc = RepositoryInput.document(inline ?: RepositoryTransport.content(requireNotNull(reply)),base)
                     val old = originals[address]
                     val label = old?.name ?: title.ifBlank { doc.text("name") }
                     val parsed = CatalogCodec.repository(address,label,doc,linked,base)
-                    parsed.copy(backup = old?.backup.orEmpty(),automatic = old?.automatic == true) to RepositoryInput.children(base,doc)
+                    parsed.copy(backup = old?.backup.orEmpty(),automatic = old?.automatic == true,
+                        nested = item.input == 0) to RepositoryInput.children(base,doc)
                 } catch (ex: CancellationException) { throw ex }
-                catch (ex: Exception) { if (address == root) throw ex; null }
+                catch (ex: Exception) { if (item.input > 0 && roots.size == 1) throw ex; null }
             } }.awaitAll()
-            for (result in results) {
-                if (result == null) { failed++; continue }
+            for ((index,result) in results.withIndex()) {
+                val input = batch[index].input
+                if (result == null) {
+                    if (input > 0) unread += input
+                    failed++
+                    continue
+                }
                 val (repo,children) = result
                 used += repo.raw.toString().length
                 if (used > 24_000_000) throw UserProblem("仓库内容过多，请分批导入")
                 if (repo.sites.isNotEmpty() || repo.lives.isNotEmpty()) accepted.add(repo)
+                else if (children.isEmpty()) {
+                    if (input > 0) unread += input
+                    failed++
+                }
                 for ((address, title) in children) {
                     if (seen.size >= 40) break
-                    if (seen.add(address)) pending.add(Document(address, null, title))
+                    if (seen.add(address)) pending.add(Document(address,null,title,0,repo.fromPeer))
                 }
             }
         }
@@ -88,7 +120,7 @@ class Catalog(context: Context, private val store: Vault) {
             accepted.forEach { entry -> originals[entry.origin]?.let { keepChoices(it,entry) } }
             replace(next)
         }
-        ImportResult(accepted, failed)
+        ImportResult(accepted,failed,unread)
     }
     internal suspend fun appendLinked(repos: List<Repository>, announce: Boolean = false): Int = lock.withLock {
         currentCoroutineContext().ensureActive()

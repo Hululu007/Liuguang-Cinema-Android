@@ -46,6 +46,24 @@ class RepositoryRefreshTest {
         }
     }
 
+    @Test fun collectionOriginsStayPublicAcrossRefreshAndLegacyRestore() = runBlocking {
+        MockWebServer().use { server ->
+            server.start()
+            server.enqueue(MockResponse().setBody(text))
+            val direct = repo(server.url("/nested").toString())
+            val legacy = direct.json().apply { remove("nested") }
+            assertFalse(Repository.restore(legacy).publicOrigin)
+            val old = Repository.restore(direct.copy(nested = true).json())
+            assertFalse(old.fromPeer)
+            assertTrue(old.publicOrigin)
+            assertThrows(UserProblem::class.java) {
+                RepositoryRefresh.configure(old,"家庭",server.url("/backup").toString(),true)
+            }
+            assertTrue(runCatching { RepositoryRefresh.fetch(old) }.isFailure)
+            assertEquals(0,server.requestCount)
+        }
+    }
+
     @Test fun cancellationDoesNotStartBackup() = runBlocking {
         MockWebServer().use { server ->
             server.start()

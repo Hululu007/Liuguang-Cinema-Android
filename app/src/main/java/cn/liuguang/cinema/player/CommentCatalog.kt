@@ -1,5 +1,6 @@
 package cn.liuguang.cinema.player
 
+import cn.liuguang.cinema.BuildConfig
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
 import okhttp3.MediaType.Companion.toMediaType
@@ -67,7 +68,7 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
             val seconds = (System.currentTimeMillis()/1000).toString()
             mapOf("X-AppId" to app,"X-Timestamp" to seconds,
                 "X-Signature" to signature(app,seconds,url.removePrefix(DD).substringBefore('?'),secret),
-                "User-Agent" to "LiuguangCinema/3.0 (DanDanPlay-OpenAPI)")
+                "User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (DanDanPlay-OpenAPI)")
         }
     }
     internal suspend fun bytes(source: CommentSource, url: String, limit: Int = 2*1024*1024) =

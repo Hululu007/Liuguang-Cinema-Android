@@ -369,6 +369,42 @@ class PlayerDeviceTest {
         report("Replacement held at 4300ms with $shades colours. Exit cancelled pending output.")
     }
 
+    @Test fun replacingPendingNativeSurfaceDoesNotRestartOldSelection() = runPlayer {
+        start(movie("cinema.mp4"))
+        rendered("Initial EXO")
+        val active = service
+        val selected = movie("cinema.mp4").copy(start=5200)
+        active.changeEngine("ijk")
+        val first = checkNotNull(active.ijk)
+        // Neither surface callback nor timeout can run until this block yields.
+        activity.model.playback = selected
+        active.open(selected,playNow=false)
+        assertSame(first,active.ijk)
+        await("IJK replacement prepared paused") {
+            player.playbackState == Player.STATE_READY && !player.playWhenReady
+        }
+        delay(1450)
+        assertSame(selected,active.current)
+        assertFalse(player.playWhenReady)
+        assertTrue(abs(player.currentPosition-5200L) < 1400)
+        player.play()
+        rendered("IJK resumed only the replacement",6300L)
+        active.changeEngine("exo")
+        rendered("Back to EXO",6800L)
+        active.changeEngine("ijk")
+        activity.model.run {
+            playback = null
+            playingVisible = false
+            back()
+        }
+        active.end()
+        delay(1450)
+        assertNull(active.current)
+        assertNotEquals(Screen.Player,activity.model.screen)
+        assertTrue(PlaybackService.instance.value?.current == null)
+        report("IJK pending surface cancelled on replacement and exit")
+    }
+
     @Test fun transientFailureAndCancellation() = runPlayer {
         store.put("weak","true")
         start(movie("cinema.mp4","drop"))
@@ -590,6 +626,25 @@ class PlayerDeviceTest {
             await("Timer expires") { !player.playWhenReady && controls.minutesLeft == 0 }
             report("Temporary speed, A-B loop, two intros, credits stop and timer passed")
         } finally { EpisodeTiming().save(store,film) }
+    }
+
+    @Test fun boundedPrefixAndCacheReplay() = runPlayer {
+        check(android.os.Build.FINGERPRINT.contains("sdk") && WarmCache.unmetered(context))
+        val sample=movie("cinema.mp4",site="test-series")
+        val limit=1024L*1024+12_345
+        val options=PlaybackOptions(preload=true)
+        suspend fun usage()=withContext(Dispatchers.IO) { WarmCache.bytes(context) }
+        val before=usage()
+        assertFalse(WarmCache.preload(context,sample,options.copy(weakNetwork=true),limit))
+        assertFalse(WarmCache.preload(context,sample.copy(headers=mapOf("Origin" to "https://example.org")),options,limit))
+        assertFalse(WarmCache.preload(context,sample,options,8L*1024*1024+1))
+        assertEquals(before,usage())
+        assertTrue(WarmCache.preload(context,sample,options,limit))
+        val stored=usage()-before
+        assertEquals(limit,stored)
+        assertTrue(WarmCache.preload(context,sample,options,limit))
+        assertEquals(before+stored,usage())
+        report("prefix requested=$limit actual=$stored replayDelta=${usage()-before-stored}")
     }
 
     @Test fun endAndAdvance() = runPlayer {

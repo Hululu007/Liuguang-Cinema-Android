@@ -3,6 +3,7 @@ package cn.liuguang.cinema.data
 import org.json.JSONArray
 import org.json.JSONObject
 import java.net.URI
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
 import java.util.Locale
 
@@ -16,15 +17,30 @@ fun String.sha256() = MessageDigest.getInstance("SHA-256").digest(toByteArray())
 fun ByteArray.sha256() = MessageDigest.getInstance("SHA-256").digest(this).hex()
 fun String.web(): Boolean = runCatching {
     val uri = URI(this)
-    uri.scheme?.lowercase() in setOf("http", "https") && !uri.host.isNullOrEmpty() && uri.userInfo == null &&
-        !any { it.isISOControl() }
+    if (uri.scheme?.lowercase() !in setOf("http","https") || uri.rawAuthority.isNullOrBlank() ||
+        '@' in uri.rawAuthority || any { it.isISOControl() || it.isWhitespace() || it == '\\' }) return false
+    // java.net.URI can classify a valid internationalized domain as a registry authority
+    // with no host. Use the same IDN mapping as the HTTP client, never accept user info.
+    if (uri.rawAuthority.any { it.code > 127 }) {
+        '%' !in uri.rawAuthority && toHttpUrlOrNull()?.let {
+            it.username.isEmpty() && it.password.isEmpty() && URI(it.toString()).host != null
+        } == true
+    } else !uri.host.isNullOrEmpty() && uri.userInfo == null && uri.port <= 65535
 }.getOrDefault(false)
 fun absolute(origin: String, raw: String): String {
     val value = raw.trim()
     if (value.isEmpty()) return ""
-    return runCatching { URI(origin).resolve(value).toASCIIString() }.getOrDefault(value)
+    return runCatching {
+        val resolved = URI(origin).resolve(value)
+        if (resolved.rawAuthority?.any { it.code > 127 } == true && resolved.toString().web())
+            resolved.toString().toHttpUrlOrNull()?.toString() ?: value
+        else resolved.toASCIIString()
+    }.getOrDefault(value)
 }
-fun String.label(): String = runCatching { URI(this).host }.getOrNull() ?: "本地文件"
+fun String.label(): String = runCatching {
+    val uri = URI(this)
+    uri.host ?: uri.rawAuthority?.substringBefore(':')?.takeIf { web() }
+}.getOrNull() ?: "本地文件"
 fun String.mediaUrl(): Boolean = web() && Regex(
     """(?i)\.(m3u8?|mpd|m4[av]|mov|webm|mkv|mp[34]|flac|ogg|aac|ts|wav|opus|flv|m2ts|mpg|mpeg|avi|iso)(?:[?#]|$)"""
 ).containsMatchIn(this)
@@ -106,17 +122,20 @@ data class Site(
 data class Repository(val origin: String, val name: String, val raw: JSONObject, val sites: List<Site>, val lives: List<LiveSource>,
                       val fromPeer: Boolean = false, val base: String = origin, val backup: String = "",
                       val automatic: Boolean = false, val usingBackup: Boolean = false,
-                      val updated: Long = System.currentTimeMillis(), val attempted: Long = updated) {
+                      val updated: Long = System.currentTimeMillis(), val attempted: Long = updated,
+                      val nested: Boolean = false) {
+    // Discovered URLs retain the public network boundary across refreshes and restarts.
+    val publicOrigin get() = fromPeer || nested
     val id by lazy { origin.sha256() }
     fun json() = JSONObject().put("origin",origin).put("name",name).put("config",raw).put("fromPeer",fromPeer)
         .put("base",base).put("backup",backup).put("automatic",automatic).put("usingBackup",usingBackup)
-        .put("updated",updated).put("attempted",attempted)
+        .put("updated",updated).put("attempted",attempted).put("nested",nested)
 
     companion object {
         fun restore(row: JSONObject) = CatalogCodec.repository(row.text("origin"),row.text("name"),row.getJSONObject("config"),
             row.optBoolean("fromPeer"),row.text("base",row.text("origin"))).copy(
             backup = row.text("backup"),automatic = row.optBoolean("automatic"),usingBackup = row.optBoolean("usingBackup"),
-            updated = row.optLong("updated"),attempted = row.optLong("attempted"))
+            updated = row.optLong("updated"),attempted = row.optLong("attempted"),nested = row.optBoolean("nested"))
     }
 }
 

@@ -11,6 +11,29 @@ import java.util.zip.GZIPOutputStream
 import okhttp3.HttpUrl.Companion.toHttpUrl
 
 class RepositoryInputTest {
+    @Test fun batchOnlyAcceptsWholeLinksAndPreservesUserOrder() {
+        val one="https://例子.测试/链接"
+        val two="http://天幕.测试:25678/config.json"
+        assertEquals(listOf(one,two),RepositoryInput.addresses(" \uFEFF$one\r\n\n$two\n$one\u200B"))
+        for (text in listOf("推荐 $two", "$one\n$two#失 效", "$one\n#EXTM3U",
+                """{"url":"$one"}""", "$one\ncontent://video", "$one\nhttp://guest@例子.测试/"))
+            assertTrue(RepositoryInput.addresses(text).isEmpty())
+        val many=(1..25).joinToString("\n") { "https://example.org/$it" }
+        assertEquals(RepositoryInput.ADDRESS_LIMIT+1,RepositoryInput.addresses(many).size)
+    }
+
+    @Test fun preferDirectForFirstOpenButKeepExplicitSelection() {
+        val source="https://example.org/config"
+        val first=Site(source,"none","占位",3,"unknown")
+        val extension=Site(source,"review","待核对",3,"csp_Fixture")
+        val online=Site(source,"direct","目录",1,"https://example.org/list")
+        fun result(vararg sites: Site) = ImportResult(listOf(Repository(source,"例",JSONObject(),sites.toList(),emptyList())),0)
+        assertEquals(online,result(first,extension,online).preferred(null))
+        assertEquals(extension,result(first,extension,online).preferred(extension.copy(name="此前选择")))
+        assertEquals(extension,result(first,extension).preferred(null))
+        assertNull(result().preferred(online))
+    }
+
     @Test fun syncedMediaKeepsItsScopeAcrossBookmarksAndReplay() {
         val linked = Film("public","42","星光",picture = "https://example.org/a.jpg",publicOnly = true)
         val saved = CatalogCodec.film(linked.bookmark(),linked.site)
@@ -67,6 +90,41 @@ class RepositoryInputTest {
             assertEquals("https://example.org/movie/api",site.directApi)
         }
         assertThrows(UserProblem::class.java) { RepositoryInput.text(gzip(ByteArray(4096)),limit = 96) }
+    }
+
+    @Test fun internationalHostIsAnAddressAndNeverUserInfo() {
+        val original = "http://示例.测试:8800/节目/列表"
+        assertTrue(original.web())
+        assertTrue(absolute(original,"../电影").startsWith("http://xn--"))
+        assertTrue(absolute(original,"../电影").web())
+        assertTrue(absolute(origin,original).web())
+        assertFalse(Net.isPublicWeb(original))
+        for (address in listOf("http://user@示例.测试/","http://@示例.测试/","http://地址.测试:80000/",
+                "https://地址.测试/\n","https://地址.测试\\@example.org","http:///示例.测试","file://示例.测试/"))
+            assertFalse(address,address.web())
+    }
+
+    @Test fun binaryPrefixesAndEmbeddedConfigFields() {
+        val sample = """{"sites":[{"key":"a","name":"示例","api":"./api","type":1}]}"""
+        val key = "fixture"
+        fun hex(data: ByteArray) = data.joinToString("") { "%02x".format(it.toInt() and 255) }
+        fun envelope(iv: String, binary: Boolean): String {
+            val header = "$#$key#$"
+            val cipher = javax.crypto.Cipher.getInstance("AES/CBC/PKCS5Padding")
+            cipher.init(javax.crypto.Cipher.ENCRYPT_MODE,
+                javax.crypto.spec.SecretKeySpec(key.padEnd(16,'0').toByteArray(),"AES"),
+                javax.crypto.spec.IvParameterSpec(iv.padEnd(16,'0').toByteArray()))
+            val body = hex(cipher.doFinal(sample.toByteArray()))
+            return if (binary) hex(header.toByteArray()) + body + hex(iv.toByteArray()) else header+body+iv
+        }
+        val encoded = Base64.getEncoder().encodeToString(sample.toByteArray())
+        val jpeg = byteArrayOf(-1,-40,1,42,42,3,-1,-39)
+        for (data in listOf(envelope("1234567890123",false),envelope("example-test1",true).chunked(18).joinToString("\n"),
+            RepositoryTransport.content(jpeg+sample.toByteArray()),RepositoryTransport.content(jpeg+"any**$encoded".toByteArray()),
+            "unused**other**$encoded")) assertEquals("示例",repository(data).sites.single().name)
+        for (bad in listOf(envelope("example-test1",true).dropLast(1), "2423zz2324"+"0".repeat(58),
+            envelope("1234567890123",false).replaceRange(13,14,"?")))
+            assertThrows(UserProblem::class.java) { repository(bad) }
     }
 
     @Test fun childrenAndPlaylists() {

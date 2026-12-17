@@ -41,29 +41,68 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `PlayerDeviceTest` | `-e media 1` | 解码、切换、定位、倍速、断网、离线和关闭。长稳态和姿态输入另有独立开关 |
 | `VideoMenuDeviceTest` | `-e videoMenu 1` | 播放菜单按钮、暂停意图、实际渲染视图和测试色条 |
 | `TelevisionDeviceTest` | `-e systemTv 1` | 每次用 `类名#方法名` 从空配置验证一条遥控路径 |
-| `StageReviewTest` | `-e review 1 -e palette all -e pages empty,liveOnly,catalog,detail,live,player,land` | 检查四套主题与横竖屏。输出放在模拟器调试包专用的 `files/review` |
+| `PictureDeviceTest` | `-e picture 1` | 合成片、显示能力与路径判断、开关切换及输出帧，需先准备下文中的文件 |
+| `ExternalPlayerDeviceTest` | `-e picture 1` | Android 10 及以上由独立测试 APK 接收视频，检查内容授权、起播位置及返回暂停状态 |
+| `PlayerSettingsDeviceTest` | `-e videoMenu 1` | 在空白调试配置中检查默认值、弹层选择与关闭 |
+| `RepositoryAddressDeviceTest` | `-e configTest 1 -e batch 1` | 专用模拟器依次验证批量导入、单独导入、刷新与加密存储重读。仅请求本人允许测试的配置 |
+| `StageReviewTest` | `-e review 1 -e palette all -e pages empty,liveOnly,catalog,detail,live,player,land,playback` | 检查四套主题与横竖屏。输出放在模拟器调试包专用的 `files/review` |
+
+仓库回归要分清用户直接输入的地址、集合发现的子地址与电脑同步地址。后两类在首次读取、加密存储重读、手动或定时刷新、备用地址和重定向时都保留公网限制。用 `RepositoryRefreshTest` 检查旧记录兼容及本机测试服务器的请求次数。导入和刷新不执行仓库组件。不要把真实仓库、访问凭据或测试输出放进提交。
 
 联动回归要在无痕关闭、未配对的空白调试配置中运行。可先运行 `VideoMenuDeviceTest`，保留同一配置再运行 `LinkedDeviceTest#windowsService`（由电脑端 `scripts/test-site-link-android.ps1` 提供临时邀请）。播放和遥控用例通过 `PlaybackTestSettings` 保存并恢复临时参数，包括无痕开关。联动测试会先确认本地已记录 41.412 秒。若前一用例遗留无痕，联动测试应直接报错，不得代替用户关闭隐私保护。
 
 提交前还要检查实际应用的导航、滚动、键盘输入、返回、横竖屏切换和系统权限拒绝。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 网络共享、HDR、振动、网盘登录等场景要有相应的设备或测试账号。
+
+## 画质回归
+
+使用支持 zscale、libx265、libaom-av1、libvpx-vp9 和 libx264 的 FFmpeg。本地生成的图案只用于判断像素、控件与解码路径。每次使用下面的命令前，核实目标是专用测试机。
+
+```powershell
+$encoder = (Get-Command ffmpeg).Source
+./qa/make-picture-media.ps1 -FFmpeg $encoder
+./qa/make-picture-media.ps1 -FFmpeg $encoder -AlternateCodecs
+./qa/make-picture-media.ps1 -FFmpeg $encoder -Calibration
+$target = '/sdcard/Android/data/cn.liuguang.cinema.debug/files/picture'
+adb -s $serial shell mkdir -p $target
+adb -s $serial push qa-private/picture/. "$target/"
+$runner = 'cn.liuguang.cinema.debug.test/androidx.test.runner.AndroidJUnitRunner'
+$case = 'cn.liuguang.cinema.PictureDeviceTest'
+adb -s $serial shell am instrument -w -r -e picture 1 -e decoder soft -e calibrate 1 -e class "$case#referenceSwatches" $runner
+adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e requireSmooth 1 -e class "$case#uhdDirect" $runner
+```
+
+- 无 HDR 输出的设备上，用 PixelCopy 比较 BT.709 参考片与 PQ、HLG 还原后的 8 个灰阶和 8 个彩色块。校准默认 AV1，可指定 `-e chartCodec VP9` 或 `-e chartCodec 8`。后者只核对 8 位传递函数。播放中切换用 `#hdr10` 与 `#hybridLogGamma`，默认 HEVC Main10。用其他解码器时明确加 `-e signalCodec AV1`、`VP9` 或 `8`，单独记下解码器、实测路径、输出帧与误差。
+- `#ijkMotion` 用含连续 B 帧的 60 fps 测试片检查 IJK。加 `-e decoder hardware` 或 `-e decoder soft` 分别测量，需要用 4K 样本时加 `-e ijkUhd 1`。两张 PixelCopy 取样需有变化。开启 `-e requireSmooth 1` 时，14 次 IJK 帧率读数的中位数需达到 57 fps 且无再缓冲。记录实际内核和解码器。IJK 的瞬时帧率不能替代 EXO 的累计丢帧计数。
+- `#sdrEnhancement` 在同一暂停帧比较像素。4K60 用例取约 7 秒窗口，严格判据为每秒输出至少 57 帧、丢帧率不超过 3%、无再缓冲。记录解码器与实测结果，包括未通过的窗口。模拟器的图案和能力判断均不能证明真机长播、杜比视界或 HDR 屏幕实际输出。真机应分原生屏、外接 HDR 屏和 SDR 屏实测，切换时检查音画与灰阶。
+- 配置验证输入应仅通过管道写到调试包的 `cache/qa-configs.txt`，每行一个已获准测试的地址，至多 12 个。仅在专用 SDK 模拟器上用 `run-as`，不得把地址放入命令参数、仓库或报告。用例消费后删除输入，使用临时加密存储，不加载目录组件。逐站搜索与解码要另外验证。
 
 ## 断网后回到点播
 
 - 先启动本地目录服务，在模拟器中导入测试仓库。关闭应用，在模拟器上断开唯一的网络，再冷启动。首次读取应出现「网络已断开，恢复连接后自动重试」。重新连接，确认目录请求只增加一次，仓库、搜索、详情与播放计数不变。
 - 仅当直连站点读取首页或新分类遇到连接错误，且系统没有默认网络时，才登记本次失败。HTTP 403、503、证书、内容格式、授权错误以及追加分页保留手动重试。Android 3.0 的正式包在断网冷启动后仍需手动重试。
 - 只有点播页在前台时才监听[默认网络变化](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)。安卓 8 起用链路属性回调确认地址可用，等待 650 毫秒避开瞬时抖动。局域网目录可以在没有公网验证的网络上恢复。回调里不调用同步网络查询。网络恢复、手动刷新、切源和退出前台均撤销监听。
-- 恢复前核对当前页面、仓库版本、站点实例和授权。断开时先切到「我的」，恢复连接不应在后台取片单。回到点播页才补一次。再次断开并换站后只应出现新站结果。等待时更改共享设置，提示应立即切换为手动重载，恢复后不发旧请求。对照「失效目录」返回的 HTTP 503，不应进入自动重试。
+- 恢复前核对当前页面、仓库版本、站点实例和授权。断开时先切到「我的」，恢复连接不应在后台取片单。回到点播页才补一次。再次断开并换站后只应出现新站结果。等待时更改共享设置，提示应立即切换为手动重载，恢复后不发旧请求。页面重新测量也不能自动续读第二页，用户向上滑动到列表尾部或点「加载下一页」后才继续翻页。对照「失效目录」返回的 HTTP 503，不应进入自动重试。
+
+## 从 3.0 覆盖升级的复验
+
+- 对照[平台的升级条件](https://developer.android.com/google/play/app-updates)，以正式签名的 APK 比对包名、版本和签名。发行校验额外要求 `versionCode` 递增。`-UpgradeFrom` 会检查旧包的生产包名及签名，比较 Android 8 的 v2 签名与新版验证结果。不能拿调试包替代正式包。
+- 在独立模拟器同一用户下安装原版 3.0，记录包管理器返回的 UID、首次安装时间和版本。导入本机测试仓，播放非首集并暂停，记下线路、集数、续播秒数、收藏和非默认主题或倍速。用隔离的电脑测试账号完成一次配对，关闭电脑端同步以便排除云端或联动重建数据的可能。不要保存配对码、设备密钥或可识别用户的截图。
+- 公开前，在第二个测试环境覆盖安装已校验的草稿 APK，例如用 `adb -s $serial install -r $apk`。不要卸载、清除数据、恢复备份或重新导入。确认首次安装时间及 UID 保持不变，版本从 `30000` 升到 `30001`。断网启动时保存的信息应可见。恢复网络后检查目录和续播。
+- 公开后，在保留旧版的设备上打开「我的 → 关于流光影院 → 检查更新」，确认显示「有新版本 3.0.1」，再点「查看新版本」。3.0 打开公开发布页，由浏览器下载，系统安装器确认后覆盖升级。若遇到域名解析问题，先到外观偏好搜索 DNS。记录应用内检查、下载和安装三个环节各自的结果。确认绑定能自动重连，不再申请配对码。检查更新不应再次推荐相同版本。
+- 在 3.0.1 验证数字内容地址能显示提供方文件名、更新页解析失败时能直接选择备用服务，以及上面的断网恢复场景。`ExternalMediaDeviceTest` 还覆盖已删除媒体、查询超时和取消时不能回写。
 
 ## 发布正式版
 
 1. 核实远端分支与标签，更新 `versionName`、`versionCode`、版本说明、原生依赖表及摘要。主分支的[构建工作流](.github/workflows/release.yml)需通过。确认新标签尚不存在后建立同名正式版草稿，保留空附件。
 2. 为已验证的提交推送新标签。标签构建会核对草稿、重新构建并校验 APK。下载当前提交的 `Android-verified-<SHA>` 归档，逐项比对 `commit.txt`、未签名 APK 与 SHA-256。签名密钥不进入 CI。
 3. 在维护者的 Windows 账户下用 PowerShell 7.4 运行下方脚本。首发创建全新身份时才传 `-Initialize`。同一应用后续升级必须保留原签名。密钥存放在用户目录的 `.android/Liuguang-Cinema-Android-release`，密码由 Windows 当前账户的 DPAPI 保护。该密文依赖原用户配置，单独复制到另一台设备不能保证可恢复。由密钥所有者另行制作、验证受保护的离线备份。
-4. 用 `Test-ReleaseApk.ps1 -Signed` 核对新旧系统的证书一致。构建工具 37 的指纹行前缀按签名方案变化。只匹配证书摘要，不能用公钥摘要代替。验证官方包时传入首页公布的签名指纹 `-ExpectedCertificate`。若缺少本地指纹文件，先从已确认的原始签名包和保管的签名证书核对身份，勿重新初始化密钥。
+4. 用 `Test-ReleaseApk.ps1 -Signed` 核对新旧系统的证书一致。补丁版本用 `-UpgradeFrom` 传入已核验的上一个正式 APK。构建工具 37 的指纹行前缀按签名方案变化。只匹配证书摘要，不能用公钥摘要代替。验证官方包时传入首页公布的签名指纹 `-ExpectedCertificate`。若缺少本地指纹文件，先从已确认的原始签名包和保管的签名证书核对身份，勿重新初始化密钥。
 5. 上传经过签名验证的 APK、原生组件源码包及每个文件的 SHA-256。重新下载草稿附件，确认文件大小和摘要。核对签名证书，在手机与电视测试启动和媒体播放。验证完成后才能公开，复查标签、下载链接和应用内更新检查。失败时保留草稿与日志，不覆盖已推送的标签。
 
 ```powershell
-./scripts/Sign-ReleaseApk.ps1 -Tag v3.0 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.apk
-./scripts/Test-ReleaseApk.ps1 -Tag v3.0 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.apk
-./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0-native-sources.zip
+./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.1 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.1.apk
+./scripts/Test-ReleaseApk.ps1 -Tag v3.0.1 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.1.apk `
+    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.apk `
+    -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
+./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.1-native-sources.zip
 ```

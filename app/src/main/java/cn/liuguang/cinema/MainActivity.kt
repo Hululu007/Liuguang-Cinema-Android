@@ -65,7 +65,7 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(player,split,theatre,multiWindow,inPip,light,darkHeader,awake,model.screen) {
                     val bars = WindowCompat.getInsetsController(window, window.decorView)
                     bars.isAppearanceLightStatusBars = light && !player && !darkHeader
-                    bars.isAppearanceLightNavigationBars = light && (!player || split == true) && model.screen != Screen.PlayerSettings
+                    bars.isAppearanceLightNavigationBars = light && (!player || split == true)
                     bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                     when {
                         multiWindow || inPip -> bars.show(WindowInsetsCompat.Type.systemBars())

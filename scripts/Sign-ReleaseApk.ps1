@@ -4,7 +4,7 @@
 param(
     [Parameter(Mandatory)][string]$Apk,
     [Parameter(Mandatory)][string]$Output,
-    [string]$Tag = 'v3.0',
+    [string]$Tag = 'v3.0.1',
     [switch]$Initialize,
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )

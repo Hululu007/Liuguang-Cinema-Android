@@ -3,7 +3,8 @@ package cn.liuguang.cinema.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -31,6 +32,8 @@ import cn.liuguang.cinema.player.*
 import kotlinx.coroutines.delay
 
 private data class Destination(val page: Screen,val depth: Int)
+private val pageArrival = CubicBezierEasing(.18f,.7f,.24f,1f)
+private val pageDeparture = CubicBezierEasing(.38f,0f,.7f,.5f)
 
 @Composable fun CinemaShell(model: CinemaModel, activity: MainActivity) {
     val layout = LocalLayout.current
@@ -76,14 +79,27 @@ private data class Destination(val page: Screen,val depth: Int)
         val engine by PlaybackService.instance.collectAsState()
         if (engine?.current?.audio == true) 158.dp else 88.dp
     } else 0.dp
-    val insets = if (model.screen.underStatusBar(layout))
+    // Each destination owns its top inset while the outgoing page is still visible.
+    // Moving the entire shell here made the source jump by the height of the status bar.
+    val insets = if (!layout.rail)
         WindowInsets.safeDrawing.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom) else WindowInsets.safeDrawing
+    val returnFromPlayer = remember { Animatable(1f) }
+    LaunchedEffect(player,layout.reduce,theatre) {
+        when {
+            layout.reduce || theatre -> returnFromPlayer.snapTo(1f)
+            player -> returnFromPlayer.snapTo(0f)
+            returnFromPlayer.value != 1f -> returnFromPlayer.animateTo(1f,tween(210,easing=pageArrival))
+        }
+    }
     val frame = if (player || tvHome || theatre && model.screen==Screen.Detail) Modifier else Modifier.windowInsetsPadding(insets)
         .padding(horizontal = layout.safeTv, vertical = layout.safeTv * .5f).imePadding()
     Box(Modifier.fillMaxSize().then(keyShortcuts).then(frame)) {
         if (!model.ready) CircularProgressIndicator(Modifier.align(Alignment.Center))
         else if (player) PlayerScreen(model, activity)
-        else Row(Modifier.fillMaxSize().pageLayer(page).padding(bottom=dockSpace)) {
+        else Row(Modifier.fillMaxSize().graphicsLayer {
+            alpha = returnFromPlayer.value
+            translationY = (1f-alpha)*offset*.55f
+        }.pageLayer(page).padding(bottom=dockSpace)) {
             Column(Modifier.weight(1f).then(if(tvRoot && !tvHome) Modifier.padding(top=layout.tvBarHeight) else Modifier)) {
                 Box(Modifier.weight(1f)) {
                     SharedTransitionLayout(Modifier.fillMaxSize()) {
@@ -95,25 +111,28 @@ private data class Destination(val page: Screen,val depth: Int)
                                 val tabs = initialState.depth == 1 && targetState.depth == 1
                                 val forward = targetState.depth >= initialState.depth
                                 val sign = if (tabs) {
-                                    if (targetState.page.ordinal > initialState.page.ordinal) 1 else -1
+                                    if (Screen.primary.indexOf(targetState.page) > Screen.primary.indexOf(initialState.page)) 1 else -1
                                 } else if (forward) 1 else -1
                                 // Fade through the canvas so small type and translucent panels never double up.
-                                val enter = fadeIn(tween(155,85,easing = glide))
-                                val leave = fadeOut(tween(85,easing = releaseLight))
+                                val enter = fadeIn(tween(178,72,easing = pageArrival))
+                                val leave = fadeOut(tween(95,easing = pageDeparture))
                                 when {
-                                    // Keep adjacent pages edge-to-edge. Overlapping translucent text
-                                    // made both pages unreadable while the glass dock was moving.
-                                    tabs && !layout.rail -> slideInHorizontally(tween(265,easing = glide)) { sign * it } togetherWith
-                                        slideOutHorizontally(tween(265,easing = glide)) { -sign * it }
-                                    tabs -> fadeIn(tween(135,80,easing = glide)) togetherWith
-                                        fadeOut(tween(90,easing = releaseLight))
+                                    // Move within a short reach of the active tab. The dock travels
+                                    // the full distance, the content never crosses an entire screen.
+                                    tabs && !layout.tv -> (enter + slideInHorizontally(tween(286,32,easing = pageArrival)) {
+                                        sign * minOf(it / 9,offset * 2)
+                                    }) togetherWith (leave + slideOutHorizontally(tween(128,easing = pageDeparture)) {
+                                        -sign * minOf(it / 18,offset)
+                                    })
+                                    tabs -> fadeIn(tween(135,65,easing = glide)) togetherWith
+                                        fadeOut(tween(80,easing = pageDeparture))
                                     targetState.page == Screen.Search -> (enter + slideInVertically(tween(210,easing = glide)) { -offset }) togetherWith leave
                                     initialState.page == Screen.Search && !forward -> enter togetherWith
                                         (leave + slideOutVertically(tween(150,easing = glide)) { -offset })
-                                    forward -> (enter + slideInHorizontally(tween(250,easing = glide)) { minOf(it/5,offset*3) }) togetherWith
+                                    forward -> (enter + slideInHorizontally(tween(300,24,easing = pageArrival)) { minOf(it/6,offset*3) }) togetherWith
                                         (leave + scaleOut(tween(170,easing = glide),targetScale = .983f))
                                     else -> (enter + scaleIn(tween(240,easing = glide),initialScale = .982f)) togetherWith
-                                        (leave + slideOutHorizontally(tween(180,easing = glide)) { minOf(it/6,offset*2) })
+                                        (leave + slideOutHorizontally(tween(146,easing = pageDeparture)) { minOf(it/7,offset*2) })
                                 }
                             }
                         }, label = "页面") { destination ->
@@ -122,6 +141,9 @@ private data class Destination(val page: Screen,val depth: Int)
                         val route = remember(screen,this,covers) { CoverRoute(screen,source,covers,this) }
                         CompositionLocalProvider(LocalCoverRoute provides route,LocalTvFocus provides tvFocus) {
                         holder.SaveableStateProvider(screen.name) {
+                            val status = if (layout.rail || screen.underStatusBar(layout)) Modifier
+                                else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                            Box(Modifier.fillMaxSize().then(status)) {
                             when (screen) {
                                 Screen.Home -> CompositionLocalProvider(LocalCatalogNotice provides if (headerNotice) notices else null) { Home(model) }
                                 Screen.Sources -> Sources(model)
@@ -144,6 +166,7 @@ private data class Destination(val page: Screen,val depth: Int)
                                 Screen.About -> About(model)
                                 Screen.Player -> Unit
                             }
+                            }
                         }
                         }
                     }
@@ -153,7 +176,14 @@ private data class Destination(val page: Screen,val depth: Int)
             }
         }
         if (model.ready && tvRoot && tvFocus != null) TvNavigation(model,tvFocus)
-        if (model.ready && dock) Box(Modifier.align(Alignment.BottomCenter)) { PhoneDock(model,page) }
+        if (model.ready && !theatre && !player) {
+            androidx.compose.animation.AnimatedVisibility(dock,Modifier.align(Alignment.BottomCenter),
+                enter=if (layout.reduce) EnterTransition.None else fadeIn(tween(180,50)) +
+                    slideInVertically(tween(280,35,easing=pageArrival)) { it / 2 },
+                exit=if (layout.reduce) ExitTransition.None else fadeOut(tween(115)) +
+                    slideOutVertically(tween(150,easing=pageDeparture)) { it / 3 }
+            ) { PhoneDock(model,page) }
+        }
         if (model.picker) SourcePicker(model)
         val shared = model.shareInput
         if (shared != null) key(shared) { ShareSheet(model,shared) }

@@ -31,7 +31,6 @@ import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.drop
 
 @Composable private fun HomeBar(model: CinemaModel, solid: Boolean, modifier: Modifier = Modifier) {
     val site = model.selected
@@ -277,10 +276,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val navHeight = inset + 59.dp
     var categoryHeight by remember(scale) { mutableStateOf(48.dp) }
     val showMenu = site != null && menu.isNotEmpty()
-    NextPage(state,page.more && !page.loading && page.problem.isBlank()) { model.load(more = true) }
-    LaunchedEffect(state) {
-        snapshotFlow { model.reselect }.drop(1).collect { if (layout.reduce) state.scrollToItem(0) else state.animateScrollToItem(0) }
-    }
+    NextCatalog(model,state,remaining.size)
     if (showFilter) FilterPanel(model,filters) { showFilter = false }
     val hasHero = site == null || featured.isNotEmpty()
     val grid = @Composable {
@@ -342,6 +338,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                     Action("切换站点",Icons.Outlined.Layers) { model.picker = true }
                 }
             }
+            recoveredPage(model, page)
             if (page.loading && films.isNotEmpty()) full("working") {
                 Row(Modifier.fillMaxWidth().padding(22.dp),horizontalArrangement = Arrangement.Center) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)

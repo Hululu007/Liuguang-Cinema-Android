@@ -2,6 +2,7 @@
 
 package cn.liuguang.cinema.player
 
+import cn.liuguang.cinema.BuildConfig
 import android.app.Notification
 import android.content.Context
 import androidx.core.net.toUri
@@ -58,7 +59,7 @@ object MediaNetwork {
                     if (!CastStart.allows(root,chain.request().url)) throw IOException("投屏地址超出当前媒体范围")
                     chain.proceed(chain.request())
                 }.build()
-            return OkHttpDataSource.Factory(scoped).setUserAgent("LiuguangCinema/3.0 (Android)")
+            return OkHttpDataSource.Factory(scoped).setUserAgent("LiuguangCinema/${BuildConfig.VERSION_NAME} (Android)")
         }
         val headers = item?.headers.orEmpty().filter { (key, value) ->
             key.lowercase() in setOf("origin","authorization","cookie","referer","user-agent","x-emby-token","accept-language") &&
@@ -75,7 +76,7 @@ object MediaNetwork {
             chain.proceed(out.build())
         }.build()
         val checked=if(ranges==null) client else client.newBuilder().addNetworkInterceptor(ranges).build()
-        return OkHttpDataSource.Factory(checked).setUserAgent(agent.ifBlank { "LiuguangCinema/3.0 (Android)" })
+        return OkHttpDataSource.Factory(checked).setUserAgent(agent.ifBlank { "LiuguangCinema/${BuildConfig.VERSION_NAME} (Android)" })
     }
 }
 

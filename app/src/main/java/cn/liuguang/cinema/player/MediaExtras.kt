@@ -2,6 +2,7 @@
 
 package cn.liuguang.cinema.player
 
+import cn.liuguang.cinema.BuildConfig
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
@@ -69,7 +70,7 @@ object MediaExtras {
         val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder()
             .addQueryParameter("track_name", title.substringBeforeLast('.'))
             .apply { if (artist.isNotBlank()) addQueryParameter("artist_name", artist) }.build()
-        val raw = org.json.JSONArray(Net.read(url.toString(), mapOf("User-Agent" to "LiuguangCinema/3.0 (https://github.com/binchen6/Liuguang-Cinema-Android)"), publicOnly = true).text())
+        val raw = org.json.JSONArray(Net.read(url.toString(), mapOf("User-Agent" to "LiuguangCinema/${BuildConfig.VERSION_NAME} (https://github.com/binchen6/Liuguang-Cinema-Android)"), publicOnly = true).text())
         return raw.objects().firstOrNull { it.text("syncedLyrics").isNotBlank() }?.text("syncedLyrics")
             ?: throw UserProblem("没有匹配的逐行歌词，请尝试导入 LRC 文件")
     }

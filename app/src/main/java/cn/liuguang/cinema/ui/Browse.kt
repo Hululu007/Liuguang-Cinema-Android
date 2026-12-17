@@ -26,19 +26,37 @@ import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.first
 
 fun LazyGridScope.full(name: String, content: @Composable () -> Unit) =
     item(key = name, span = { GridItemSpan(maxLineSpan) }) { content() }
 
-@Composable internal fun NextPage(state: LazyGridState, enabled: Boolean, fillFirstScreen: Boolean = true, next: () -> Unit) {
+@Composable internal fun NextPage(state: LazyGridState, enabled: Boolean, fillFirstScreen: Boolean = true,
+                                  awaitScroll: Boolean = false, rows: Int = 0, next: () -> Unit) {
     val latest by rememberUpdatedState(next)
-    LaunchedEffect(state, enabled, fillFirstScreen) {
-        if (enabled) snapshotFlow {
+    LaunchedEffect(state, enabled, fillFirstScreen, awaitScroll, rows) {
+        if (!enabled) return@LaunchedEffect
+        // Reconnecting grants one request. A remeasure or restored scroll offset isn't a new gesture.
+        if (awaitScroll) snapshotFlow { state.isScrollInProgress && state.canScrollBackward }.first { it }
+        fun nearEnd(): Boolean {
             val info = state.layoutInfo
-            val last = info.visibleItemsInfo.lastOrNull()?.index ?: -20
+            // Fast cached responses can arrive before a layout pass. The previous
+            // footer must never be mistaken for the end of newly appended content.
+            if (info.totalItemsCount < rows) return false
+            val last = info.visibleItemsInfo.lastOrNull()?.index ?: return false
             val moved = state.firstVisibleItemIndex != 0 || state.firstVisibleItemScrollOffset != 0
-            info.totalItemsCount > 0 && (fillFirstScreen && last >= info.totalItemsCount-1 || moved && last >= info.totalItemsCount-4)
-        }.distinctUntilChanged().collect { if (it) latest() }
+            return info.totalItemsCount > 0 && (fillFirstScreen && !state.canScrollForward &&
+                last == info.totalItemsCount-1 || moved && last >= info.totalItemsCount-4)
+        }
+        // The previous loading/error rows are still in layoutInfo when data arrives.
+        // Wait for measurement and check again before requesting the next page.
+        snapshotFlow { nearEnd() }.distinctUntilChanged().collectLatest { reached ->
+            if (reached) {
+                withFrameNanos { }
+                if (nearEnd()) latest()
+            }
+        }
     }
 }
 

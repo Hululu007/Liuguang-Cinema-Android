@@ -11,6 +11,22 @@ import java.util.zip.GZIPInputStream
 /** Text and data envelopes only. No expression evaluation, class loading or executable URL schemes. */
 internal object RepositoryInput {
     const val LIMIT = 6 * 1024 * 1024
+    const val ADDRESS_LIMIT = 12
+
+    /** Recognize only whole lines, never scrape links from comments, JSON or a playlist.
+     * Return one over the limit so the UI can reject rather than silently truncate. */
+    fun addresses(input: String): List<String> {
+        if (input.length > 262144) return emptyList()
+        val urls = linkedSetOf<String>()
+        for (line in input.lineSequence()) {
+            val candidate = line.trim().trim('\uFEFF','\u200B').trim()
+            if (candidate.isEmpty()) continue
+            if (candidate.length > 4096 || !candidate.web()) return emptyList()
+            urls.add(candidate)
+            if (urls.size > ADDRESS_LIMIT) break
+        }
+        return urls.toList()
+    }
 
     fun text(input: ByteArray, hint: String = "", limit: Int = LIMIT): String {
         if (input.size > limit) throw UserProblem("文件超过容量限制")
@@ -36,7 +52,7 @@ internal object RepositoryInput {
     private fun unwrap(value: String): String {
         val raw = value.trim().trimStart('\uFEFF').trimStart()
         if (raw.startsWith("{") || raw.startsWith("[") || raw.startsWith("//") || raw.startsWith("/*")) return raw
-        val payload = raw.substringAfter("**").substringAfter("base64,").removePrefix("base64://").filterNot(Char::isWhitespace)
+        val payload = raw.substringAfterLast("**").substringAfter("base64,").removePrefix("base64://").filterNot(Char::isWhitespace)
         if (payload.length <= LIMIT * 4 / 3 + 4) {
             val decoded = runCatching {
                 val decoder = if ('-' in payload || '_' in payload) Base64.getUrlDecoder() else Base64.getDecoder()
@@ -104,7 +120,7 @@ internal object RepositoryInput {
             return JSONObject().put("lives",JSONArray().put(JSONObject().put("name",origin.label())
                 .put("url",origin.takeIf(String::web).orEmpty()).put("inline",raw)))
         }
-        val content = clean(raw)
+        val content = clean(RepositoryTransport.unpack(raw.trimEnd()) ?: raw)
         if (content.trimStart().startsWith("[")) {
             val rows = JSONArray(content)
             val documents = rows.objects()

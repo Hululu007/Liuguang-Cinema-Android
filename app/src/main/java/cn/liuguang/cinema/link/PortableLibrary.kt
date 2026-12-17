@@ -171,9 +171,9 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
 internal suspend fun readSharedRepository(row: SyncRow): Repository? {
     if (row.scope != REPOS || !SyncRow.publicRepository(row.id)) return null
     return try {
-        val answer = Net.read(row.id,publicOnly = true,timeoutSeconds = 9)
+        val answer = RepositoryTransport.fetch(row.id,publicOnly = true,timeoutSeconds = 9)
         require(SyncRow.publicRepository(answer.url))
-        val config = RepositoryInput.document(answer.catalogText(),answer.url)
+        val config = RepositoryInput.document(RepositoryTransport.content(answer),answer.url)
         val repo = CatalogCodec.repository(row.id,row.title,config,fromPeer = true,address = answer.url)
         repo.takeIf { it.sites.isNotEmpty() || it.lives.isNotEmpty() }
     } catch (e: CancellationException) { throw e }

@@ -18,6 +18,7 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import cn.liuguang.cinema.*
+import kotlinx.coroutines.launch
 
 @Composable fun Field(label: String, value: String, modifier: Modifier = Modifier, secret: Boolean = false,
                       lines: Int = 1, limit: Int = 4096, number: Boolean = false, decimal: Boolean = false,
@@ -43,6 +44,9 @@ import cn.liuguang.cinema.*
             if (show) "隐藏" else "显示") { show = !show } }), shape = controlRadius)
 }
 
+// A choice commits once, then stays composed until the sheet has finished hiding.
+internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?> { null }
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable internal fun CinemaSheet(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     val layout = LocalLayout.current
@@ -63,7 +67,21 @@ import cn.liuguang.cinema.*
     }
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val shape = RoundedCornerShape(topStart = 28.dp,topEnd = 28.dp)
-    ModalBottomSheet(onDismissRequest = dismiss,sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
+    val scope = rememberCoroutineScope()
+    var closing by remember { mutableStateOf(false) }
+    val submit: (() -> Unit) -> Unit = { commit ->
+        if (!closing) {
+            closing = true
+            commit()
+            if (layout.reduce) dismiss()
+            else scope.launch {
+                try { sheet.hide() } finally {
+                    if (!sheet.isVisible) dismiss() else closing = false
+                }
+            }
+        }
+    }
+    ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() },sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
         scrimColor = Color(0x8206111b)) {
         Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,palette.surface.copy(.985f))
@@ -73,9 +91,9 @@ import cn.liuguang.cinema.*
                 .size(36.dp,4.dp).background(palette.outline.copy(.44f),glassPill))
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f),style = typography.titleLarge,fontWeight = FontWeight.Bold)
-                Tool(Icons.Outlined.Close,"关闭",dismiss)
+                Tool(Icons.Outlined.Close,"关闭") { submit {} }
             }
-            content()
+            CompositionLocalProvider(LocalSheetSubmit provides submit) { content() }
         }
     }
 }

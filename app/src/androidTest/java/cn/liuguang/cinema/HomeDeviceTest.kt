@@ -15,7 +15,10 @@ import org.junit.Assume.assumeTrue
 /** Only run against a fresh, disposable debug profile and qa/catalog-server.mjs. */
 class HomeDeviceTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
-    private val model get() = ui.activity.model
+    @get:Rule val preferences = PlaybackTestSettings()
+    // Fetch once per activity. Reading the rule's activity inside waitUntil calls
+    // waitForIdleSync while the test clock is trying to advance a fling.
+    private val model by lazy { ui.activity.model }
     private fun report(message: String) = InstrumentationRegistry.getInstrumentation().sendStatus(0,android.os.Bundle().apply {
         putString("stream","\nQA $message\n")
     })
@@ -36,6 +39,7 @@ class HomeDeviceTest {
             "Use an empty emulator. Other repositories must never participate in this test."
         }
         removeFixtures()
+        preferences.set(model.store,"pinnedSites" to org.json.JSONArray())
     }
     @After fun removeFixtures() {
         if (InstrumentationRegistry.getArguments().getString("catalog") != "1" ||
@@ -99,8 +103,22 @@ class HomeDeviceTest {
             ready { !page.loading && page.problem.isEmpty() && page.current.films.isNotEmpty() }
             Thread.sleep(1400)
             assertTrue(model.page.current.films.all { it.site == second.hash })
+            val restored = counters()
+            assertEquals(before.getInt("browse")+2, restored.getInt("browse"))
+            assertTrue(model.page.recovered && model.page.more && model.page.current.page == 1)
+            report("Reconnect: exactly one request per failed site, testing scroll to page 2")
+            ui.onNodeWithTag("vod-list").performTouchInput {
+                // Drag one viewport, then hold before releasing. A fling can legitimately
+                // cross the next page while it is being appended by the local fixture.
+                down(percentOffset(.5f,.78f))
+                repeat(12) { moveTo(percentOffset(.5f,.78f - (it+1)*.05f),40) }
+                moveTo(percentOffset(.5f,.18f),225)
+                up()
+            }
+            ready { !page.loading && page.current.page >= 2 }
+            assertFalse(model.page.recovered)
             val after = counters()
-            assertEquals(before.getInt("browse")+2, after.getInt("browse"))
+            assertEquals(restored.getInt("browse")+1, after.getInt("browse"))
             for (key in listOf("repository", "search", "detail", "play"))
                 assertEquals(key, before.getInt(key), after.getInt(key))
 
@@ -138,6 +156,25 @@ class HomeDeviceTest {
         ready { screen == Screen.Home }
         ui.onNodeWithTag("vod-empty").assertIsDisplayed()
     }
+    @Test fun multiLineInputRequiresReviewAndKeepsPartialSuccess() {
+        ui.onNodeWithText("导入片源").performClick()
+        ready { screen == Screen.Sources }
+        ui.onNodeWithText("链接或配置文本").performTextReplacement("$box\n$dead\n$box")
+        ui.onNodeWithText("批量导入").performScrollTo().performClick()
+        ui.onNodeWithText("确认这 2 个仓库地址").assertIsDisplayed()
+        ui.onNodeWithText("取消").performScrollTo().performClick()
+        ui.waitForIdle()
+        assertTrue(model.catalog.entries.value.isEmpty())
+        ui.onNodeWithText("批量导入").performScrollTo().performClick()
+        ui.onNodeWithText("确认导入").performScrollTo().performClick()
+        ready { !busy && selected?.key=="local-0" && !page.loading }
+        assertEquals(listOf(box),model.catalog.entries.value.map { it.origin })
+        assertTrue(model.message.contains("第 2 个地址未读到内容"))
+        ui.runOnIdle { model.back() }
+        ready { screen==Screen.Home }
+        ui.onNodeWithTag("vod-featured").assertIsDisplayed()
+    }
+
     @Test fun importedCatalogFiltersPagesAndRestoresPosition() {
         loadFilms()
         ui.onNodeWithTag("vod-empty").assertDoesNotExist()

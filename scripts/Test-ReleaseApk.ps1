@@ -3,12 +3,13 @@
 param(
     [Parameter(Mandatory)][string]$Apk,
     [switch]$Signed,
+    [string]$UpgradeFrom,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedCertificate,
-    [string]$Tag = 'v3.0',
+    [string]$Tag = 'v3.0.1',
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )
 $ErrorActionPreference = 'Stop'
-if ($ExpectedCertificate -and !$Signed) { throw 'Use -Signed to check the signing identity' }
+if (($ExpectedCertificate -or $UpgradeFrom) -and !$Signed) { throw 'Use -Signed to check the signing identity or upgrade path' }
 $path = (Resolve-Path -LiteralPath $Apk).Path
 $tool = if ($IsWindows) { '.exe' } else { '' }
 if ($Tag -notmatch '^v([1-9]\d{0,5})\.(0|[1-9]\d?)(?:\.(0|[1-9]\d?))?$') { throw 'Stable tag required' }
@@ -86,8 +87,8 @@ try {
         }
     }
 } finally { $zip.Dispose() }
-if ($Signed) {
-    $report = & java -jar (Join-Path $BuildTools 'lib/apksigner.jar') verify --verbose --print-certs $path
+function Get-VerifiedReleaseIdentity([string]$PackagePath) {
+    $report = & java -jar (Join-Path $BuildTools 'lib/apksigner.jar') verify --verbose --print-certs $PackagePath
     if ($LASTEXITCODE -or !($report -match '^Verified using v2 .+: true$') -or
         !($report -match '^Verified using v3 .+: true$') -or !($report -match '^Number of signers: 1$') -or
         ($report -match 'CN=Android Debug')) { throw 'Release signature verification failed' }
@@ -102,12 +103,28 @@ if ($Signed) {
         return $digests[0]
     }
     $fingerprint = Get-SigningDigest $report
-    $legacy = & java -jar (Join-Path $BuildTools 'lib/apksigner.jar') verify --min-sdk-version 26 --max-sdk-version 27 --verbose --print-certs $path
+    $legacy = & java -jar (Join-Path $BuildTools 'lib/apksigner.jar') verify --min-sdk-version 26 --max-sdk-version 27 --verbose --print-certs $PackagePath
     if ($LASTEXITCODE -or !($legacy -match '^Verified using v2 .+: true$') -or
         !($legacy -match '^Number of signers: 1$') -or (Get-SigningDigest $legacy) -ne $fingerprint) {
         throw 'Android 8 and later versions must verify the same certificate'
     }
+    return $fingerprint
+}
+if ($Signed) {
+    $fingerprint = Get-VerifiedReleaseIdentity $path
     if ($ExpectedCertificate -and $ExpectedCertificate -ne $fingerprint) { throw 'Unexpected release certificate' }
+    if ($UpgradeFrom) {
+        $previous = (Resolve-Path -LiteralPath $UpgradeFrom).Path
+        $prior = & (Join-Path $BuildTools "aapt$tool") dump badging $previous
+        if ($LASTEXITCODE -or ($prior -match '^application-debuggable') -or
+            $prior[0] -cnotmatch "^package: name='cn\.liuguang\.cinema' versionCode='([0-9]+)' ") {
+            throw 'Previous APK must be the production app'
+        }
+        $previousCode = [long]$Matches[1]
+        if ($previousCode -le 0 -or $previousCode -ge $code) { throw 'An upgrade must increase versionCode' }
+        if ((Get-VerifiedReleaseIdentity $previous) -ne $fingerprint) { throw 'Upgrade certificate mismatch' }
+        "PASS cn.liuguang.cinema $previousCode -> $code, same verified signer on API 26 and later"
+    }
     "Signer #1 certificate SHA-256 digest: $fingerprint"
 }
 "PASS $Tag ($code), API 26–37, TV and mobile launchers, 3 ABIs, IJK 15 checksums, ELF64/ZIP 16 KiB, signed check=$Signed"

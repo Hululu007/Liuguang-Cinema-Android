@@ -3,7 +3,11 @@ package com.github.catvod.utils;
 import android.content.Context;
 import com.github.catvod.Init;
 import java.io.File;
+import java.io.FileOutputStream;
 import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 
@@ -51,6 +55,10 @@ public final class Path {
     public static File root() { return base("files"); }
     public static File files() { return base("files"); }
     public static File cache() { return base("cache"); }
+    public static File jar() { return mkdir(new File(cache(), "jar")); }
+    public static File jar(String name) { return new File(jar(), Util.md5(name == null ? "" : name) + ".jar"); }
+    public static File cache(String name) { return new File(cache(), name); }
+    public static File files(String name) { return new File(files(), name); }
     public static File tv() { return files(); }
     public static File sd() { return files(); }
     public static File d() { return files(); }
@@ -105,5 +113,59 @@ public final class Path {
             if (children != null) for (File child : children) clear(child);
         }
         file.delete();
+    }
+    public static File download(String url) {
+        if (url == null || url.trim().isEmpty()) return null;
+        String name = Util.getFileName(url.trim());
+        if (name.isEmpty()) name = "download-" + Integer.toHexString(url.hashCode());
+        name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (name.length() > 120) name = name.substring(0, 120);
+        return download(url.trim(), new File(jar(), name));
+    }
+    public static File download(String url, File file) {
+        if (url == null || url.trim().isEmpty() || file == null) return null;
+        try {
+            File target = file;
+            if (target.isDirectory()) {
+                String name = Util.getFileName(url.trim());
+                if (name.isEmpty()) name = "download-" + Integer.toHexString(url.hashCode());
+                name = name.replaceAll("[^A-Za-z0-9._-]", "_");
+                if (name.length() > 120) name = name.substring(0, 120);
+                target = new File(target, name);
+            }
+            if (target.isFile() && target.length() > 0) return target;
+            File parent = target.getParentFile();
+            if (parent != null && !parent.exists()) parent.mkdirs();
+            HttpURLConnection connection = (HttpURLConnection) new URL(url.trim()).openConnection();
+            connection.setInstanceFollowRedirects(true);
+            connection.setConnectTimeout(15000);
+            connection.setReadTimeout(20000);
+            connection.setRequestProperty("User-Agent", Util.CHROME);
+            try {
+                int code = connection.getResponseCode();
+                if (code < 200 || code > 299) return null;
+                File temp = new File(target.getParentFile(), target.getName() + ".part");
+                long total = 0;
+                try (InputStream input = connection.getInputStream(); FileOutputStream output = new FileOutputStream(temp)) {
+                    byte[] buffer = new byte[16384];
+                    int read;
+                    while ((read = input.read(buffer)) >= 0) {
+                        total += read;
+                        if (total > MAX) { temp.delete(); return null; }
+                        output.write(buffer, 0, read);
+                    }
+                }
+                if (target.exists()) target.delete();
+                if (!temp.renameTo(target)) { temp.delete(); return null; }
+                return target;
+            } finally { connection.disconnect(); }
+        } catch (Exception ignored) { return null; }
+    }
+    public static File download(String url, String name) {
+        if (url == null || url.trim().isEmpty()) return null;
+        String safe = (name == null ? "" : name).replaceAll("[^A-Za-z0-9._-]", "_");
+        if (safe.isEmpty()) return download(url);
+        if (safe.length() > 120) safe = safe.substring(0, 120);
+        return download(url.trim(), new File(jar(), safe));
     }
 }

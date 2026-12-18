@@ -159,6 +159,93 @@ class DirectoryCompatibilityTest {
         assertFalse(Net.isPublicEndpoint("http://user:pass@example.org:25252/a.js"))
     }
 
+    @Test fun jarFirstClassLoaderKeepsFrameworkParentFirstAndTriesJarBeforeHost() {
+        var lookups = 0
+        val host = JarFirstClassLoader::class.java.classLoader ?: ClassLoader.getSystemClassLoader()
+        val loader = JarFirstClassLoader(host) { name ->
+            lookups++
+            if (name == "fixture.JarOnly") String::class.java else throw ClassNotFoundException(name)
+        }
+        assertFalse(JarFirstClassLoader.preferParent("com.github.catvod.utils.Util"))
+        assertFalse(JarFirstClassLoader.preferParent("com.github.catvod.Init"))
+        assertFalse(JarFirstClassLoader.preferParent("com.github.catvod.net.OkHttp"))
+        assertFalse(JarFirstClassLoader.preferParent("okhttp3.OkHttpClient"))
+        assertTrue(JarFirstClassLoader.preferParent("android.content.Context"))
+        assertTrue(JarFirstClassLoader.preferParent("androidx.compose.runtime.State"))
+        assertTrue(JarFirstClassLoader.preferParent("org.json.JSONObject"))
+        assertTrue(JarFirstClassLoader.preferParent("com.github.catvod.crawler.Spider"))
+        assertTrue(JarFirstClassLoader.preferParent("com.github.catvod.crawler.SpiderDebug"))
+        assertEquals(String::class.java, loader.loadClass("fixture.JarOnly"))
+        assertEquals(1, lookups)
+        loader.loadClass("java.lang.StringBuilder")
+        assertEquals(1, lookups)
+        assertEquals(kotlin.Unit::class.java, loader.loadClass("kotlin.Unit"))
+        assertTrue(lookups >= 2)
+        assertFalse(loader.owns(String::class.java))
+    }
+
+    @Test fun localImportRelaxesDeclaredDigestButDefaultVerifyStaysStrict() {
+        val bytes = archive("classes.dex")
+        val spec = DirectoryPackage.parse("https://example.org/local.jar;md5;${"0".repeat(32)}")
+        assertThrows(UserProblem::class.java) { spec.verify(bytes) }
+        assertEquals(bytes.sha256(), spec.verify(bytes, strictChecksum = false))
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
+        val zip = png + ByteArray(900_000) + bytes
+        assertEquals(8 + 900_000, DirectoryPackage.zipOffset(zip))
+    }
+
+    @Test fun placeholderLoadingListsAreDetectedButNormalCataloguesAreNot() {
+        assertTrue(DirectoryPlaceholder.isPlaceholder("""{"class":[],"list":[{"vod_id":"1","vod_name":"爬虫组件加载中"}]}"""))
+        assertTrue(DirectoryPlaceholder.isPlaceholder("初始化中"))
+        assertFalse(DirectoryPlaceholder.isPlaceholder("""{"list":[{"vod_id":"1","vod_name":"实际影片"}]}"""))
+        val many = (1..9).joinToString(",") { """{"vod_id":"$it","vod_name":"加载中$it"}""" }
+        assertFalse(DirectoryPlaceholder.isPlaceholder("""{"list":[$many]}"""))
+    }
+
+    @Test fun writableDexFailureTriggersUmaskRetryOnlyOnAndroid14Plus() {
+        assertEquals(0b010_111_111, DirectoryInitPolicy.RETRY_UMASK)
+        assertTrue(DirectoryInitPolicy.isWritableDclFailure(
+            java.lang.reflect.InvocationTargetException(SecurityException("Writable dex file is not allowed")), 34))
+        assertTrue(DirectoryInitPolicy.isWritableDclFailure(UnsatisfiedLinkError("writable"), 35))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(SecurityException("x"), 33))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(IllegalArgumentException("x"), 36))
+    }
+
+    @Test fun runtimeLruIsolatesSessionsBoundsSizeAndDisposesEvictedWhenIdle() {
+        val closed = mutableListOf<String>()
+        val lru = RuntimeLru<String>(6) { closed += it }
+        val held = lru.acquire("a") { "rt-a" }
+        assertEquals("rt-a", held.value)
+        val secondA = lru.acquire("a") { error("duplicated runtime") }
+        assertEquals("rt-a", secondA.value)
+        secondA.release()
+        for (i in 2..7) {
+            val lease = lru.acquire("k$i") { "rt-k$i" }
+            assertEquals("rt-k$i", lease.value)
+            lease.release()
+        }
+        assertTrue("rt-a" !in closed)
+        held.release()
+        assertEquals("rt-a", closed.last())
+        assertFalse("rt-k1" in closed)
+        val first = lru.acquire("x") { "rt-x" }
+        val other = lru.acquire("y") { "rt-y" }
+        assertEquals("rt-x", first.value)
+        assertEquals("rt-y", other.value)
+        first.release()
+        other.release()
+    }
+
+    @Test fun localDirectoryPolicyAutoEnablesOnlyNonPeerAndDedupesSameJarUrl() {
+        val local = Site("https://example.org/a.json", "a", "A", 3, "csp_X", jar = "https://example.org/app.jar")
+        val otherSource = local.copy(source = "https://example.org/b.json", key = "b")
+        assertTrue(LocalDirectoryPolicy.needsAuto(local))
+        assertFalse(LocalDirectoryPolicy.needsAuto(local.copy(fromPeer = true)))
+        assertEquals(LocalDirectoryPolicy.autoKey(local), LocalDirectoryPolicy.autoKey(otherSource))
+        assertNotEquals(LocalDirectoryPolicy.autoKey(local),
+            LocalDirectoryPolicy.autoKey(local.copy(jar = "https://example.org/other.jar")))
+    }
+
     @Test fun biliVerificationStoresSessionAndTriggersOnRiskControl() = runBlocking {
         var stage = 0
         val directory = BiliDirectory { url, headers ->

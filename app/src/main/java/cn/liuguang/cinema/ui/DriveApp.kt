@@ -52,9 +52,11 @@ internal fun LoginSite.destinationLinks(content: String): List<String> {
     when (this) {
         LoginSite.BILI -> links.add("bilibili://browser?url=$encoded")
         LoginSite.ALI -> {
-            links.add("smartdrive://webview?url=$encoded")
-            links.add("alipan://webview?url=$encoded")
-            links.add("https://www.alipan.com/applink?url=$encoded")
+            // Direct native confirmation URLs only. The alipan WebView wrapper rejects
+            // external pages with "目标地址不在名单范围内", so never wrap the challenge URL.
+            if (parsed?.host == "passport.aliyundrive.com") {
+                links.add(parsed.newBuilder().host("passport.alipan.com").build().toString())
+            }
         }
         LoginSite.QUARK -> {
             // Direct Quark scan-confirm endpoint skips the su.quark.cn shortlink download interstitial.
@@ -99,6 +101,30 @@ internal fun LoginSite.launchVerifiedClient(context: Context): Boolean {
         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     } ?: return false
     return runCatching { context.startActivity(intent); true }.getOrDefault(false)
+}
+
+/** Opens the verified official client's scanner when supported; otherwise launches the verified client itself. */
+internal fun LoginSite.openScannerOrClient(context: Context): Boolean {
+    val pm = context.packageManager
+    if (this == LoginSite.ALI) {
+        val pkg = installedClient(context)
+        if (pkg != null) {
+            for (link in listOf("smartdrive://scan", "alipan://scan")) {
+                val base = Intent(Intent.ACTION_VIEW, link.toUri()).setPackage(pkg)
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                val component = runCatching {
+                    @Suppress("DEPRECATION")
+                    pm.queryIntentActivities(base, PackageManager.MATCH_DEFAULT_ONLY)
+                        .firstOrNull { it.activityInfo?.let { info ->
+                            info.packageName == pkg && info.exported && info.enabled && info.applicationInfo.enabled
+                        } == true }?.activityInfo?.let { ComponentName(it.packageName, it.name) }
+                }.getOrNull() ?: continue
+                if (runCatching { context.startActivity(base.setComponent(component)); true }.getOrDefault(false))
+                    return true
+            }
+        }
+    }
+    return launchVerifiedClient(context)
 }
 
 internal fun Provider.loginHost(uri: Uri): Boolean = !server && uri.scheme == "https" &&

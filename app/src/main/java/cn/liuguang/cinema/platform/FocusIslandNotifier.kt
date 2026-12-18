@@ -35,6 +35,8 @@ object NotificationChannels {
     const val UPDATES = "updates"
     /** Silent IMPORTANCE_HIGH channel required for Android 16+ Promoted Ongoing & HyperOS Super Island capsules. */
     const val LIVE_ISLAND = "live_island_v2"
+    /** Dedicated high-importance channel so authorization completion always shows a Heads-Up banner. */
+    const val AUTH = "auth_complete"
     val all = listOf(MEDIA, LINK, DOWNLOADS, UPDATES, LIVE_ISLAND)
 
     fun ensure(context: Context) {
@@ -65,6 +67,11 @@ object NotificationChannels {
                 description = "播放进度、下载进度与电脑联动实况胶囊（静默无震动）"
                 setShowBadge(false)
                 setSound(null, null)
+                enableVibration(false)
+            })
+            manager.createNotificationChannel(NotificationChannel(AUTH, "授权完成提醒", NotificationManager.IMPORTANCE_HIGH).apply {
+                description = "网盘与 B 站授权完成后的悬浮横幅，点击可一键返回流光影院"
+                setShowBadge(true)
                 enableVibration(false)
             })
         }
@@ -413,7 +420,6 @@ object FocusIslandNotifier {
     /** Floating Super Island / heads-up return banner fired the instant cloud/Bili authorization completes in background. */
     fun showAuthCompleteIsland(context: Context, store: Vault?, clientName: String, accountName: String = "") {
         val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (!isEnabled(store)) return
         runCatching {
             NotificationChannels.ensure(context)
             val cleanClient = CinemaShare.sanitizeText(clientName, 24).ifBlank { "客户端" }
@@ -422,7 +428,7 @@ object FocusIslandNotifier {
             else "授权已确认 · 点此一键返回流光影院"
             val payload = FocusPayload(
                 id = "auth_done",
-                channel = NotificationChannels.LIVE_ISLAND,
+                channel = NotificationChannels.AUTH,
                 title = "${cleanClient}授权成功",
                 content = detail,
                 state = "授权完成",
@@ -437,9 +443,10 @@ object FocusIslandNotifier {
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val open = PendingIntent.getActivity(context, 69,
                 Intent(context, MainActivity::class.java)
-                    .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
+                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT),
                 flags)
-            val builder = Notification.Builder(context, NotificationChannels.LIVE_ISLAND)
+            val builder = Notification.Builder(context, NotificationChannels.AUTH)
                 .setSmallIcon(R.drawable.notification)
                 .setContentTitle(payload.title)
                 .setContentText(payload.content)
@@ -447,7 +454,7 @@ object FocusIslandNotifier {
                 .setContentIntent(open)
                 .setAutoCancel(true)
                 .setCategory(Notification.CATEGORY_STATUS)
-                .addAction(Notification.Action.Builder(null, "返回流光影院", open).build())
+                .addAction(Notification.Action.Builder(null, "立即返回流光影院", open).build())
             apply(context, builder, payload, useProgressStyle = false)
             manager.notify(AUTH_ISLAND_ID, builder.build())
         }

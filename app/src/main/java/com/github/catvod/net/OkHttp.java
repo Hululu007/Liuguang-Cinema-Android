@@ -9,6 +9,7 @@ import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.TimeUnit;
 import okhttp3.Call;
 import okhttp3.MediaType;
 import okhttp3.OkHttpClient;
@@ -25,6 +26,14 @@ public final class OkHttp {
     private static final MediaType FORM = MediaType.get("application/x-www-form-urlencoded; charset=utf-8");
 
     public static OkHttpClient client() { return Spider.client(); }
+    public static OkHttpClient client(long timeout) {
+        OkHttpClient base = client();
+        if (timeout <= 0) return base;
+        return base.newBuilder()
+            .connectTimeout(timeout, TimeUnit.MILLISECONDS)
+            .readTimeout(timeout, TimeUnit.MILLISECONDS)
+            .writeTimeout(timeout, TimeUnit.MILLISECONDS).build();
+    }
     public static OkHttpClient newClient() { return client(); }
     public static OkHttpClient noRedirect() { return noRedirect(client()); }
     public static OkHttpClient noRedirect(OkHttpClient client) {
@@ -36,6 +45,18 @@ public final class OkHttp {
         applyHeaders(builder, headers);
         return newCall(builder.build());
     }
+    public static Call newCall(String url, String tag) {
+        return newCall(new Request.Builder().url(url).tag(tag).build());
+    }
+    public static Call newCall(OkHttpClient client, String url) {
+        return client.newCall(new Request.Builder().url(url).build());
+    }
+    public static Call newCall(String url, Map<String,String> params, Map<String,String> headers) throws IOException {
+        Request.Builder builder = new Request.Builder().url(appendQuery(url, params));
+        applyHeaders(builder, headers);
+        return newCall(builder.build());
+    }
+    public static Call newCall(Request.Builder builder) { return newCall(builder.build()); }
     public static Call newCall(Request request) { return client().newCall(request); }
     public static String string(String url) throws IOException { return string(url, Collections.emptyMap()); }
     public static String string(String url, Map<String,String> headers) throws IOException {
@@ -95,6 +116,14 @@ public final class OkHttp {
         applyHeaders(builder, headers);
         return result(builder.build());
     }
+    public static void cancel(String tag) { cancel(client(), tag); }
+    public static void cancel(OkHttpClient client, String tag) {
+        if (tag == null) return;
+        for (Call call : client.dispatcher().queuedCalls()) if (tag.equals(call.request().tag())) call.cancel();
+        for (Call call : client.dispatcher().runningCalls()) if (tag.equals(call.request().tag())) call.cancel();
+    }
+    public static void cancelAll() { cancelAll(client()); }
+    public static void cancelAll(OkHttpClient client) { client.dispatcher().cancelAll(); }
     public static OkResult get(String url, Map<String,String> params, Map<String,String> headers) throws IOException {
         String address = appendQuery(url, params);
         Request.Builder builder = new Request.Builder().url(address);

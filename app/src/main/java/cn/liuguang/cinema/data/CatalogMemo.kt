@@ -50,8 +50,10 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
             }
             running.getOrPut(key) {
                 Flight(workers.async(start = CoroutineStart.LAZY) {
-                    // These operations do not consume the optional home filter tree.
-                    fetch().copy(filters = null,categories = emptyList())
+                    val fetched = fetch()
+                    if (key.request.op == "home" || key.request.op == "category") fetched
+                    // Search/detail never consume the optional home filter tree.
+                    else fetched.copy(filters = null,categories = emptyList())
                 })
             }.also { it.users++ }
         }
@@ -59,7 +61,7 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
             val result = flight.work.await()
             currentCoroutineContext().ensureActive()
             val cost = estimate(result)
-            val ttl = if (key.request.op == "detail") 120_000L else 35_000L
+            val ttl = if (key.request.op in setOf("home", "category", "detail")) 120_000L else 35_000L
             if (cost > 0) synchronized(this) {
                 if (running[key] === flight && !ready.containsKey(key)) {
                     ready[key] = Hit(result,now()+ttl,cost)

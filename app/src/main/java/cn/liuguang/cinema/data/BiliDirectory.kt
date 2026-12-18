@@ -2,6 +2,7 @@ package cn.liuguang.cinema.data
 
 import java.net.URLEncoder
 import java.security.MessageDigest
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -21,12 +22,28 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         val userAgent: String = "",
         val verified: Boolean = false
     )
+    internal data class Credentials(
+        val cookie: String,
+        val buvid3: String,
+        val buvid4: String,
+        val key: String,
+        val userAgent: String = ""
+    )
+    private data class PageEntry(val expiresAt: Long, val page: CatalogPage)
     private val gate = Mutex()
     private var visitor: Visitor? = null
+    private val pageCache = ConcurrentHashMap<String, PageEntry>()
     private val headers = mapOf("Referer" to "https://www.bilibili.com/","Origin" to "https://www.bilibili.com")
 
     fun clearSession() {
         visitor = null
+        pageCache.clear()
+    }
+
+    fun clearCache() {
+        visitor = null
+        pageCache.clear()
+        clearShared()
     }
 
     private fun cleanCookie(raw: String): String {
@@ -59,8 +76,12 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
             if (cookie.isNotEmpty()) put("Cookie", cookie)
             if (userAgent.isNotEmpty()) put("User-Agent", userAgent)
         }
-        val pair = JSONObject(read("$api/x/web-interface/nav", reqHeaders))
-            .optJSONObject("data")?.optJSONObject("wbi_img") ?: throw UserProblem("暂时不能读取哔哩哔哩搜索参数")
+        return parseWbiKey(JSONObject(read("$api/x/web-interface/nav", reqHeaders)))
+    }
+
+    private fun parseWbiKey(doc: JSONObject): String {
+        val data = doc.optJSONObject("data") ?: doc.optJSONObject("result")
+        val pair = data?.optJSONObject("wbi_img") ?: throw UserProblem("暂时不能读取哔哩哔哩搜索参数")
         fun image(name: String) = pair.text(name).toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty()
         val key = image("img_url") + image("sub_url")
         if (!key.matches(Regex("[a-zA-Z0-9]{64}"))) throw UserProblem("哔哩哔哩搜索参数无效")
@@ -74,19 +95,45 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         val cached = visitor?.takeIf { now < it.until && (allowVerified || !it.verified) &&
             (session.isEmpty() || it.cookie.contains("SESSDATA=$session")) }
         cached ?: run {
-            val spi = JSONObject(read("$api/x/frontend/finger/spi", headers)).optJSONObject("data")
+            val navHeaders = buildMap {
+                putAll(headers)
+                if (session.isNotEmpty()) put("Cookie", "SESSDATA=$session")
+            }
+            // buvid3 and the WBI keys are independent: fetch both endpoints concurrently.
+            val (spiDoc, navDoc) = coroutineScope {
+                val spi = async { JSONObject(read("$api/x/frontend/finger/spi", headers)) }
+                val nav = async { JSONObject(read("$api/x/web-interface/nav", navHeaders)) }
+                spi.await() to nav.await()
+            }
+            val spi = spiDoc.optJSONObject("data")
             val code = spi?.text("b_3").orEmpty()
             if (!code.matches(Regex("[a-zA-Z0-9_-]{6,128}"))) throw UserProblem("哔哩哔哩暂未提供访客会话")
             val b4 = spi?.text("b_4").orEmpty().takeIf { it.matches(Regex("[a-zA-Z0-9_=-]{6,160}")) }.orEmpty()
             val baseCookie = if (b4.isNotEmpty()) "buvid3=$code; buvid4=$b4" else "buvid3=$code"
             val cookie = if (session.isNotEmpty()) "SESSDATA=$session; $baseCookie" else baseCookie
-            val key = fetchWbiKey(cookie, "")
+            val key = runCatching { parseWbiKey(navDoc) }.getOrElse { fetchWbiKey(cookie, "") }
             currentCoroutineContext().ensureActive()
             Visitor(cookie, key, now + 1_800_000_000_000L, verified = session.isNotEmpty()).also {
                 if (allowVerified || visitor?.verified != true) visitor = it
             }
         }
     }
+
+    /** Shared public visitor cookie (buvid3/buvid4) and WBI signing key. */
+    internal suspend fun credentials(): Credentials {
+        val guest = visit(allowVerified = false)
+        return Credentials(
+            cookie = guest.cookie,
+            buvid3 = cookieValue(guest.cookie, "buvid3").orEmpty(),
+            buvid4 = cookieValue(guest.cookie, "buvid4").orEmpty(),
+            key = guest.key,
+            userAgent = guest.userAgent
+        )
+    }
+
+    internal suspend fun buvid3(): String = credentials().buvid3
+
+    internal suspend fun wbiKey(): String = credentials().key
 
     /** Captures cookies from the in-app official Bilibili verification WebView, validates
      * them live against Bilibili's WBI API, and stores them in memory only. */
@@ -190,7 +237,14 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         val session = if (linked || site.fromPeer) "" else userSession
         val detailHeaders = if (session.isNotBlank() && session.none { it.isISOControl() || it == ';' || it.isWhitespace() })
             headers + ("Cookie" to "SESSDATA=$session") else headers
-        val result = when (request.op) {
+        val cacheKey = when {
+            request.op == "home" -> "home|${site.hash}|${linked}|${session.hashCode()}"
+            request.op == "category" && request.value == popular -> "popular|${site.hash}|${request.page}|${linked}|${session.hashCode()}"
+            request.op == "category" && request.value == ranked -> "ranking|${site.hash}|${linked}|${session.hashCode()}"
+            request.op == "detail" -> "detail|${site.hash}|${request.value}|${linked}|${session.hashCode()}"
+            else -> null
+        }
+        suspend fun load(): CatalogPage = when (request.op) {
             "home" -> {
                 val raw = try { channels(site) }
                 catch (cancel: CancellationException) { throw cancel }
@@ -227,11 +281,40 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
             }
             else -> throw UserProblem("不支持此目录操作")
         }
+        val result = if (cacheKey == null) load() else cached(cacheKey) { load() }
         return result.copy(films=result.films.map { it.copy(site=site.hash) })
+    }
+
+    private suspend fun cached(key: String, load: suspend () -> CatalogPage): CatalogPage {
+        val now = System.currentTimeMillis()
+        pageCache[key]?.let {
+            if (it.expiresAt > now) return it.page
+            pageCache.remove(key, it)
+        }
+        val fresh = load()
+        if (pageCache.size >= 128) pageCache.clear()
+        pageCache[key] = PageEntry(now + PAGE_CACHE_TTL_MS, fresh)
+        return fresh
     }
 
     companion object {
         const val verification = "哔哩哔哩需要在官方页面验证后搜索"
+        private const val PAGE_CACHE_TTL_MS = 90_000L
+        private val shared = BiliDirectory()
+        internal suspend fun sharedCredentials(): Credentials = shared.credentials()
+        internal fun clearShared() = shared.clearSession()
+        internal fun cookieValue(raw: String, name: String): String? {
+            if (raw.isBlank()) return null
+            for (part in raw.split(';')) {
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq <= 0) continue
+                if (trimmed.substring(0, eq).trim().equals(name, ignoreCase = true)) {
+                    return trimmed.substring(eq + 1).trim().takeIf { it.isNotEmpty() }
+                }
+            }
+            return null
+        }
         private const val popular = "lg-public-popular"
         private const val ranked = "lg-public-ranking"
         private val feeds = listOf(Category(popular,"热门视频"),Category(ranked,"全站排行"))

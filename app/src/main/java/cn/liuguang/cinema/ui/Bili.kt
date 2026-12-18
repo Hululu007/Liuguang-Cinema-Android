@@ -22,6 +22,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
@@ -33,6 +35,7 @@ import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.PlaybackService
 import com.google.zxing.BarcodeFormat
 import com.journeyapps.barcodescanner.BarcodeEncoder
+import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
@@ -41,12 +44,17 @@ internal object BiliSessionCheck {
         if (session.length !in 1..4096 || session.any { it.isISOControl() || it == ';' || it.isWhitespace() })
             throw UserProblem("SESSDATA 格式不正确")
         val response = Net.read("https://api.bilibili.com/x/web-interface/nav",
-            mapOf("Referer" to "https://www.bilibili.com/", "Cookie" to "SESSDATA=$session"),
+            mapOf(
+                "Referer" to "https://www.bilibili.com/",
+                "Origin" to "https://www.bilibili.com",
+                "User-Agent" to BiliClient.BROWSER_UA,
+                "Cookie" to "SESSDATA=$session"
+            ),
             publicOnly = true, timeoutSeconds = 12)
         val doc = JSONObject(response.text())
         val data = BiliClient.data(doc)
         if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) throw UserProblem("SESSDATA 无效或已过期")
-        return BiliClient.Profile(data.getLong("mid"), data.text("uname").ifBlank { "哔哩哔哩用户" })
+        return BiliClient.parseNavProfile(data)
     }
 }
 
@@ -66,6 +74,7 @@ internal object BiliPreferences {
 
 @Composable fun Bili(model: CinemaModel) {
     val store = model.store
+    val context = LocalContext.current
     val layout = LocalLayout.current
     var profile by remember { mutableStateOf(BiliClient.profile(store)) }
     var loggingOut by remember { mutableStateOf(false) }
@@ -82,6 +91,7 @@ internal object BiliPreferences {
     var more by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var refresh by remember { mutableIntStateOf(0) }
+    var folderRefresh by remember { mutableIntStateOf(0) }
     var loading by remember { mutableStateOf(false) }
     var sort by remember { mutableStateOf(false) }
     val session = profile
@@ -97,15 +107,34 @@ internal object BiliPreferences {
         }
         return
     }
-    LaunchedEffect(session, tab, folder, order, term, page, refresh) {
+    LaunchedEffect(session.id) {
+        val fresh = BiliClient.refreshProfile(store)
+        if (fresh != null && profile?.id == session.id) profile = fresh
+    }
+    LaunchedEffect(session.id, tab, folderRefresh) {
+        if (tab != 0) return@LaunchedEffect
+        try {
+            val loaded = BiliClient.folders(store, session)
+            folders = loaded
+            if (loaded.isEmpty()) {
+                folder = 0L
+                items = emptyList()
+                more = false
+                loading = false
+            } else if (loaded.none { it.id == folder }) {
+                folder = loaded.first().id
+            }
+        } catch (ex: CancellationException) { throw ex }
+        catch (ex: Exception) { if (profile?.id == session.id) error = ex.forUser() }
+    }
+    LaunchedEffect(session.id, tab, folders, folder, order, term, page, refresh) {
+        if (tab == 0 && (folders.isEmpty() || folders.none { it.id == folder })) {
+            loading = false
+            return@LaunchedEffect
+        }
         loading = true
         error = ""
         try {
-            if (tab == 0 && (folders.isEmpty() || page == 1)) {
-                folders = BiliClient.folders(store, session)
-                if (folders.isEmpty()) return@LaunchedEffect
-                if (folders.none { it.id == folder }) { folder = folders.first().id; return@LaunchedEffect }
-            }
             val result = BiliClient.library(store,session,tab,folder,term,order,page)
             ensureActive()
             items = (if (page == 1) result.items else items + result.items).distinctBy { it.id }
@@ -119,7 +148,12 @@ internal object BiliPreferences {
     Column(Modifier.fillMaxSize()) {
         Head("哔哩哔哩", { model.back() }) {
             Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
-            Tool(Icons.Outlined.Refresh,"刷新") { reset() }
+            Tool(Icons.Outlined.Refresh,"刷新") {
+                BiliClient.clearCache()
+                model.catalog.clearLookupCache()
+                if (tab == 0) folderRefresh++
+                reset()
+            }
             Tool(Icons.AutoMirrored.Outlined.Logout,"退出账号") { loggingOut = true }
         }
         Column(
@@ -134,12 +168,28 @@ internal object BiliPreferences {
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                    var avatarFailed by remember(session.avatar) { mutableStateOf(false) }
+                    val avatarModel = remember(session.avatar) {
+                        session.avatar.takeIf { it.isNotBlank() }?.let {
+                            CoverArt.request(context, CoverArt.optimizeBiliAvatar(it), false)
+                        }
+                    }
                     Box(
                         Modifier.size(44.dp).clip(CircleShape)
                             .background(Brush.linearGradient(listOf(biliAccent, Color(0xff23ade5)))),
                         contentAlignment = Alignment.Center
                     ) {
-                        Icon(Icons.Outlined.SmartDisplay, null, Modifier.size(24.dp), tint = Color.White)
+                        if (avatarModel != null && !avatarFailed) {
+                            AsyncImage(
+                                model = avatarModel,
+                                contentDescription = null,
+                                modifier = Modifier.fillMaxSize(),
+                                contentScale = ContentScale.Crop,
+                                onError = { avatarFailed = true }
+                            )
+                        } else {
+                            Icon(Icons.Outlined.SmartDisplay, null, Modifier.size(24.dp), tint = Color.White)
+                        }
                     }
                     Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -151,8 +201,19 @@ internal object BiliPreferences {
                             ) {
                                 Text("已登录", style = typography.labelSmall, color = LocalPositive.current, fontWeight = FontWeight.SemiBold)
                             }
+                            if (session.vip) {
+                                Box(
+                                    Modifier.clip(glassPill).background(Color(0xffffd54f).copy(alpha = 0.18f))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                ) {
+                                    Text(session.vipLabel.ifBlank { "大会员" }, style = typography.labelSmall,
+                                        color = Color(0xffffd54f), fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
                         }
-                        Text("UID ${session.id} · 站内 B 站源自动复用本机凭证", style = typography.bodySmall,
+                        Text("UID ${session.id}" + if (session.vip) " · 大会员高清与高音质已启用" else " · 站内 B 站源自动复用本机凭证",
+                            style = typography.bodySmall,
                             color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
                 }
@@ -217,7 +278,7 @@ internal object BiliPreferences {
             }
 
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = biliAccent, trackColor = Color.Transparent)
-            if (error.isNotBlank()) Hint(error,"重试") { refresh++ }
+            if (error.isNotBlank()) Hint(error,"重试") { refresh++; if (tab == 0) folderRefresh++ }
             else if (items.isEmpty() && !loading) Hint("当前分组还没有内容，可切换收藏夹或刷新。")
             val reduce = layout.reduce
             val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
@@ -248,12 +309,19 @@ internal object BiliPreferences {
         }
     }
     if (sort) Form("哔哩哔哩播放偏好", { sort = false }) {
-        SavedChoice(model,"bili.quality","首选清晰度", listOf("360P","480P","720P","1080P"),listOf("16","32","64","80"),"80")
-        Text("优先使用账号获准播放的单文件线路，受限或分段内容可在官方页面打开。")
+        SavedChoice(model,"bili.quality","首选画质",
+            listOf("自动最高","8K 超高清","杜比视界","HDR 真彩","4K 超高清","1080P 60帧","1080P 高码率","1080P 高清","720P 高清","480P 清晰","360P 流畅"),
+            listOf("auto","127","126","125","120","116","112","80","64","32","16"),"auto")
+        SavedChoice(model,"bili.audio","首选音质",
+            listOf("自动最高","Hi-Res无损","杜比全景声","192K","132K","64K"),
+            listOf("auto","hires","dolby","192","132","64"),"auto")
+        Text("默认自动选择当前账号可用的最高画质与最高音质；大会员高画质与 Hi-Res/杜比全景声由服务器按账号权限返回。")
         SavedToggle(model, "danmaku","载入弹幕","使用视频对应的公开弹幕",true)
     }
     if (loggingOut) Confirm("退出哔哩哔哩？","将移除此设备的登录会话和个人列表。已保存的播放历史与本地收藏单独管理。","退出",{ loggingOut = false }) {
         if (PlaybackService.instance.value?.current?.film?.site == "bili") PlaybackService.instance.value?.end()
+        BiliClient.clearCache()
+        model.catalog.clearLookupCache()
         store.put("bili.session",null); store.put("bili.profile",null); profile = null
         folders = emptyList(); folder = 0; input = ""; term = ""; reset(); loggingOut = false
     }

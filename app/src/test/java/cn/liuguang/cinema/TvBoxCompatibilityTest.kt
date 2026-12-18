@@ -3,8 +3,11 @@ package cn.liuguang.cinema
 import cn.liuguang.cinema.catalog.*
 import cn.liuguang.cinema.data.*
 import java.net.HttpURLConnection
+import java.net.InetAddress
+import java.net.UnknownHostException
 import java.net.URL
 import java.nio.charset.Charset
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
@@ -63,6 +66,55 @@ class TvBoxCompatibilityTest {
         val safe = DirectoryWire.safeHeaders(JSONObject("""{"Cookie":"a=1","X-Test":"yes","Bad Name":"x",
             "X-Newline":"a\r\nInjected: 1"}"""))
         assertEquals(mapOf("Cookie" to "a=1","X-Test" to "yes"), safe)
+    }
+
+    @Test fun fastDnsCachesForFiveMinutesAndNeverCachesFailures() {
+        val public = InetAddress.getByName("93.184.216.34")
+        var now = 0L
+        var calls = 0
+        val dns = FastDns(object : okhttp3.Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                calls++
+                if (hostname == "bad.example.org") throw UnknownHostException("bad")
+                return listOf(public)
+            }
+        }, { now })
+        assertEquals(listOf(public), dns.lookup("example.org"))
+        assertEquals(1, calls)
+        assertEquals(listOf(public), dns.lookup("EXAMPLE.ORG."))
+        assertEquals(1, calls)
+        now += TimeUnit.MINUTES.toNanos(5) - 1
+        dns.lookup("example.org")
+        assertEquals(1, calls)
+        now += 1
+        dns.lookup("example.org")
+        assertEquals(2, calls)
+        assertThrows(UnknownHostException::class.java) { dns.lookup("bad.example.org") }
+        assertThrows(UnknownHostException::class.java) { dns.lookup("bad.example.org") }
+        assertEquals(4, calls)
+    }
+
+    @Test fun catalogMemoCachesHomeAndCategoryForTwoMinutes() = runBlocking {
+        var tick = 0L
+        val memo = CatalogMemo { tick }
+        var calls = 0
+        val page = CatalogPage(
+            categories = listOf(Category("1", "电影")),
+            films = listOf(Film("a", "42", "灯塔")),
+            filters = JSONObject("""{"1":[{"key":"year","name":"年代","value":[{"n":"2026","v":"2026"}]}]}""")
+        )
+        val home = CatalogMemo.Key("a", 1, CatalogRequest("home"))
+        assertEquals(page, memo.read(home) { calls++; page })
+        assertEquals(page, memo.read(home) { error("cached home") })
+        tick += 119_000L
+        memo.read(home) { error("still cached home") }
+        tick += 2_000L
+        val fresh = page.copy(page = 2)
+        assertEquals(fresh, memo.read(home) { calls++; fresh })
+        val category = CatalogMemo.Key("a", 1, CatalogRequest("category", "1"))
+        assertEquals(page, memo.read(category) { calls++; page })
+        assertEquals(page, memo.read(category) { error("cached category") })
+        assertEquals(3, calls)
     }
 
     @Test fun netExchangeUsesRequestMethodBodyStatusAndHeaders() = runBlocking {

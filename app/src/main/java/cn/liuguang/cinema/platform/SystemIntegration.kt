@@ -2,6 +2,7 @@ package cn.liuguang.cinema.platform
 
 import android.Manifest
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -11,9 +12,13 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PowerManager
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.Settings
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import cn.liuguang.cinema.MainActivity
 import cn.liuguang.cinema.data.LocalNetwork
 import cn.liuguang.cinema.widget.CinemaHubWidgetProvider
 import cn.liuguang.cinema.widget.ContinueWatchingWidgetProvider
@@ -284,6 +289,46 @@ object SystemIntegration {
 
     private fun granted(context: Context, permission: String): Boolean =
         ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+
+    /** True when this device can show the authorization completion Heads-Up banner. */
+    fun notificationPermissionGranted(context: Context): Boolean =
+        if (Build.VERSION.SDK_INT >= 33) granted(context, Manifest.permission.POST_NOTIFICATIONS) else true
+
+    /** Best-effort bring-back after a first-party client confirms authorization in the background. */
+    fun returnToApp(context: Context): Boolean {
+        val app = context.applicationContext ?: context
+        val intent = Intent(app, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        }
+        val viaPending = runCatching {
+            val pending = PendingIntent.getActivity(app, AUTH_RETURN_REQUEST, Intent(intent),
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
+            pending.send()
+            true
+        }.getOrDefault(false)
+        val viaActivity = runCatching {
+            app.startActivity(Intent(intent))
+            true
+        }.getOrDefault(false)
+        return viaPending || viaActivity
+    }
+
+    /** Light haptic cue for completed authorization; safely ignored on devices without a vibrator. */
+    fun vibrateAuthComplete(context: Context) {
+        runCatching {
+            val vibrator = if (Build.VERSION.SDK_INT >= 31)
+                context.getSystemService(VibratorManager::class.java)?.defaultVibrator
+            else
+                context.getSystemService(Vibrator::class.java)
+            if (vibrator?.hasVibrator() == true) {
+                val effect = VibrationEffect.createOneShot(60L, VibrationEffect.DEFAULT_AMPLITUDE)
+                vibrator.vibrate(effect)
+            }
+        }
+    }
+
+    private const val AUTH_RETURN_REQUEST = 41770
 
     private fun launch(context: Context, intent: Intent): Boolean = runCatching {
         if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)

@@ -4,6 +4,7 @@ import android.content.Context
 import androidx.javascriptengine.*
 import cn.liuguang.cinema.data.*
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -16,6 +17,8 @@ internal object ScriptSandbox {
     // AndroidX permits one connected JavaScriptSandbox per application.
     val guard = Mutex()
     private const val MB = 1024 * 1024
+    private var connected: JavaScriptSandbox? = null
+    private val assetCache = ConcurrentHashMap<String,String>()
 
     suspend fun query(context: Context,site: Site,bundle: ScriptBundle,request: CatalogRequest,
                       local: JSONObject = JSONObject(), save: (JSONObject) -> Unit = {}): String {
@@ -60,11 +63,17 @@ internal object ScriptSandbox {
 
     private suspend fun evaluate(context:Context,source:ScriptSource,bundle:ScriptBundle,args:JSONObject,
                                  save:(JSONObject)->Unit):String {
-        fun resource(path:String) = context.assets.open(path).bufferedReader().use { it.readText() }
-        val connect = JavaScriptSandbox.createConnectedInstanceAsync(context)
-        val box = try { runInterruptible { connect.get(6,TimeUnit.SECONDS) } }
-            catch (e: Exception) { connect.cancel(true); throw e }
-        box.use {
+        fun resource(path:String) = assetCache.getOrPut(path) {
+            context.assets.open(path).bufferedReader().use { it.readText() }
+        }
+        val box = connected ?: run {
+            val connect = JavaScriptSandbox.createConnectedInstanceAsync(context)
+            val fresh = try { runInterruptible { connect.get(6,TimeUnit.SECONDS) } }
+                catch (e: Exception) { connect.cancel(true); throw e }
+            connected = fresh
+            fresh
+        }
+        try {
             if (!box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION) ||
                 !box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_MAX_HEAP_SIZE) ||
                 !box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_EVALUATE_WITHOUT_TRANSACTION_LIMIT))
@@ -92,7 +101,7 @@ internal object ScriptSandbox {
                 val input = args.put("main",bundle.entry).put("extra",bundle.rules ?: "")
                 evaluate("globalThis.lgStart(JSON.parse(" + JSONObject.quote(input.toString()) + ")); ''")
                 var count = 0
-                var left = 6*MB
+                var left = 24*MB
                 while (true) {
                     currentCoroutineContext().ensureActive()
                     val state = JSONObject(evaluate("globalThis.lgState()"))
@@ -104,16 +113,17 @@ internal object ScriptSandbox {
                         "done" -> return state.text("result").takeIf { it.isNotEmpty() }
                             ?: throw UserProblem("站点没有返回可用目录")
                         "get" -> {
-                            if (++count>48 || left<1) throw UserProblem("目录请求过多，请缩小查询范围")
+                            if (++count>120 || left<1) throw UserProblem("目录请求过多，请缩小查询范围")
                             val url=state.text("url")
                             if (url.length>8192 || !Net.isPublicEndpoint(url)) throw UserProblem("脚本只能读取公开网站的目录")
                             val headers = state.optJSONObject("headers") ?: JSONObject()
                             val clean = DirectoryWire.safeHeaders(headers, 8192)
                             val method = state.text("method").uppercase().ifEmpty { "GET" }
-                            if (method !in setOf("GET","POST","PUT","HEAD","PATCH","DELETE")) throw UserProblem("脚本只能使用常规网页请求")
+                            if (method !in setOf("GET","POST","PUT","HEAD","PATCH"))
+                                throw UserProblem("脚本只能读取公开网站的目录，不支持目录以外的请求方式")
                             val body = state.text("body").takeIf { it.isNotEmpty() }?.toByteArray(Charsets.UTF_8)
                             if (body != null && body.size > 1024*1024) throw UserProblem("请求内容过大")
-                            val response = Net.exchange(url,method,clean,body,limit=minOf(left,2*MB),
+                            val response = Net.exchange(url,method,clean,body,limit=minOf(left,8*MB),
                                 publicOnly=true,timeoutSeconds=10,allowAnyPort=true)
                             left -= response.bytes.size
                             val responseHeaders = JSONObject()
@@ -121,7 +131,7 @@ internal object ScriptSandbox {
                                 response.headers[name]?.let { responseHeaders.put(name.lowercase(), it) }
                             }
                             val reply=JSONObject().put("url",response.url)
-                                .put("content",response.catalogText(minOf(2*MB,maxOf(1,response.bytes.size+1))))
+                                .put("content",response.catalogText(minOf(8*MB,maxOf(1,response.bytes.size+1))))
                                 .put("code",response.code).put("headers",responseHeaders)
                             evaluate("globalThis.lgSupply(JSON.parse(" + JSONObject.quote(reply.toString()) + ")); ''")
                         }
@@ -134,6 +144,12 @@ internal object ScriptSandbox {
                     }
                 }
             }
+        } catch (e: CancellationException) { throw e }
+        catch (e: UserProblem) { throw e }
+        catch (e: Exception) {
+            if (connected === box) connected = null
+            runCatching { box.close() }
+            throw e
         }
     }
 }

@@ -14,10 +14,10 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 
-/** One isolated process per verified repository / JAR and caller scope. Queries
+/** One service connection per verified repository / JAR and caller scope. Queries
  * within it are serial, because many spiders keep unsynchronised static state. */
 internal class DirectorySessions(private val context: Context) {
-    private val limit = if (Build.VERSION.SDK_INT >= 29) 4 else 1
+    private val limit = 8
     private val slots = Semaphore(limit)
     private val locks = Array(61) { Mutex() }
     private val live = LinkedHashMap<String,Connection>(limit,1f,true)
@@ -29,6 +29,10 @@ internal class DirectorySessions(private val context: Context) {
         revision++
         live.values.forEach { it.close() }
         live.clear()
+    }
+
+    fun invalidate(key: String) = synchronized(live) {
+        live.remove(key)?.close()
     }
 
     suspend fun <T> use(key: String, stamp: Long, ephemeral: Boolean, native: Boolean = false, call: suspend (IDirectory,String) -> T): T {
@@ -43,8 +47,8 @@ internal class DirectorySessions(private val context: Context) {
                         val current = live[key]?.takeIf { it.alive } ?: run {
                             live.remove(key)?.close()
                             if (live.size == limit) {
-                                val idle = live.entries.first { it.value.active == null }
-                                live.remove(idle.key)?.close()
+                                val idle = live.entries.firstOrNull { it.value.active == null } ?: live.entries.firstOrNull()
+                                if (idle != null) live.remove(idle.key)?.close()
                             }
                             Connection(native).also { it.open(); live[key] = it }
                         }
@@ -55,7 +59,11 @@ internal class DirectorySessions(private val context: Context) {
                     }
                     var reusable = false
                     try {
-                        val result = call(connection.remote.await(),connection.token)
+                        val result = withTimeoutOrNull(35_000L) {
+                            val remote = withTimeoutOrNull(12_000L) { connection.remote.await() }
+                                ?: throw UserProblem("目录组件启动超时，请重试")
+                            call(remote, connection.token)
+                        } ?: throw UserProblem("目录响应超时，请重试或更换站点")
                         ensureActive()
                         reusable = !ephemeral
                         result
@@ -65,7 +73,7 @@ internal class DirectorySessions(private val context: Context) {
                             if (live[key] === connection) {
                                 if (!reusable || !connection.alive) live.remove(key)?.close()
                                 else connection.expiry = cleanup.launch {
-                                    delay(45_000)
+                                    delay(300_000)
                                     synchronized(live) {
                                         if (connection.expiry === coroutineContext.job && live[key] === connection)
                                             live.remove(key)?.close()

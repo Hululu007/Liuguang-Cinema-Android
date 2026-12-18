@@ -16,6 +16,7 @@ import android.os.SystemClock
 import java.net.URI
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import androidx.media3.session.CommandButton
@@ -587,6 +588,7 @@ class PlaybackService : MediaSessionService() {
             desired != "ijk" -> ""
             item.cast != null -> "电脑投屏使用 EXO，仅接收已确认的媒体"
             item.cacheId.isNotBlank() -> "离线自适应分片使用 EXO"
+            item.audioStream.isNotBlank() -> "分离音轨同步播放使用 EXO"
             path.endsWith(".mpd") -> "DASH 多轨使用 EXO"
             item.publicOnly && path.endsWith(".m3u8") -> "公开目录的分片访问使用 EXO"
             path.endsWith(".m3u8") && (item.headers.keys.any { it.lowercase() !in listOf("user-agent","referer") } || !item.episode.url.web()) ->
@@ -630,10 +632,21 @@ class PlaybackService : MediaSessionService() {
     internal fun changeStream(item:Playback,choice:StreamChoice) {
         if (closing || current!==item || item.resolvedIndex!=item.index || choice !in item.streams ||
             item.stream==choice.url || item.cast!=null || item.live || item.cacheId.isNotBlank()) return
-        val site=CinemaData.catalog.find(item.film.site) ?: return
-        if (!CinemaData.catalog.authorized(site) || !choice.url.web() ||
-            (item.publicOnly || site.publicOnly) && !Net.isPublicEndpoint(choice.url) && !CinemaData.catalog.isOwnProxy(choice.url)) return
-        reopen(item.copy(stream=choice.url,publicOnly=item.publicOnly || site.publicOnly),options.engine)
+        val bili = item.film.site == "bili"
+        val site = CinemaData.catalog.find(item.film.site)
+        if (!bili && (site == null || !CinemaData.catalog.authorized(site))) return
+        if (!choice.url.web()) return
+        val publicScope = item.publicOnly || site?.publicOnly == true
+        if ((publicScope || bili) && !Net.isPublicEndpoint(choice.url) && !CinemaData.catalog.isOwnProxy(choice.url)) return
+        reopen(item.copy(stream=choice.url,publicOnly=publicScope),options.engine)
+    }
+
+    /** Switches the separated audio rendition at the current position without changing player engine. */
+    internal fun changeAudioStream(item: Playback, choice: StreamChoice) {
+        if (closing || current !== item || item.resolvedIndex != item.index || choice !in item.audioStreams ||
+            item.audioStream == choice.url || item.cast != null || item.live || item.cacheId.isNotBlank()) return
+        if (!choice.url.web() || !Net.isPublicEndpoint(choice.url) && !CinemaData.catalog.isOwnProxy(choice.url)) return
+        reopen(item.copy(audioStream = choice.url), "exo")
     }
 
     fun changeEngine(engine: String) {
@@ -841,8 +854,15 @@ class PlaybackService : MediaSessionService() {
         when (val active = player) {
             is IjkEngine -> active.open(media,item,options,plan,data,mark)
             is ExoPlayer -> {
+                val factory = DefaultMediaSourceFactory(data).setLoadErrorHandlingPolicy(StreamRetry(plan.weak))
                 val source = runCatching {
-                    DefaultMediaSourceFactory(data).setLoadErrorHandlingPolicy(StreamRetry(plan.weak)).createMediaSource(media)
+                    if (item.audioStream.isNotBlank() && item.cacheId.isBlank() && !item.live) {
+                        val audioMedia = MediaItem.Builder()
+                            .setMediaId(item.historyKey + ":audio")
+                            .setUri(item.audioStream)
+                            .build()
+                        MergingMediaSource(factory.createMediaSource(media), factory.createMediaSource(audioMedia))
+                    } else factory.createMediaSource(media)
                 }.getOrElse {
                     player.clearMediaItems()
                     failure = "无法打开该媒体，请尝试其他线路"

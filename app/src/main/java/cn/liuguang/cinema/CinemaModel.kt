@@ -299,7 +299,41 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             if (target != null && catalog.authorized(target)) select(target)
             return
         }
-        directoryRequest = DirectoryRequest(pending,if (update) null else target,imported)
+        val manual = if (update && target != null) pending else pending.filter { it.first.fromPeer }
+        val auto = pending.filter { it.first !in manual.map { row -> row.first } }
+        if (manual.isNotEmpty()) directoryRequest = DirectoryRequest(manual,if (update) null else target,imported)
+        if (auto.isNotEmpty()) autoEnableGroups(auto, target, imported, update)
+    }
+
+    private fun autoEnableGroups(groups: List<DirectoryGroup>, target: Site?, imported: Boolean, update: Boolean) {
+        work {
+            var enabled = 0
+            var lastError: Exception? = null
+            for (group in groups) {
+                try {
+                    if (catalog.ensureLocal(group.first)) enabled++
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    lastError = e
+                }
+            }
+            if (enabled > 0) {
+                val ready = target?.takeIf { catalog.find(it.hash) === it && catalog.authorized(it) }
+                if (ready != null) {
+                    if (ready === selected) load() else select(ready)
+                    if (screen == Screen.Sources) go(Screen.Home)
+                    message = "已启用 ${groups.sumOf { it.count }} 个站点"
+                } else {
+                    val active = selected
+                    if (active != null && active.requiresDirectory && catalog.authorized(active) && page.problem.isNotBlank()) load()
+                    if (imported && screen == Screen.Sources && active != null && catalog.authorized(active)) go(Screen.Home)
+                    if (update) message = "已更新 ${groups.sumOf { it.count }} 个站点"
+                }
+            } else if (target != null && lastError != null && selected === target) {
+                message = (lastError as? UserProblem)?.message ?: lastError?.forUser().orEmpty()
+            }
+        }
     }
 
     internal fun dismissDirectories(request: DirectoryRequest) {
@@ -328,7 +362,17 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         if (catalog.find(site.hash) !== site) return
         picker = false
         if (site.requiresDirectory && !catalog.authorized(site)) {
-            prepareDirectories(target=site)
+            if (LocalDirectoryPolicy.needsAuto(site)) {
+                work {
+                    try {
+                        if (catalog.ensureLocal(site)) {
+                            if (site === selected) load() else select(site)
+                            if (screen == Screen.Sources) go(Screen.Home)
+                        }
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) { message = e.forUser() }
+                }
+            } else prepareDirectories(target=site)
         } else {
             select(site)
             if (screen == Screen.Sources) go(Screen.Home)
@@ -353,6 +397,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     else preferred
                 }
                 afterCatalogChange(site)
+                catalog.prewarmLocal(added.entries)
                 prepareDirectories(added.entries,imported=true)
                 val sites = added.entries.sumOf { it.sites.size }
                 val live = added.entries.sumOf { it.lives.size }
@@ -445,12 +490,23 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         store.put("active", site?.hash.orEmpty())
         page = PageState()
         if (site != null) load()
+        if (site != null && LocalDirectoryPolicy.needsAuto(site) && !catalog.authorized(site)) {
+            viewModelScope.launch {
+                val ok = try { catalog.ensureLocal(site) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { false }
+                if (ok && selected === site && catalog.find(site.hash) === site) {
+                    listing?.cancel()
+                    load()
+                }
+            }
+        }
     }
     // Remember completed shelves while the remote moves up and down. A refresh, site
     // or repository generation change makes the previous directory ineligible.
     private var shelfGeneration = -1L
     private var shelfSite = ""
-    private val shelves = LinkedHashMap<String,PageState>(6,.75f,true)
+    private val shelves = LinkedHashMap<String,PageState>(16,.75f,true)
     fun changeShelf(category: String) {
         val site = selected ?: return
         val generation = catalog.generation.value
@@ -462,7 +518,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         shelfGeneration = generation
         if (!current.loading && current.problem.isEmpty() && current.current.films.size <= 250) {
             shelves[current.category] = current
-            while(shelves.size > 5) shelves.remove(shelves.keys.first())
+            while(shelves.size > 16) shelves.remove(shelves.keys.first())
         }
         val saved = shelves.remove(category)
         if (saved == null) load(category,emptyMap())
@@ -510,15 +566,23 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             filters = filters, loading = true, more = more && old.more, problem = "")
         listing = viewModelScope.launch {
             try {
-                val home = if (category.isEmpty() && !more) catalog.query(site, CatalogRequest("home")) else old.home
-                val preferredHome = if (category.isEmpty() && !more && !store.flag("private") &&
-                    RecommendationSettings.preferDouban(store)) {
-                    val rows = runCatching {
-                        withTimeoutOrNull(6000) { discovery.popular { !store.flag("private") && RecommendationSettings.preferDouban(store) } }
-                    }.getOrNull().orEmpty()
+                val needHome = category.isEmpty() && !more
+                val preferDouban = needHome && !store.flag("private") && RecommendationSettings.preferDouban(store)
+                val preferredHome = if (needHome && preferDouban) coroutineScope {
+                    val homeTask = async { catalog.query(site, CatalogRequest("home")) }
+                    val rows = try {
+                        withTimeoutOrNull(2500) { discovery.popular { !store.flag("private") && RecommendationSettings.preferDouban(store) } }.orEmpty()
+                    } catch (e: CancellationException) {
+                        homeTask.cancel()
+                        throw e
+                    } catch (_: Exception) { emptyList() }
+                    val home = homeTask.await()
                     val douban = DoubanRecommendations.films(rows)
                     if (douban.isEmpty()) home else home.copy(films = douban)
-                } else home
+                } else {
+                    val home = if (needHome) catalog.query(site, CatalogRequest("home")) else old.home
+                    home
+                }
                 val actual = if (category.isBlank() && preferredHome.films.isEmpty()) preferredHome.categories.firstOrNull()?.id.orEmpty() else category
                 val result = if (actual.isBlank() && !more) preferredHome else catalog.query(site, CatalogRequest("category", actual, number, filters))
                 ensureActive()

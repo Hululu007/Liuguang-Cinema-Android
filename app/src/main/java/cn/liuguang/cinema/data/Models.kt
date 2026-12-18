@@ -341,7 +341,8 @@ data class Playback(
     val broadcast: Broadcast? = null, val stationIndex: Int = -1,
     val queue: MusicQueue? = null,
     val publicOnly: Boolean = false, val cast: CastStart? = null,
-    val streams: List<StreamChoice> = emptyList()
+    val streams: List<StreamChoice> = emptyList(),
+    val audioStream: String = "", val audioStreams: List<StreamChoice> = emptyList()
 ) {
     val stations get() = broadcast?.stations.orEmpty()
     val broadcastSource get() = broadcast?.source.orEmpty()
@@ -351,7 +352,8 @@ data class Playback(
             episode.url.substringBefore('?').substringBefore('#').endsWith(".iso",true) &&
                 (episode.url.web() || film.site=="local"))
     fun selectEpisode(line: Int, index: Int, start: Long = 0L) =
-        copy(line = line, index = index, start = start, subtitle = "", danmaku = "", stream = "", resolvedIndex = -1, cacheId = "",cachedTracks = emptyList(),streams = emptyList())
+        copy(line = line, index = index, start = start, subtitle = "", danmaku = "", stream = "", resolvedIndex = -1,
+            cacheId = "", cachedTracks = emptyList(), streams = emptyList(), audioStream = "", audioStreams = emptyList())
     val currentLine get() = film.lines[line]
     val episode get() = currentLine.episodes[index].let { if (index == resolvedIndex && stream.isNotEmpty()) it.copy(url = stream) else it }
     val title get() = if (episode.name.isBlank() || episode.name == film.name) film.name else "${film.name} · ${episode.name}"

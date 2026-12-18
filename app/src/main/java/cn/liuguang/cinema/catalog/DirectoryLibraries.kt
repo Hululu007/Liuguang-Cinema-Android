@@ -60,6 +60,10 @@ internal object DirectoryLibraries {
     /** API 26-28 fallback: keep matching libraries in a private read-only directory. */
     fun extract(assets: Map<String,ByteArray>, directory: File): File? {
         val files = matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
+        return extractFiles(files, directory)
+    }
+
+    fun extractFiles(files: Map<String,ByteArray>, directory: File): File? {
         if (files.isEmpty() || !directory.exists() && !directory.mkdirs()) return null
         return try {
             for ((name,data) in files) {
@@ -73,6 +77,24 @@ internal object DirectoryLibraries {
             }
             directory
         } catch (_: Exception) { null }
+    }
+
+    /** Releases matching-ABI .so entries whose names do not start with lib, read-only on disk. */
+    fun releaseExtras(assets: Map<String,ByteArray>, arch: String, wide: Boolean, directory: File): File? {
+        val all = matching(assets, arch, wide, loadableOnly = false)
+        val loadable = matching(assets, arch, wide, loadableOnly = true)
+        val extras = all.filterKeys { it !in loadable }
+        if (extras.isEmpty()) return null
+        return extractFiles(extras, directory)
+    }
+
+    /** Used before a writable-DEX retry so previously extracted libraries stay read-only. */
+    fun lockReadOnly(target: File?) {
+        if (target == null || !target.exists()) return
+        if (target.isDirectory) {
+            target.listFiles()?.forEach { lockReadOnly(it) }
+        }
+        runCatching { target.setWritable(false, false) }
     }
 
     fun preload(directory: File) {
@@ -118,8 +140,8 @@ internal object DirectoryLibraries {
     }
 
     /** Creates an immutable, 16 KiB-aligned STORED ZIP for Android 10-17 InMemoryDexClassLoader. */
-    fun prepareFile(assets: Map<String,ByteArray>, directory: File, stamp: String): File? {
-        val files = matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
+    fun prepareFile(assets: Map<String,ByteArray>, directory: File, stamp: String, matched: Boolean = false): File? {
+        val files = if (matched) assets else matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
         if (files.isEmpty()) return null
         if (!directory.exists() && !directory.mkdirs()) return null
         val dest = File(directory,"libs-$stamp.zip")
@@ -145,8 +167,8 @@ internal object DirectoryLibraries {
     }
 
     @RequiresApi(30)
-    fun prepare(assets: Map<String,ByteArray>): ParcelFileDescriptor? {
-        val files = matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
+    fun prepare(assets: Map<String,ByteArray>, matched: Boolean = false): ParcelFileDescriptor? {
+        val files = if (matched) assets else matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
         if (files.isEmpty()) return null
         val memory = Os.memfd_create("catalog-libs",OsConstants.MFD_CLOEXEC)
         try {

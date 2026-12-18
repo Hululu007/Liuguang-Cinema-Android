@@ -10,8 +10,8 @@ import java.util.zip.GZIPInputStream
 
 /** Text and data envelopes only. No expression evaluation, class loading or executable URL schemes. */
 internal object RepositoryInput {
-    const val LIMIT = 6 * 1024 * 1024
-    const val ADDRESS_LIMIT = 12
+    const val LIMIT = 16 * 1024 * 1024
+    const val ADDRESS_LIMIT = 50
 
     /** Recognize only whole lines, never scrape links from comments, JSON or a playlist.
      * Return one over the limit so the UI can reject rather than silently truncate. */
@@ -143,8 +143,10 @@ internal object RepositoryInput {
     fun children(origin: String, doc: JSONObject): List<Pair<String,String>> {
         val found = linkedMapOf<String,String>()
         for (field in collectionKeys) {
+            if (found.size >= 120) break
             val list = doc.optJSONArray(field) ?: continue
-            for (i in 0 until minOf(80,list.length())) {
+            for (i in 0 until minOf(120,list.length())) {
+                if (found.size >= 120) break
                 val row = list.optJSONObject(i)
                 val url = when {
                     row != null -> row.text("url").ifBlank { row.text("sourceUrl") }.ifBlank { row.text("地址") }
@@ -154,7 +156,6 @@ internal object RepositoryInput {
                 val address = absolute(origin,url)
                 if (!address.web()) continue
                 found.putIfAbsent(address,row?.run { text("name").ifBlank { text("sourceName") }.ifBlank { text("名称") } }.orEmpty())
-                if (found.size == 40) break
             }
         }
         return found.toList()

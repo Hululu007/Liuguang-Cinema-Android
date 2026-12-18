@@ -11,14 +11,21 @@ internal object AliSession {
     private val refresh = Mutex()
     private const val origin = "https://www.alipan.com/"
 
-    suspend fun exchange(http: LoginHttp, token: String, now: Long): Account {
+    suspend fun exchange(http: LoginHttp, token: String, now: Long,
+                         userIdHint: String = "", nameHint: String = ""): Account {
         val response = http.json("https://auth.alipan.com/v2/account/token",
             JSONObject().put("grant_type","refresh_token").put("refresh_token",token).body(),origin)
-        val drive = response.text("default_drive_id").ifBlank { response.text("resource_drive_id") }
-        if (drive.isBlank()) throw UserProblem("阿里云盘没有返回个人空间，请在客户端确认账号")
-        return Account(Provider.ALI,Provider.ALI.label,userId=drive,secret=response.requireLogin("access_token",8192),
-            refreshToken=response.text("refresh_token").ifBlank { token },
-            expiresAt=now+response.optLong("expires_in",3600).coerceIn(60,86400)*1000)
+        val drive = response.text("default_drive_id").ifBlank { response.text("defaultDriveId") }
+            .ifBlank { response.text("resource_drive_id") }.ifBlank { response.text("resourceDriveId") }
+        val uid = response.text("user_id").ifBlank { response.text("userId") }
+            .ifBlank { userIdHint }.ifBlank { drive }
+        if (uid.isBlank()) throw UserProblem("阿里云盘没有返回个人空间，请在客户端确认账号")
+        val nickname = response.text("nick_name").ifBlank { response.text("nickName") }
+            .ifBlank { response.text("user_name") }.ifBlank { response.text("userName") }
+            .ifBlank { nameHint }.ifBlank { Provider.ALI.label }
+        return Account(Provider.ALI,nickname,userId=uid,secret=response.requireLogin("access_token",8192),
+            refreshToken=response.text("refresh_token").ifBlank { response.text("refreshToken") }.ifBlank { token },
+            expiresAt=now+response.optLong("expires_in", response.optLong("expiresIn",3600)).coerceIn(60,86400)*1000)
     }
 
     suspend fun active(account: Account, store: Vault?, transport: LoginTransport = officialLogin): Account {

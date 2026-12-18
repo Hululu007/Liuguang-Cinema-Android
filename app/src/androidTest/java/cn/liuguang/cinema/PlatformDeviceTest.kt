@@ -102,7 +102,18 @@ class PlatformDeviceTest {
                 }) { resolved = it }
                 Log.i("PlatformQA", "site=${site.name} pkg=${client.id} trusted=$trusted handoff=$handoff target=${resolved?.component} uri=${resolved?.data?.scheme} digests=$digests")
                 assertTrue("Installed official client ${client.id} failed trust check; digests=$digests", trusted)
-                assertEquals("Installed official client ${client.id} failed deep-link resolution", Handoff.SENT, handoff)
+                if (site == LoginSite.ALI) {
+                    // Official Aliyun Drive v6+ does not expose the passport confirmation page as an external deep link;
+                    // UNSUPPORTED intentionally triggers album QR + scanner handoff in AuthorizationPage.
+                    assertNotEquals("Trusted Aliyun client should not be reported as missing", Handoff.NO_APP, handoff)
+                    resolved?.data?.let { uri ->
+                        val host = uri.host
+                        assertTrue("Unexpected Aliyun wrapper ${resolved?.data}",
+                            uri.scheme == "https" && (host == "passport.alipan.com" || host == "passport.aliyundrive.com"))
+                    }
+                } else {
+                    assertEquals("Installed official client ${client.id} failed deep-link resolution", Handoff.SENT, handoff)
+                }
             }
         }
     }

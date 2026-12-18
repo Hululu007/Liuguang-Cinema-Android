@@ -23,6 +23,7 @@ import androidx.core.view.WindowInsetsControllerCompat
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.LinkService
 import cn.liuguang.cinema.platform.CinemaShare
+import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.NotificationChannels
 import cn.liuguang.cinema.player.PlaybackService
 import cn.liuguang.cinema.ui.*
@@ -102,6 +103,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
+        FocusIslandNotifier.cancelAuthCompleteIsland(this)
         runCatching { CinemaWidgets.updateAll(this) }
     }
     override fun onNewIntent(intent: Intent) {

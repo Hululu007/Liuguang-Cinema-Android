@@ -440,7 +440,7 @@ import kotlinx.coroutines.*
                 }
             }
             Drawer.Tracks -> {
-                if (item.streams.size>1) {
+                if (item.streams.isNotEmpty()) {
                     item { Section("片源画质") }
                     items(item.streams.size) { index ->
                         val choice=item.streams[index]
@@ -451,7 +451,21 @@ import kotlinx.coroutines.*
                             state.dismissDrawer()
                         }
                     }
-                } else if (service.quality.isEmpty) item { Hint("媒体就绪后可在这里选择音轨和字幕。") }
+                }
+                if (item.audioStreams.isNotEmpty()) {
+                    item { Section("片源音质") }
+                    items(item.audioStreams.size) { index ->
+                        val choice=item.audioStreams[index]
+                        val selected=choice.url==item.audioStream
+                        Entry(choice.name,if(selected) "当前音质" else "原位切换音质",
+                            if(selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked) {
+                            if(!selected) service.changeAudioStream(item,choice)
+                            state.dismissDrawer()
+                        }
+                    }
+                }
+                if (item.streams.isEmpty() && item.audioStreams.isEmpty() && service.quality.isEmpty)
+                    item { Hint("媒体就绪后可在这里选择音轨和字幕。") }
                 listOf(C.TRACK_TYPE_VIDEO to "清晰度", C.TRACK_TYPE_AUDIO to "音轨", C.TRACK_TYPE_TEXT to "内嵌字幕").forEach { (type, name) ->
                     val groups = service.quality.groups.filter { it.type == type }
                     val singleVideo=type==C.TRACK_TYPE_VIDEO && groups.sumOf { it.length }==1 && item.streams.size>1

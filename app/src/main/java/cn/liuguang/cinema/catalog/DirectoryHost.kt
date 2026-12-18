@@ -6,9 +6,16 @@ import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import android.system.Os
+import android.system.OsConstants
+import android.system.StructPollfd
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.atomic.AtomicInteger
+
+private class DirectoryPipeException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 class DirectoryHost(private val context: Context, private val store: Vault) {
     private val folder = File(context.noBackupFilesDir, "directories").apply { mkdirs() }
@@ -47,7 +54,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 }
             }
             ensureActive()
-            val sha = spec?.verify(data) ?: data.sha256()
+            val sha = spec?.verify(data, strictChecksum = site.fromPeer) ?: data.sha256()
             ensureActive()
             val target = File(folder, sha)
             synchronized(folder) {
@@ -99,7 +106,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         if (script != null) {
             ScriptBundle.restore(script,data)
             if (verifiedScripts.size < 24) verifiedScripts[hash] = data
-        } else DirectoryPackage.parse(site.jar).verify(data)
+        } else DirectoryPackage.parse(site.jar).verify(data, strictChecksum = site.fromPeer)
         val hasNative = if (script == null) DirectoryLibraries.hasNativeEntries(file) else false
         verifiedFiles[hash] = VerifiedStamp(file.length(), file.lastModified(), hasNative)
     }
@@ -167,36 +174,67 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         }
         val scope = if (linked) "peer" else if (site.fromPeer) "synced" else "local"
         query.put("key",site.key).put("api",site.api)
-            .put("site",site.hash).put("ext",site.ext?.toString().orEmpty())
+            .put("site",site.hash).put("ext",site.ext?.toString().orEmpty()).put("jar", file.name)
         if (!linked && !site.fromPeer && !store.flag("private")) {
             localCredentials()?.let { query.put("_creds", it) }
         }
-        val stampInfo = checkedJar(file, site)
-        val hasNative = stampInfo.hasNative
-        val key = "${if (hasNative) "native" else scope}.${grant(site)}.${file.name}"
-        val result = try {
-            sessions.use(key,stamp,store.flag("private"),native = hasNative) { remote,token ->
-                val input = query.put("session",token).toString()
-                if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
+        checkedJar(file, site)
+        // Local non-peer sources use the crash-isolated native helper process with normal
+        // network and persistent per-JAR private storage. Peer/linked sources stay isolated.
+        val native = !linked && !site.fromPeer
+        val key = "${if (native) "native" else scope}.${grant(site)}.${file.name}"
+        var retried = false
+        while (true) {
+            try {
+                val result = sessions.use(key,stamp,store.flag("private"),native = native) { remote,token ->
+                    val input = query.put("session",token).put("jar",file.name).toString()
+                    if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
+                    currentCoroutineContext().ensureActive()
+                    withTimeoutOrNull(21_000) {
+                        exchange(remote,file,input)
+                    } ?: throw UserProblem("目录响应超时，请重试或更换站点")
+                }
+                if (result.startsWith("!directory/")) {
+                    val body = result.substringAfter('/')
+                    val code = body.substringBefore('/')
+                    val detail = body.substringAfter('/', "").takeIf { it.matches(Regex("[A-Za-z0-9_$]{1,48}")) }
+                    val fault = DirectoryFault.entries.firstOrNull { value -> value.name == code } ?: DirectoryFault.QUERY
+                    throw UserProblem(if (detail != null) "${fault.text}（$detail）" else fault.text)
+                }
+                return result
+            } catch (e: CancellationException) {
                 currentCoroutineContext().ensureActive()
-                withTimeoutOrNull(21_000) {
-                    exchange(remote,file,input).also {
-                        if (it.isBlank()) throw UserProblem("目录进程未返回内容，请检查设备架构和组件版本")
-                    }
-                } ?: throw UserProblem("目录响应超时，请重试或更换站点")
+                throw UserProblem("片源或授权已变化，请重新选择")
+            } catch (e: DirectoryPipeException) {
+                if (!retried) {
+                    retried = true
+                    sessions.invalidate(key)
+                    continue
+                }
+                val detail = diagnostic(e)
+                val message = if (e.message.orEmpty().contains("未返回内容"))
+                    "目录进程未返回内容，请检查设备架构和组件版本（$detail）"
+                else "目录组件已中断，请更换站点或检查组件版本（$detail）"
+                throw UserProblem(message)
+            } catch (e: RemoteException) {
+                if (!retried) {
+                    retried = true
+                    sessions.invalidate(key)
+                    continue
+                }
+                throw UserProblem("目录组件已中断，请重试（${diagnostic(e)}）")
             }
-        } catch (e: CancellationException) {
-            currentCoroutineContext().ensureActive()
-            throw UserProblem("片源或授权已变化，请重新选择")
-        } catch (_: RemoteException) {
-            throw UserProblem("目录组件已中断，请重试")
         }
-        if (result.startsWith("!directory/")) {
-            val code = result.substringAfter('/')
-            val fault = DirectoryFault.entries.firstOrNull { value -> value.name == code } ?: DirectoryFault.QUERY
-            throw UserProblem(fault.text)
+    }
+
+    private fun diagnostic(error: Throwable): String {
+        val cause = generateSequence(error) { it.cause }.take(5).lastOrNull() ?: error
+        val name = cause.javaClass.simpleName.takeIf { it.matches(Regex("[A-Za-z0-9_$]{1,48}")) }
+        return when {
+            error is DirectoryPipeException && error.message.orEmpty().contains("未返回内容") -> "空管道 EOF"
+            name != null -> name
+            else -> "连接关闭"
         }
-        return result
     }
 
     private suspend fun checkedJar(file: File, site: Site): VerifiedStamp {
@@ -277,7 +315,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                             yield()
                             val obj = runCatching { JSONObject(headers) }.getOrNull()
                             val safe = DirectoryWire.safeHeaders(obj, 8192)
-                            val result = Net.exchange(address, verb, safe, body, 2 * 1024 * 1024,
+                            val result = Net.exchange(address, verb, safe, body, 8 * 1024 * 1024,
                                 publicOnly = true, timeoutSeconds = 12, allowAnyPort = true)
                             val wire = DirectoryWire.encode(result.code, "", result.url, result.headers, result.bytes)
                             DirectoryIo.send(pipe[1],wire)
@@ -293,12 +331,37 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                         remote.read(archive,query,write,bridge)
                     }
                 }
-                return try { DirectoryIo.receive(pipe[0]) }
+                val raw = try { receivePipe(pipe[0], 8 * 1024 * 1024) }
                 catch (e: CancellationException) { throw e }
                 catch (e: UserProblem) { throw e }
-                catch (_: Exception) { throw UserProblem("目录组件已中断，请更换站点或检查组件版本") }
+                catch (e: Exception) { throw DirectoryPipeException("目录组件已中断", e) }
+                if (raw.isEmpty()) throw DirectoryPipeException("目录进程未返回内容，请检查设备架构和组件版本")
+                return raw
             } finally { runCatching { pipe[0].close() } }
         } finally { job.cancel() }
+    }
+
+    private suspend fun receivePipe(pipe: ParcelFileDescriptor, limit: Int): String {
+        val poll = StructPollfd().apply { fd = pipe.fileDescriptor; events = OsConstants.POLLIN.toShort() }
+        val out = ByteArrayOutputStream()
+        ParcelFileDescriptor.AutoCloseInputStream(pipe).use { stream ->
+            val buffer = ByteArray(16384)
+            while (true) {
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (Os.poll(arrayOf(poll), 125) == 0) continue
+                    val flags = poll.revents.toInt()
+                    if (flags and poll.events.toInt() != 0) break
+                    if (flags and OsConstants.POLLHUP != 0) break
+                    throw IOException("directory closed")
+                }
+                val count = stream.read(buffer)
+                if (count < 0) break
+                if (out.size() + count > limit) throw UserProblem("目录内容过大，请切换站点")
+                out.write(buffer, 0, count)
+            }
+        }
+        return out.toString(Charsets.UTF_8.name())
     }
 
     /** Collects local user cloud/Bili credentials for reuse by local trusted spiders only. Never invoked for peer requests. */
@@ -325,5 +388,5 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         return creds.takeIf { it.length() > 0 }
     }
 
-    companion object { const val MAX_JAR = 32 * 1024 * 1024 }
+    companion object { const val MAX_JAR = 64 * 1024 * 1024 }
 }

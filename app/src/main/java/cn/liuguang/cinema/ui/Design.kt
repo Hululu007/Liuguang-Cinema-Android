@@ -255,9 +255,10 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
     val fallback = listOf("coast", "grove", "lagoon", "metro", "orbit", "ridge")[Math.floorMod(film.name.hashCode(), 6)]
     val primaryRaw = if (wide) film.wide.ifBlank { film.picture } else film.picture.ifBlank { film.wide }
     val secondaryRaw = if (wide) film.picture else film.wide
-    val candidates = remember(primaryRaw, secondaryRaw, film.site) {
+    val candidates = remember(primaryRaw, secondaryRaw, film.site, wide) {
         listOf(primaryRaw, secondaryRaw)
             .map { raw -> if (film.site == "local" && raw.startsWith("content://")) raw else CoverArt.normalizeUrl(raw) }
+            .map { url -> if (film.site == "local" && url.startsWith("content://")) url else CoverArt.optimizeBiliCover(url, wide) }
             .filter { url -> url.isNotBlank() && (url.web() || (film.site == "local" && url.startsWith("content://"))) }
             .distinct()
     }
@@ -269,7 +270,8 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 
     val tile = if (film.site == "widget" && primaryRaw.startsWith("cinema:"))
         primaryRaw.substringAfter(':').toIntOrNull()?.takeIf { it in 0..8 } else null
-    val needsBackfill = tile == null && attempt >= candidates.size && doubanUrl.isEmpty() && !doubanFailed
+    val available = candidates.withIndex().firstOrNull { it.index >= attempt && !CoverArt.isKnownFailed(it.value) }
+    val needsBackfill = tile == null && available == null && doubanUrl.isEmpty() && !doubanFailed
 
     LaunchedEffect(needsBackfill, film.identity, film.name, film.year) {
         if (!needsBackfill || !CinemaData.ready) return@LaunchedEffect
@@ -277,12 +279,8 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
         if (resolved.isNotEmpty()) doubanUrl = resolved else doubanFailed = true
     }
 
-    val activeUrl = when {
-        attempt < candidates.size -> candidates[attempt]
-        doubanUrl.isNotEmpty() && !doubanFailed -> doubanUrl
-        else -> ""
-    }
-    val usingDouban = attempt >= candidates.size && doubanUrl.isNotEmpty() && !doubanFailed
+    val activeUrl = available?.value ?: if (doubanUrl.isNotEmpty() && !doubanFailed) doubanUrl else ""
+    val usingDouban = available == null && doubanUrl.isNotEmpty() && !doubanFailed
 
     Box(modifier.then(if (edge) Modifier else Modifier.clip(radius)).background(palette.surfaceVariant)) {
         if (tile != null) {
@@ -307,9 +305,10 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
                     error = light,
                     fallback = light,
                     onError = {
-                        CoverArt.markFailed(activeUrl)
+                        // Network failures are already counted by the image interceptor.
+                        CoverArt.markFailed(activeUrl, countHost = false)
                         if (usingDouban) doubanFailed = true
-                        else attempt++
+                        else attempt = (available?.index ?: candidates.size - 1) + 1
                     }
                 )
             }

@@ -200,15 +200,22 @@ private fun CloudFileCard(
         refresh++
     }
     fun update(items: List<Account>) {
+        var current = emptyList<Account>()
         synchronized(model.store) {
             val saved = Account.read(model.store)
-            val others = saved.filter { it.type.server != server }
-            accounts = items.map { item ->
-                saved.firstOrNull { it.id == item.id && it.aliWeb && it.expiresAt > item.expiresAt } ?: item
+            var merged = saved
+            for (item in items) merged = Account.upsert(merged, item)
+            current = merged.filter { row ->
+                row.type.server == server && items.any { item -> item.id == row.id || item.sameIdentityAs(row) }
             }
-            Account.save(model.store, others + accounts)
+            val others = merged.filter { it.type.server != server }
+            accounts = current
+            Account.save(model.store, others + current)
         }
-        selected = items.firstOrNull()?.id.orEmpty()
+        val first = items.firstOrNull()
+        selected = first?.let { item ->
+            current.firstOrNull { it.id == item.id || it.sameIdentityAs(item) }?.id
+        } ?: current.firstOrNull()?.id.orEmpty()
         navigate(emptyList(),emptyList())
     }
     fun reloadAccounts() {
@@ -239,11 +246,23 @@ private fun CloudFileCard(
         checking?.cancel(); checking = null; adding = null; web = null; formError = ""
     }
     fun connected(checked: Account) {
-        update(listOf(checked) + accounts.filter { it.id != checked.id })
+        var updated = checked
+        var existed = false
+        synchronized(model.store) {
+            val saved = Account.read(model.store)
+            existed = saved.any { it.sameIdentityAs(checked) }
+            val targetId = saved.firstOrNull { it.sameIdentityAs(checked) }?.id ?: checked.id
+            val merged = Account.upsert(saved, checked)
+            updated = merged.firstOrNull { it.id == targetId } ?: checked
+            accounts = merged.filter { it.type.server == server }
+            Account.save(model.store, merged)
+        }
+        selected = updated.id
+        navigate(emptyList(), emptyList())
         adding = null; web = null
         returnShare?.let { model.shareInput = it }
         returnShare = null
-        model.alert("已连接 ${checked.name}")
+        model.alert(if (existed) "已更新 ${updated.name} 登录状态" else "已连接 ${updated.name}")
     }
     fun verify(value: Account) {
         if (checking != null) return

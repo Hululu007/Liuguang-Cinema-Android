@@ -1,14 +1,66 @@
 package cn.liuguang.cinema.data
 
+import java.net.URLEncoder
 import kotlinx.coroutines.*
+import org.json.JSONArray
 import org.json.JSONObject
 
 object BiliClient {
     private const val api = "https://api.bilibili.com"
+    private const val CACHE_TTL_MS = 90_000L
+    internal const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val referer = mapOf("Referer" to "https://www.bilibili.com/")
+    private val browserHeaders = mapOf(
+        "User-Agent" to BROWSER_UA,
+        "Referer" to "https://www.bilibili.com/",
+        "Origin" to "https://www.bilibili.com"
+    )
     data class Folder(val id: Long, val name: String)
-    data class Profile(val id: Long,val name: String)
+    data class Profile(
+        val id: Long,
+        val name: String,
+        val avatar: String = "",
+        val vip: Boolean = false,
+        val vipLabel: String = ""
+    )
     data class Results(val items: List<Film>, val more: Boolean)
+    internal data class StreamSelection(
+        val video: List<StreamChoice>,
+        val audio: List<StreamChoice>,
+        val primaryVideo: String,
+        val primaryAudio: String,
+        val fallback: String = ""
+    )
+    private data class CacheEntry<T>(val value: T, val expiresAt: Long)
+
+    private val cacheLock = Any()
+    private val folderCache = HashMap<String, CacheEntry<List<Folder>>>()
+    private val detailCache = HashMap<String, CacheEntry<Film>>()
+
+    internal fun clearCache() {
+        synchronized(cacheLock) {
+            folderCache.clear()
+            detailCache.clear()
+        }
+    }
+
+    private fun <T> cacheGet(map: HashMap<String, CacheEntry<T>>, key: String): T? {
+        synchronized(cacheLock) {
+            val entry = map[key] ?: return null
+            if (entry.expiresAt > System.currentTimeMillis()) return entry.value
+            map.remove(key)
+            return null
+        }
+    }
+
+    private fun <T> cachePut(map: HashMap<String, CacheEntry<T>>, key: String, value: T) {
+        synchronized(cacheLock) {
+            if (map.size >= 64 && key !in map) map.clear()
+            map[key] = CacheEntry(value, System.currentTimeMillis() + CACHE_TTL_MS)
+        }
+    }
+
     internal fun data(doc: JSONObject): JSONObject {
         when(doc.optInt("code", -1)) {
             0 -> return doc.optJSONObject("data") ?: doc.optJSONObject("result") ?: throw UserProblem("未读取到哔哩哔哩数据")
@@ -18,35 +70,111 @@ object BiliClient {
             else -> throw UserProblem("哔哩哔哩暂时无法提供此内容")
         }
     }
+
     private suspend fun get(store: Vault, path: String): JSONObject {
         val session = store.string("bili.session")
-        val headers = if (session.isEmpty()) referer else referer + ("Cookie" to "SESSDATA=$session")
+        val headers = if (session.isEmpty()) browserHeaders else browserHeaders + ("Cookie" to "SESSDATA=$session")
         val response = Net.read(api + path, headers, publicOnly = true)
         currentCoroutineContext().ensureActive()
         if (store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
         return data(JSONObject(response.text()))
     }
+
+    internal fun profileJson(profile: Profile): JSONObject = JSONObject()
+        .put("id", profile.id)
+        .put("name", profile.name)
+        .put("avatar", profile.avatar)
+        .put("vip", profile.vip)
+        .put("vipLabel", profile.vipLabel)
+
+    internal fun decodeProfile(obj: JSONObject?): Profile? {
+        if (obj == null) return null
+        val id = obj.optLong("id")
+        if (id <= 0) return null
+        return Profile(
+            id = id,
+            name = obj.text("name").ifBlank { "哔哩哔哩用户" },
+            avatar = image(obj.text("avatar")),
+            vip = obj.optBoolean("vip"),
+            vipLabel = obj.text("vipLabel")
+        )
+    }
+
+    internal fun parseNavProfile(data: JSONObject): Profile {
+        val id = data.optLong("mid").takeIf { it > 0 }
+            ?: data.optLong("uid").takeIf { it > 0 }
+            ?: throw UserProblem("SESSDATA 无效或已过期")
+        val vipObj = data.optJSONObject("vip")
+        val status = if (data.has("vipStatus")) data.optInt("vipStatus", 0)
+        else vipObj?.optInt("status", 0) ?: 0
+        val rawLabel = vipObj?.opt("label")
+        val label = when (rawLabel) {
+            is JSONObject -> rawLabel.text("text")
+            is String -> rawLabel.trim()
+            else -> ""
+        }
+        val avatar = image(data.text("face").ifBlank { data.text("avatar") })
+        val name = data.text("uname").ifBlank { data.text("name") }.ifBlank { "哔哩哔哩用户" }
+        return Profile(id, name, avatar, status == 1 || label.isNotEmpty(), label)
+    }
+
     internal fun saveLogin(store: Vault, result: LoginStep.Bili) {
         require(result.profile.id > 0 && result.session.isNotBlank())
+        clearCache()
         synchronized(store) {
-            store.put("bili.profile",JSONObject().put("id",result.profile.id).put("name",result.profile.name))
-            store.put("bili.session",result.session)
+            store.put("bili.profile", profileJson(result.profile))
+            store.put("bili.session", result.session)
         }
     }
+
     fun profile(store: Vault): Profile? {
         if (store.string("bili.session").isEmpty()) return null
-        val data = store.json("bili.profile")
-        return Profile(data.optLong("id"),data.text("name")).takeIf { it.id > 0 }
+        return decodeProfile(store.json("bili.profile"))
     }
-    suspend fun folders(store: Vault, profile: Profile): List<Folder> =
-        get(store,"/x/v3/fav/folder/created/list-all?up_mid=${profile.id}").objects("list").map {
+
+    /** Silently refreshes avatar, nickname and VIP state from the login navigation endpoint. */
+    suspend fun refreshProfile(store: Vault): Profile? {
+        val session = store.string("bili.session")
+        if (session.isEmpty()) return null
+        val current = profile(store)
+        val updated = try {
+            val headers = browserHeaders + ("Cookie" to "SESSDATA=$session")
+            val response = Net.read("$api/x/web-interface/nav", headers, publicOnly = true, timeoutSeconds = 10)
+            val doc = JSONObject(response.text())
+            val data = data(doc)
+            if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) throw UserProblem("SESSDATA 无效或已过期")
+            parseNavProfile(data)
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (_: Exception) {
+            return current
+        }
+        if (store.string("bili.session") != session) return profile(store)
+        synchronized(store) { store.put("bili.profile", profileJson(updated)) }
+        return updated
+    }
+
+    suspend fun folders(store: Vault, profile: Profile): List<Folder> {
+        val key = "${profile.id}|${store.string("bili.session").hashCode()}"
+        cacheGet(folderCache, key)?.let { return it }
+        val result = get(store, "/x/v3/fav/folder/created/list-all?up_mid=${profile.id}").objects("list").map {
             Folder(it.optLong("id"), it.text("title"))
         }.filter { it.id > 0 && it.name.isNotBlank() }
-    internal fun image(value: String) = when {
-        value.startsWith("//") -> "https:$value"
-        value.web() -> value.replaceFirst("http://","https://")
-        else -> ""
+        cachePut(folderCache, key, result)
+        return result
     }
+
+    internal fun image(value: String): String {
+        val raw = value.trim()
+        if (raw.isEmpty()) return ""
+        return when {
+            raw.startsWith("//") -> "https:$raw"
+            raw.startsWith("http://", true) -> "https://" + raw.substring(7)
+            raw.web() -> raw
+            else -> ""
+        }
+    }
+
     suspend fun library(store: Vault, profile: Profile, tab: Int, folder: Long, keyword: String,
                         order: Int, page: Int): Results {
         val path = if (tab == 0) urlParams("$api/x/v3/fav/resource/list", "media_id" to folder,
@@ -55,8 +183,9 @@ object BiliClient {
         else urlParams("$api/x/space/bangumi/follow/list", "vmid" to profile.id, "type" to tab, "pn" to page,
             "ps" to 30, "follow_status" to order.takeIf { it in 1..3 })
         val doc = get(store, path.removePrefix(api))
-        return parse(doc,tab,page)
+        return parse(doc, tab, page)
     }
+
     fun parse(doc: JSONObject, tab: Int, page: Int): Results {
         val rows = doc.objects(if (tab == 0) "medias" else "list")
         val entries = rows.mapNotNull { row ->
@@ -70,14 +199,21 @@ object BiliClient {
         }
         return Results(entries, doc.optBoolean("has_more") || (tab != 0 && doc.optInt("total") > 30 * page))
     }
+
     internal fun detailPath(id: String) = when {
         id.matches(Regex("ss[0-9]+")) -> "/pgc/view/web/season?season_id=" + id.drop(2)
         id.matches(Regex("BV[a-zA-Z0-9]{10}")) -> "/x/web-interface/view?bvid=$id"
         id.matches(Regex("av[0-9]+")) -> "/x/web-interface/view?aid=" + id.drop(2)
         else -> throw UserProblem("无效的哔哩哔哩条目")
     }
-    suspend fun detail(store: Vault, film: Film): Film =
-        describe(film,get(store,detailPath(film.id)),film.id.startsWith("ss"))
+
+    suspend fun detail(store: Vault, film: Film): Film {
+        val key = "${film.site}|${film.id}|${store.string("bili.session").hashCode()}"
+        cacheGet(detailCache, key)?.let { return it }
+        val result = describe(film, get(store, detailPath(film.id)), film.id.startsWith("ss"))
+        cachePut(detailCache, key, result)
+        return result
+    }
 
     internal fun describe(film: Film, data: JSONObject, season:Boolean): Film {
         val episodes = data.objects(if (season) "episodes" else "pages").mapIndexedNotNull { i, row ->
@@ -94,19 +230,310 @@ object BiliClient {
         return film.copy(name = data.text("title",film.name), actor = data.optJSONObject("owner")?.text("name") ?: data.text("actors"),
             description = data.text(if (season) "evaluate" else "desc"), lines = if (episodes.isEmpty()) emptyList() else listOf(Line("哔哩哔哩",episodes)))
     }
+
+    private val videoQualityLabels = mapOf(
+        127 to "8K 超高清",
+        126 to "杜比视界",
+        125 to "HDR 真彩",
+        120 to "4K 超高清",
+        116 to "1080P 60帧",
+        112 to "1080P 高码率",
+        80 to "1080P 高清",
+        74 to "720P 60帧",
+        64 to "720P 高清",
+        32 to "480P 清晰",
+        16 to "360P 流畅",
+        6 to "240P 极速"
+    )
+    private val videoQualityOrder = listOf(127, 126, 125, 120, 116, 112, 80, 74, 64, 32, 16, 6)
+    private val audioLabelOrder = listOf("Hi-Res无损", "杜比全景声", "192K", "132K", "64K")
+
+    private data class VideoCandidate(
+        val id: Int,
+        val label: String,
+        val url: String,
+        val codecRank: Int,
+        val bandwidth: Long
+    )
+
+    private fun normalizeMediaUrl(raw: String): String? {
+        val value = raw.trim()
+        if (value.isEmpty()) return null
+        val upgraded = when {
+            value.startsWith("//") -> "https:$value"
+            value.startsWith("http://", true) -> "https://" + value.substring(7)
+            else -> value
+        }
+        return upgraded.takeIf { it.web() && it.startsWith("https://") }
+    }
+
+    private fun trackUrls(row: JSONObject): List<String> {
+        val raw = ArrayList<String>()
+        raw += row.text("base_url")
+        raw += row.text("baseUrl")
+        (row.optJSONArray("backup_url") ?: row.optJSONArray("backupUrl"))?.let { raw += it.strings() }
+        return raw.mapNotNull(::normalizeMediaUrl).distinct()
+    }
+
+    private fun codecRank(row: JSONObject): Int {
+        val codecs = row.text("codecs").lowercase()
+        val codecId = row.optInt("codecid", 0)
+        val mime = row.text("mime_type").ifBlank { row.text("mimeType") }.lowercase()
+        return when {
+            codecs.startsWith("avc1") || codecId == 7 || mime.contains("avc") -> 0
+            codecs.startsWith("hev1") || codecs.startsWith("hvc1") || codecId == 12 || mime.contains("hevc") -> 1
+            codecs.startsWith("av01") || codecId == 13 -> 2
+            else -> 3
+        }
+    }
+
+    private fun videoRank(id: Int): Int {
+        val known = videoQualityOrder.indexOf(id)
+        return if (known >= 0) known else videoQualityOrder.size + (100_000 - id)
+    }
+
+    private fun parseVideoCandidates(dash: JSONObject): List<VideoCandidate> {
+        val grouped = HashMap<Int, MutableList<VideoCandidate>>()
+        for (row in dash.objects("video")) {
+            val id = row.optInt("id", row.optInt("quality", 0))
+            if (id <= 0) continue
+            val url = trackUrls(row).firstOrNull() ?: continue
+            val bandwidth = row.optLong("bandwidth", 0L)
+            val label = videoQualityLabels[id]
+                ?: row.text("new_description").ifBlank { row.text("display_desc") }.ifBlank { row.text("superscript") }
+                    .ifBlank { "B站画质 $id" }
+            val candidate = VideoCandidate(id, label, url, codecRank(row), bandwidth)
+            grouped.getOrPut(id) { ArrayList() } += candidate
+        }
+        return grouped.values
+            .map { candidates ->
+                candidates.sortedWith(compareBy<VideoCandidate> { it.codecRank }.thenByDescending { it.bandwidth }).first()
+            }
+            .sortedWith(compareBy<VideoCandidate> { videoRank(it.id) }.thenByDescending { it.id })
+    }
+
+    private fun audioTracks(value: Any?): List<JSONObject> = when (value) {
+        is JSONArray -> value.objects()
+        is JSONObject -> {
+            val direct = listOf("base_url", "baseUrl", "backup_url", "backupUrl").any { value.has(it) }
+            if (direct) listOf(value)
+            else when (val nested = value.opt("audio")) {
+                is JSONArray -> nested.objects()
+                is JSONObject -> if (listOf("base_url", "baseUrl", "backup_url", "backupUrl").any { nested.has(it) }) listOf(nested) else emptyList()
+                else -> emptyList()
+            }
+        }
+        else -> emptyList()
+    }
+
+    private fun audioLabel(row: JSONObject, source: String, id: Int): String {
+        val codecs = row.text("codecs").lowercase()
+        val mime = row.text("mime_type").ifBlank { row.text("mimeType") }.lowercase()
+        return when {
+            source == "flac" || id == 30251 || codecs.contains("flac") -> "Hi-Res无损"
+            source == "dolby" || id == 30250 || mime.contains("ec-3") || codecs.contains("ec-3") -> "杜比全景声"
+            id == 30280 -> "192K"
+            id == 30232 -> "132K"
+            id == 30216 -> "64K"
+            else -> row.text("display_desc").ifBlank { if (id > 0) "${id}" else "音频" }
+        }
+    }
+
+    private fun audioRank(label: String): Int {
+        val known = audioLabelOrder.indexOf(label)
+        return if (known >= 0) known else audioLabelOrder.size + 100
+    }
+
+    private fun parseAudioCandidates(dash: JSONObject): List<StreamChoice> {
+        val grouped = HashMap<String, Pair<Long, StreamChoice>>()
+        fun collect(source: String, value: Any?) {
+            for (row in audioTracks(value)) {
+                val mime = row.text("mime_type").ifBlank { row.text("mimeType") }.lowercase()
+                if (mime.isNotEmpty() && !mime.startsWith("audio/")) continue
+                val url = trackUrls(row).firstOrNull() ?: continue
+                val id = row.optInt("id", 0)
+                val label = audioLabel(row, source, id)
+                val bandwidth = row.optLong("bandwidth", 0L)
+                val previous = grouped[label]
+                if (previous == null || bandwidth > previous.first) {
+                    grouped[label] = bandwidth to StreamChoice(label, url)
+                }
+            }
+        }
+        collect("audio", dash.opt("audio"))
+        dash.optJSONObject("flac")?.let { collect("flac", it.opt("audio") ?: it) }
+        dash.optJSONObject("dolby")?.let { collect("dolby", it.opt("audio") ?: it) }
+        return grouped.values
+            .map { it.second }
+            .sortedWith(compareBy<StreamChoice> { audioRank(it.name) })
+    }
+
+    private fun chooseVideo(candidates: List<VideoCandidate>, preference: String): VideoCandidate? {
+        if (candidates.isEmpty()) return null
+        val pref = preference.trim().lowercase()
+        if (pref.isEmpty() || pref == "auto" || pref == "highest") return candidates.first()
+        val numeric = pref.toIntOrNull()
+        if (numeric != null) candidates.firstOrNull { it.id == numeric }?.let { return it }
+        candidates.firstOrNull { it.label.lowercase().contains(pref) }?.let { return it }
+        val byLabel = videoQualityLabels.entries.firstOrNull { it.value.lowercase().contains(pref) }?.key
+        return candidates.firstOrNull { it.id == byLabel } ?: candidates.first()
+    }
+
+    private fun chooseAudio(audio: List<StreamChoice>, preference: String): String {
+        if (audio.isEmpty()) return ""
+        val pref = preference.trim().lowercase()
+        if (pref.isEmpty() || pref == "auto" || pref == "highest") return audio.first().url
+        return when (pref) {
+            "hires", "hi-res", "flac", "30251" -> audio.firstOrNull { it.name.contains("Hi-Res", true) }?.url ?: audio.first().url
+            "dolby", "atmos", "30250" -> audio.firstOrNull { it.name.contains("杜比", true) }?.url ?: audio.first().url
+            "192", "30280", "132", "30232", "64", "30216" -> {
+                val label = if (pref == "30280") "192K" else if (pref == "30232") "132K" else if (pref == "30216") "64K" else pref.uppercase() + "K"
+                audio.firstOrNull { it.name.equals(label, true) }?.url ?: audio.first().url
+            }
+            else -> audio.firstOrNull { it.name.contains(pref, true) }?.url ?: audio.first().url
+        }
+    }
+
+    /** Parses DASH video/audio renditions (including FLAC/Dolby) and falls back to a single durl file. */
+    internal fun parsePlayback(doc: JSONObject, qualityPreference: String = "auto",
+                               audioPreference: String = "auto"): StreamSelection {
+        val dash = doc.optJSONObject("dash")
+        if (dash != null) {
+            val videos = parseVideoCandidates(dash)
+            val audio = parseAudioCandidates(dash)
+            val primary = chooseVideo(videos, qualityPreference)?.url
+            if (!primary.isNullOrBlank()) {
+                return StreamSelection(
+                    video = videos.map { StreamChoice(it.label, it.url) },
+                    audio = audio,
+                    primaryVideo = primary,
+                    primaryAudio = chooseAudio(audio, audioPreference)
+                )
+            }
+        }
+        val rows = doc.objects("durl")
+        if (rows.size != 1 || doc.optBoolean("is_preview")) throw UserProblem("当前账号未获得完整直连地址，请到官方页面观看")
+        val target = normalizeMediaUrl(rows.first().text("url"))
+            ?: throw UserProblem("播放地址已失效，请重试")
+        return StreamSelection(emptyList(), emptyList(), target, "", target)
+    }
+
+    private fun encodeQuery(args: Map<String, Any?>): String = args.entries.joinToString("&") { (key, value) ->
+        if (value == null) key else key + "=" + URLEncoder.encode(value.toString(), "UTF-8").replace("+", "%20")
+    }
+
+    private fun mergeCookie(session: String, guest: BiliDirectory.Credentials?): String {
+        val parts = ArrayList<String>()
+        if (session.isNotBlank()) parts += "SESSDATA=$session"
+        if (guest != null) {
+            val cookie = guest.cookie.trim()
+            if (cookie.isNotEmpty()) {
+                for (part in cookie.split(';')) {
+                    val trimmed = part.trim()
+                    if (trimmed.isNotEmpty() && parts.none { it.substringBefore('=').equals(
+                            trimmed.substringBefore('='), ignoreCase = true) }) parts += trimmed
+                }
+            }
+        }
+        return parts.joinToString("; ")
+    }
+
+    private suspend fun guestCredentials(): BiliDirectory.Credentials? {
+        if (CinemaData.ready) {
+            try {
+                return CinemaData.catalog.biliDirectory().credentials()
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                // Fall back to the process shared guest context below.
+            }
+        }
+        return try {
+            BiliDirectory.sharedCredentials()
+        } catch (ex: CancellationException) {
+            throw ex
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private suspend fun fetchPlayUrl(
+        ugc: Boolean,
+        args: Map<String, Any?>,
+        headers: Map<String, String>,
+        wbiKey: String?,
+        store: Vault,
+        session: String,
+        personal: Boolean
+    ): JSONObject {
+        suspend fun read(path: String, query: String): JSONObject {
+            val response = Net.read("$api$path?$query", headers, publicOnly = true, timeoutSeconds = 10)
+            currentCoroutineContext().ensureActive()
+            if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
+            return data(JSONObject(response.text()))
+        }
+        if (!ugc) {
+            return read("/pgc/player/web/playurl", encodeQuery(args))
+        }
+        if (!wbiKey.isNullOrBlank()) {
+            try {
+                val signed = BiliDirectory.webQuery(
+                    wbiKey,
+                    args.mapValues { it.value.toString() },
+                    System.currentTimeMillis() / 1000
+                )
+                return read("/x/player/wbi/playurl", signed)
+            } catch (ex: CancellationException) {
+                throw ex
+            } catch (_: Exception) {
+                // Some accounts/CDNs reject WBI playurl; retry the unsigned endpoint.
+            }
+        }
+        return read("/x/player/playurl", encodeQuery(args))
+    }
+
     suspend fun resolve(store: Vault, play: Playback, personal: Boolean = true): Playback {
         val ref = play.currentLine.episodes[play.index].url.split(':')
         if (ref.size != 4 || ref.first() != "bili" || ref.drop(1).any { it.toLongOrNull() == null }) throw UserProblem("分集标识无效")
         val (_, aid, cid, ep) = ref
-        val quality = store.string("bili.quality","80").toIntOrNull() ?: 80
-        val path = if (ep == "0") "/x/player/playurl?avid=$aid" else "/pgc/player/web/playurl?ep_id=$ep"
-        val address = "$path&cid=$cid&qn=$quality&fnval=1&fnver=0&fourk=0&platform=html5"
-        val doc = if (personal) get(store,address) else data(JSONObject(Net.read(api + address,referer,publicOnly=true,follow=false).text()))
-        val rows = doc.objects("durl")
-        if (rows.size != 1 || doc.optBoolean("is_preview")) throw UserProblem("当前账号未获得完整直连地址，请到官方页面观看")
-        val target = rows.first().text("url").replaceFirst("http://","https://")
+        val ugc = ep == "0"
+        val qualityPreference = store.string("bili.quality", "auto")
+        val audioPreference = store.string("bili.audio", "auto")
+        val session = if (personal) store.string("bili.session") else ""
+        val guest = guestCredentials()
+        val cookie = mergeCookie(session, guest)
+        val pageReferer = if (ugc) "https://www.bilibili.com/video/av$aid/" else "https://www.bilibili.com/bangumi/play/ep$ep"
+        val headers = linkedMapOf(
+            "User-Agent" to BROWSER_UA,
+            "Referer" to pageReferer,
+            "Origin" to "https://www.bilibili.com"
+        )
+        if (cookie.isNotBlank()) headers["Cookie"] = cookie
+        val args = linkedMapOf<String, Any?>(
+            "cid" to cid,
+            "qn" to 127,
+            "fnval" to 4048,
+            "fnver" to 0,
+            "fourk" to 1,
+            "try_look" to 1
+        )
+        if (ugc) args["avid"] = aid else {
+            args["ep_id"] = ep
+            args["support_multi_audio"] = "true"
+        }
+        val doc = fetchPlayUrl(ugc, args, headers, guest?.key?.takeIf { it.matches(Regex("[a-zA-Z0-9]{64}")) },
+            store, if (personal) session else "", personal)
+        val parsed = parsePlayback(doc, qualityPreference, audioPreference)
+        val target = parsed.primaryVideo
         if (!target.web() || !target.startsWith("https://")) throw UserProblem("播放地址已失效，请重试")
-        return play.copy(stream = target, resolvedIndex = play.index, headers = referer, danmaku =
-            "$api/x/v1/dm/list.so?oid=$cid")
+        return play.copy(
+            stream = target,
+            resolvedIndex = play.index,
+            headers = headers,
+            danmaku = "$api/x/v1/dm/list.so?oid=$cid",
+            streams = parsed.video,
+            audioStream = parsed.primaryAudio,
+            audioStreams = parsed.audio
+        )
     }
 }

@@ -10,13 +10,28 @@ import okhttp3.OkHttpClient;
 /** Binary directory contract. The host never dispatches player or proxy operations. */
 public abstract class Spider implements AutoCloseable {
     public String siteKey;
+    public String ext;
+    public Context context;
     public com.github.catvod.utils.Local local;
     public com.github.catvod.net.Net net = new com.github.catvod.net.Net();
+    public String getSiteKey() { return siteKey; }
+    public void setSiteKey(String value) { siteKey = value; }
+    public String getExt() { return ext; }
+    public void setExt(String value) { ext = value; }
+    public Context getContext() { return context; }
+    public void setContext(Context value) { context = value; }
     public android.app.Activity getActivity() { return null; }
     private static volatile OkHttpClient transport;
+    private static final ThreadLocal<OkHttpClient> LOCAL = new ThreadLocal<>();
 
-    public static void installDirectoryTransport(OkHttpClient value) { transport = value; }
+    public static void installDirectoryTransport(OkHttpClient value) {
+        if (value == null) { LOCAL.remove(); return; }
+        LOCAL.set(value);
+        transport = value;
+    }
     public static OkHttpClient client() {
+        OkHttpClient local = LOCAL.get();
+        if (local != null) return local;
         if (transport == null) throw new IllegalStateException("No active directory request");
         return transport;
     }

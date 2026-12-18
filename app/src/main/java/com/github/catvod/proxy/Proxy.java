@@ -10,6 +10,7 @@ public final class Proxy {
     public static String getUrl(boolean local) { return "proxy://"; }
     public static String getHost() { return "127.0.0.1"; }
     public static void adjustPort() {}
+    public static boolean isRunning() { return false; }
     public static Object[] proxy(Map<String,String> params) { return null; }
     public static void registerExternalProxy(Class<?> type) {}
 }

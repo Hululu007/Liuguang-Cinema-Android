@@ -14,8 +14,12 @@ import coil3.request.ImageRequest
 import coil3.request.crossfade
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -50,14 +54,69 @@ object CoverArt {
     private const val MAX_CACHE_ENTRIES = 360
     private const val POSITIVE_TTL_MS = 14L * 24 * 3600 * 1000
     private const val NEGATIVE_TTL_MS = 4L * 3600 * 1000
+    private const val FAILED_TTL_MS = 5L * 60 * 1000
+    private const val CACHE_FLUSH_DELAY_MS = 1500L
+    private const val DOUBAN_SPACING_MS = 60L
+    private const val DOUBAN_QUERY_TIMEOUT_MS = 3000L
+    private val httpsCoverHosts = listOf("hdslb.com", "doubanio.com", "qpic.cn", "sinaimg.cn", "ykimg.com", "iqiyipic.com")
+
+    internal class HostCircuitBreaker(
+        private val threshold: Int = 3,
+        private val openMs: Long = 60_000L,
+        private val now: () -> Long = System::currentTimeMillis
+    ) {
+        private data class Entry(var failures: Int = 0, var openUntil: Long = 0L)
+        private val entries = HashMap<String, Entry>()
+
+        private fun normalize(host: String) = host.lowercase().trimEnd('.')
+
+        @Synchronized fun failure(host: String) {
+            val key = normalize(host)
+            if (key.isEmpty()) return
+            val current = now()
+            val entry = entries.getOrPut(key) { Entry() }
+            if (entry.openUntil > current) return
+            entry.failures++
+            if (entry.failures >= threshold) {
+                entry.failures = 0
+                entry.openUntil = current + openMs
+            }
+            if (entries.size > 256) {
+                entries.entries.removeIf { it.value.openUntil <= current && it.value.failures == 0 }
+            }
+        }
+
+        @Synchronized fun isOpen(host: String): Boolean {
+            val key = normalize(host)
+            val entry = entries[key] ?: return false
+            if (entry.openUntil > now()) return true
+            if (entry.openUntil != 0L || entry.failures == 0) entries.remove(key)
+            return false
+        }
+
+        @Synchronized fun success(host: String) {
+            entries.remove(normalize(host))
+        }
+
+        @Synchronized fun clear() {
+            entries.clear()
+        }
+    }
+
+    private val circuitBreaker = HostCircuitBreaker()
 
     private val installed = AtomicBoolean(false)
     private val memory = ConcurrentHashMap<String, CacheEntry>()
     private val pending = ConcurrentHashMap<String, CompletableDeferred<String>>()
     private val failedUrls = ConcurrentHashMap<String, Long>()
-    private val doubanGate = Semaphore(3)
+    private val doubanGate = Semaphore(6)
     private val nextDoubanAt = AtomicLong(0L)
     @Volatile private var diskLoaded = false
+    private val cacheScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val flushLock = Any()
+    private var flushStore: Vault? = null
+    private var flushJob: Job? = null
+    @Volatile private var cacheGeneration = 0L
 
     private data class CacheEntry(val url: String, val expiresAt: Long)
 
@@ -73,6 +132,48 @@ object CoverArt {
         val h = host.lowercase().trimEnd('.')
         return h == domain || h.endsWith(".$domain")
     }
+
+    private fun upgradeHttpsHost(raw: String): String {
+        if (!raw.startsWith("http://", true)) return raw
+        val parsed = raw.toHttpUrlOrNull() ?: return raw
+        if (parsed.scheme != "http") return raw
+        return if (httpsCoverHosts.any { hostMatches(parsed.host, it) }) "https://" + raw.substring(7) else raw
+    }
+
+    internal fun optimizeBiliCover(url: String, wide: Boolean): String {
+        val value = url.trim()
+        if (value.isEmpty()) return ""
+        val normalized = if (value.startsWith("//")) "https:$value" else value
+        val http = normalized.toHttpUrlOrNull() ?: return url
+        if (!hostMatches(http.host, "hdslb.com")) return url
+        val secure = if (normalized.startsWith("http://", true)) "https://" + normalized.substring(7) else normalized
+        if (secure.contains('@') || secure.contains('?') || secure.contains('#')) return secure
+        return secure + if (wide) "@480w_270h_1c.webp" else "@360w_480h_1c.webp"
+    }
+
+    internal fun optimizeBiliAvatar(url: String): String {
+        val value = url.trim()
+        if (value.isEmpty()) return ""
+        val normalized = if (value.startsWith("//")) "https:$value" else value
+        val http = normalized.toHttpUrlOrNull() ?: return url
+        if (!hostMatches(http.host, "hdslb.com")) return url
+        val secure = if (normalized.startsWith("http://", true)) "https://" + normalized.substring(7) else normalized
+        if (secure.contains('@') || secure.contains('?') || secure.contains('#')) return secure
+        return secure + "@128w_128h_1c.webp"
+    }
+
+    private fun hostOf(url: String): String? = url.toHttpUrlOrNull()?.host
+
+    internal fun recordHostFailure(url: String) {
+        hostOf(url)?.let(circuitBreaker::failure)
+    }
+
+    internal fun recordHostSuccess(url: String) {
+        hostOf(url)?.let(circuitBreaker::success)
+    }
+
+    internal fun isHostCircuitOpen(url: String): Boolean =
+        hostOf(url)?.let(circuitBreaker::isOpen) == true
 
     internal fun resolveReferer(url: String): String? {
         val parsed = url.toHttpUrlOrNull() ?: return null
@@ -113,6 +214,7 @@ object CoverArt {
         if (value.isEmpty()) return ParsedCover("")
         if (value.startsWith("//")) value = "https:$value"
         if (value.contains("&amp;", true)) value = value.replace("&amp;", "&", true)
+        value = upgradeHttpsHost(value)
 
         var inlineReferer: String? = null
         var inlineUa: String? = null
@@ -148,7 +250,7 @@ object CoverArt {
                 }
             }
             if (!nested.isNullOrBlank() && Net.isPublicEndpoint(nested)) {
-                value = nested
+                value = upgradeHttpsHost(if (nested.startsWith("//")) "https:$nested" else nested)
             }
         }
         return ParsedCover(value, inlineReferer, inlineUa)
@@ -157,32 +259,34 @@ object CoverArt {
     fun normalizeUrl(raw: String): String = parse(raw).url
 
     fun isKnownFailed(url: String): Boolean {
+        if (isHostCircuitOpen(url)) return true
         val until = failedUrls[url] ?: return false
         if (until > System.currentTimeMillis()) return true
         failedUrls.remove(url, until)
         return false
     }
 
-    fun markFailed(url: String) {
+    fun markFailed(url: String, countHost: Boolean = true) {
         if (url.isBlank()) return
         if (failedUrls.size >= 512) failedUrls.clear()
-        failedUrls[url] = System.currentTimeMillis() + 30_000L
+        failedUrls[url] = System.currentTimeMillis() + FAILED_TTL_MS
+        if (countHost) recordHostFailure(url)
     }
 
     private val imageClient: OkHttpClient by lazy {
         val dispatcher = Dispatcher().apply {
-            maxRequests = 48
-            maxRequestsPerHost = 16
+            maxRequests = 96
+            maxRequestsPerHost = 24
         }
         OkHttpClient.Builder()
             .dispatcher(dispatcher)
-            .connectionPool(ConnectionPool(16, 2, TimeUnit.MINUTES))
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .callTimeout(14, TimeUnit.SECONDS)
+            .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
+            .connectTimeout(3500, TimeUnit.MILLISECONDS)
+            .readTimeout(5500, TimeUnit.MILLISECONDS)
+            .callTimeout(9000, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
-            .dns(Net.lookup)
+            .dns(Net.fastDns)
             .addInterceptor(coverInterceptor())
             .build()
     }
@@ -199,6 +303,7 @@ object CoverArt {
 
         for (hop in 0..6) {
             if (publicOnly && !Net.publicEndpoint(currentUrl)) throw IOException("封面地址未通过公网安全校验")
+            if (isHostCircuitOpen(currentUrl.toString())) throw IOException("封面主机暂时熔断")
             val referer = if (suppressReferer) null else explicitReferer ?: resolveReferer(currentUrl.toString())
             val req = original.newBuilder()
                 .url(currentUrl)
@@ -218,8 +323,10 @@ object CoverArt {
                     currentUrl = currentUrl.newBuilder().scheme("https").port(443).build()
                     continue
                 }
+                recordHostFailure(currentUrl.toString())
                 throw ex
             }
+            recordHostSuccess(currentUrl.toString())
 
             if (response.code in setOf(301, 302, 303, 307, 308)) {
                 val location = response.header("Location")
@@ -280,7 +387,7 @@ object CoverArt {
 
         val headers = NetworkHeaders.Builder().apply {
             if (publicOnly) this[INTERNAL_PUBLIC_ONLY] = "1"
-            parsed.referer?.let { this["Referer"] = it }
+            (parsed.referer ?: resolveReferer(url))?.let { this["Referer"] = it }
             parsed.userAgent?.let { this["User-Agent"] = it }
         }.build()
 
@@ -341,18 +448,50 @@ object CoverArt {
                 memory.remove(oldest)
             }
         }
-        runCatching {
-            val out = JSONObject()
+        scheduleFlush(store)
+    }
+
+    private fun scheduleFlush(store: Vault) {
+        synchronized(flushLock) {
+            flushStore = store
+            flushJob?.cancel()
+            flushJob = cacheScope.launch {
+                delay(CACHE_FLUSH_DELAY_MS)
+                flushPending()
+            }
+        }
+    }
+
+    private fun flushPending() {
+        val store: Vault
+        val out: JSONObject
+        val generation: Long
+        synchronized(flushLock) {
+            store = flushStore ?: return
+            flushStore = null
+            flushJob = null
+            generation = cacheGeneration
+            out = JSONObject()
             memory.entries.sortedByDescending { it.value.expiresAt }.take(MAX_CACHE_ENTRIES).forEach { (k, v) ->
                 out.put(k, JSONObject().put("u", v.url).put("e", v.expiresAt))
             }
-            store.put(CACHE_KEY, out)
+        }
+        synchronized(flushLock) {
+            if (generation != cacheGeneration) return
+            runCatching { store.put(CACHE_KEY, out) }
         }
     }
 
     fun clearCache(store: Vault? = null) {
+        synchronized(flushLock) {
+            cacheGeneration++
+            flushJob?.cancel()
+            flushJob = null
+            flushStore = null
+        }
         memory.clear()
         failedUrls.clear()
+        circuitBreaker.clear()
         diskLoaded = false
         if (store != null) runCatching { store.put(CACHE_KEY, null) }
     }
@@ -368,7 +507,7 @@ object CoverArt {
         val year = film.year.trim().take(4)
         val key = "${clean.lowercase()}|$year"
 
-        ensureDiskLoaded(store)
+        withContext(Dispatchers.IO) { ensureDiskLoaded(store) }
         val now = System.currentTimeMillis()
         memory[key]?.let { if (it.expiresAt > now) return it.url }
 
@@ -381,11 +520,13 @@ object CoverArt {
                 doubanGate.withPermit {
                     val wait = nextDoubanAt.get() - System.currentTimeMillis()
                     if (wait in 1..600) delay(wait)
-                    nextDoubanAt.set(System.currentTimeMillis() + 180L)
+                    nextDoubanAt.set(System.currentTimeMillis() + DOUBAN_SPACING_MS)
                     fetchDoubanCoverUrl(clean, year)
                 }
             }
-            saveCache(store, key, resolved, if (resolved.isNotEmpty()) POSITIVE_TTL_MS else NEGATIVE_TTL_MS)
+            withContext(Dispatchers.IO) {
+                saveCache(store, key, resolved, if (resolved.isNotEmpty()) POSITIVE_TTL_MS else NEGATIVE_TTL_MS)
+            }
             fresh.complete(resolved)
             resolved
         } catch (ex: CancellationException) {
@@ -403,13 +544,13 @@ object CoverArt {
     private suspend fun fetchDoubanCoverUrl(cleanTitle: String, year: String): String {
         suspend fun query(term: String): String {
             val encoded = URLEncoder.encode(term.take(60), "UTF-8")
-            val json = withTimeoutOrNull(4500L) {
+            val json = withTimeoutOrNull(DOUBAN_QUERY_TIMEOUT_MS) {
                 Net.read(
                     "https://movie.douban.com/j/subject_suggest?q=$encoded",
                     mapOf("Referer" to "https://movie.douban.com/", "User-Agent" to BROWSER_UA),
                     limit = 128 * 1024,
                     publicOnly = true,
-                    timeoutSeconds = 5,
+                    timeoutSeconds = 3,
                     follow = false,
                     singleAttempt = true
                 ).text()

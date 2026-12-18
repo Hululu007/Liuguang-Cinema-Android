@@ -23,7 +23,7 @@ class SpiderProxyServer(private val handler: (Map<String, String>, Map<String, S
     @Volatile private var server: ServerSocket? = null
     @Volatile var port: Int = 0
         private set
-    private val workers = Executors.newFixedThreadPool(4) { runnable ->
+    private val workers = Executors.newFixedThreadPool(16) { runnable ->
         Thread(runnable, "spider-proxy").apply { isDaemon = true }
     }
 

@@ -31,11 +31,11 @@ internal class DirectoryPackage private constructor(val address: String, val dig
         return sha
     }
 
-    fun verify(bytes: ByteArray): String {
+    fun verify(bytes: ByteArray, strictChecksum: Boolean = true): String {
         val offset = zipOffset(bytes)
         if (bytes.size !in 8..DirectoryHost.MAX_JAR || offset < 0)
             throw UserProblem("未读到 Android JAR，请检查组件地址")
-        val sha = verifyChecksum(bytes)
+        val sha = if (strictChecksum) verifyChecksum(bytes) else runCatching { verifyChecksum(bytes) }.getOrDefault(bytes.sha256())
         var dex = false
         try {
             // Fast central-directory inspection avoids full-stream decompression on CPU.
@@ -52,12 +52,12 @@ internal class DirectoryPackage private constructor(val address: String, val dig
             try {
                 ZipInputStream(ByteArrayInputStream(bytes, offset, bytes.size - offset)).use { archive ->
                     var entries = 0
-                    var left = 96 * 1024 * 1024
+                    var left = 192 * 1024 * 1024
                     val buffer = ByteArray(16384)
                     val names = hashSetOf<String>()
                     while (true) {
                         val entry = archive.nextEntry ?: break
-                        if (++entries > 4096 || !names.add(entry.name) || entry.name.startsWith('/') || entry.name.length > 512 ||
+                        if (++entries > 12000 || !names.add(entry.name) || entry.name.startsWith('/') || entry.name.length > 512 ||
                             ".." in entry.name.split('/') || '\\' in entry.name) throw UserProblem("组件的文件结构异常")
                         var size = 0
                         while (true) {
@@ -87,12 +87,12 @@ internal class DirectoryPackage private constructor(val address: String, val dig
                 while (all.hasMoreElements()) {
                     val entry = all.nextElement()
                     val name = entry.name
-                    if (++entries > 4096 || !names.add(name) || name.startsWith('/') || name.length > 512 ||
+                    if (++entries > 12000 || !names.add(name) || name.startsWith('/') || name.length > 512 ||
                         ".." in name.split('/') || '\\' in name) throw UserProblem("组件的文件结构异常")
                     val size = entry.size
                     if (size < 0) throw java.io.IOException("Unknown entry size")
                     unpacked += size
-                    if (unpacked > 96L * 1024 * 1024) throw UserProblem("目录组件展开后过大")
+                    if (unpacked > 192L * 1024 * 1024) throw UserProblem("目录组件展开后过大")
                     if (name == "classes.dex" && size > 64) dex = true
                 }
             }
@@ -107,11 +107,11 @@ internal class DirectoryPackage private constructor(val address: String, val dig
         fun zipOffset(bytes: ByteArray): Int {
             if (bytes.size < 8) return -1
             if (bytes[0] == 80.toByte() && bytes[1] == 75.toByte() && bytes[2] == 3.toByte() && bytes[3] == 4.toByte()) return 0
-            // Allow PNG (89 50 4E 47) or JPEG (FF D8) disguised TVBox JARs up to 512 KiB prefix.
+            // Allow PNG (89 50 4E 47) or JPEG (FF D8) disguised TVBox JARs up to 2 MiB prefix.
             val isPng = bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()
             val isJpeg = bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte()
             if (!isPng && !isJpeg) return -1
-            val limit = minOf(bytes.size - 4, 512 * 1024)
+            val limit = minOf(bytes.size - 4, 2 * 1024 * 1024)
             for (i in 4..limit) {
                 if (bytes[i] == 80.toByte() && bytes[i + 1] == 75.toByte() && bytes[i + 2] == 3.toByte() && bytes[i + 3] == 4.toByte())
                     return i

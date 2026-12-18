@@ -25,12 +25,79 @@ final class DirectoryContext extends Application {
     private final Map<String, Preferences> stores = new HashMap<>();
     private final boolean isolated;
     private File scratchRoot;
+    private String archiveKey;
+    private boolean persistent;
     DirectoryContext(Context base) { this(base, true); }
     DirectoryContext(Context base, boolean isolated) {
         this.isolated = isolated;
         attachBaseContext(base);
     }
     @Override public Context getApplicationContext() { return this; }
+
+    synchronized void setArchiveKey(String key) {
+        if (isolated || key == null || key.isEmpty()) return;
+        String safe = key.replaceAll("[^A-Za-z0-9_-]", "");
+        if (safe.isEmpty()) return;
+        if (safe.length() > 64) safe = safe.substring(0, 64);
+        if (safe.equals(archiveKey)) return;
+        archiveKey = safe;
+        persistent = true;
+        scratchRoot = null;
+    }
+
+    private static void chmodOwnerOnly(File file, boolean directory) {
+        runCatchingSet(file, directory);
+    }
+    private static void runCatchingSet(File file, boolean directory) {
+        try {
+            file.setReadable(true, true);
+            file.setWritable(true, true);
+            if (directory) file.setExecutable(true, true);
+            else file.setExecutable(false, false);
+        } catch (Throwable ignored) {}
+    }
+    private static void makeReadOnly(File file) {
+        try {
+            file.setWritable(false, false);
+            file.setReadable(true, true);
+            file.setExecutable(false, false);
+        } catch (Throwable ignored) {}
+    }
+    private static boolean archiveFile(String name) {
+        String lower = name.toLowerCase(java.util.Locale.ROOT);
+        return lower.endsWith(".so") || lower.endsWith(".dex") || lower.endsWith(".jar");
+    }
+    private static void lockdown(File file) {
+        if (file == null || !file.exists()) return;
+        if (file.isDirectory()) {
+            File[] children = file.listFiles();
+            if (children != null) for (File child : children) lockdown(child);
+            chmodOwnerOnly(file, true);
+        } else if (archiveFile(file.getName())) {
+            makeReadOnly(file);
+        }
+    }
+    private static void normalizeDirs(File file) {
+        if (file == null || !file.exists() || !file.isDirectory()) return;
+        File[] children = file.listFiles();
+        if (children != null) for (File child : children) {
+            if (child.isDirectory()) normalizeDirs(child);
+        }
+        chmodOwnerOnly(file, true);
+    }
+
+    synchronized int lockdownScratch() {
+        if (isolated) return 0;
+        File root = scratchRoot;
+        if (root == null) return 0;
+        lockdown(root);
+        return 1;
+    }
+
+    synchronized void normalizeScratchDirectories() {
+        if (isolated) return;
+        normalizeDirs(scratchRoot);
+    }
 
     private synchronized File scratchDir(String child) {
         if (isolated) return null;
@@ -43,15 +110,22 @@ final class DirectoryContext extends Application {
             if (base == null) return null;
             File parent = new File(base, "spider-work");
             if (!parent.exists()) parent.mkdirs();
-            scratchRoot = new File(parent, UUID.randomUUID().toString().replace("-", "").substring(0, 16));
+            String name = archiveKey != null
+                ? archiveKey
+                : UUID.randomUUID().toString().replace("-", "").substring(0, 16);
+            scratchRoot = new File(parent, name);
             scratchRoot.mkdirs();
+            chmodOwnerOnly(parent, true);
+            chmodOwnerOnly(scratchRoot, true);
         }
         File dir = new File(scratchRoot, child);
         if (!dir.exists()) dir.mkdirs();
+        chmodOwnerOnly(dir, true);
         return dir;
     }
 
     synchronized void cleanupScratch() {
+        if (persistent) return;
         File dir = scratchRoot;
         scratchRoot = null;
         if (dir != null) deleteTree(dir);

@@ -16,6 +16,38 @@ import okhttp3.OkHttpClient
 import okhttp3.dnsoverhttps.DnsOverHttps
 
 /**
+ * Process-wide short-lived DNS cache with a five-minute TTL for the general (non
+ * public-only) client. Entries are bounded and never cache failed lookups.
+ */
+internal class FastDns(
+    private val system: Dns = Dns.SYSTEM,
+    private val now: () -> Long = System::nanoTime,
+    private val ttlNanos: Long = TimeUnit.MINUTES.toNanos(5)
+) : Dns {
+    private data class Cached(val created: Long, val addresses: List<InetAddress>)
+    private val cache = LinkedHashMap<String, Cached>(32, 0.75f, true)
+
+    override fun lookup(hostname: String): List<InetAddress> {
+        val key = hostname.lowercase().trimEnd('.')
+        synchronized(cache) {
+            val hit = cache[key]
+            if (hit != null) {
+                if (now() - hit.created in 0 until ttlNanos) return hit.addresses
+                cache.remove(key)
+            }
+        }
+        val addresses = system.lookup(hostname)
+        if (addresses.isNotEmpty()) synchronized(cache) {
+            cache[key] = Cached(now(), addresses.toList())
+            while (cache.size > 128) cache.remove(cache.keys.first())
+        }
+        return addresses
+    }
+
+    fun clear() { synchronized(cache) { cache.clear() } }
+}
+
+/**
  * Only Net.publicClient uses this resolver. LAN, casting, link discovery and local servers
  * keep the system route. A private/mixed DNS response cannot authorize a connection or
  * redirect an intranet name to an external resolver.

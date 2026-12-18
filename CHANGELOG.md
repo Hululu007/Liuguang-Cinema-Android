@@ -1,3 +1,34 @@
+# 流光影院 Android 3.0.3
+
+**[下载 Android 3.0.3 安装包](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3.apk)** · [校验文件](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3.apk.sha256) · [播放器原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3-native-sources.zip)
+
+### 从 3.0 / 3.0.1 / 3.0.2 升级
+
+进入「我的 → 关于流光影院 → 检查更新」，点「查看新版本」，下载上方 APK 并在系统安装器中选择「更新」。**请保留原应用和数据**，同签名覆盖升级可完整保留仓库、历史、收藏、偏好和电脑绑定。
+
+### 目录爬虫兼容修复与站点加载深度提速
+
+- **彻底解决饭太硬「目录进程未返回内容，请检查设备架构」**：本机用户导入的普通 JAR 来源默认运行于独立崩溃隔离进程 `:directory_native`（具备正常网络与按 JAR 哈希隔离的持久化缓存目录），`DirectoryService` 升级为多 Runtime LRU 并发池（最多 6 组独立锁）彻底消除多站点互相关闭导致的空管道 EOF；修复 `Os.umask(0277)` 使 `mkdirs()` 创建只读目录的问题，改为先以正常权限初始化并仅在触发 Android 14–17 可写 DCL 限制时将解包原生/DEX 文件设只读并自动重试；进程异常中断时自动重建连接重试一次并返回明确诊断原因。
+- **彻底解决摸鱼「爬虫组件加载中」与「站点依赖的目录接口与此版本不匹配」**：实现 Jar-First `JarFirstClassLoader`（除系统与 `Spider` 基类契约外优先加载 JAR 内置类，彻底消除宿主精简兼容层遮蔽 JAR 自带 `Util`/`OkHttp`/`Init`/`Path`/`Prefers`/`Proxy` 导致的 `NoSuchMethodError`/`NoSuchFieldError`）；补齐 CatVod/FongMi 常用兼容方法与 `Init.init` 反射入口；检测到返回「爬虫组件加载中/初始化中」占位短列表时自动短等重试最多 4 次直至拉出真实片单；为进程绑定与锁等待增加明确总超时，杜绝无限转圈。
+- **精简本机导入流程并放宽非必要限制**：本机导入仓库（非跨端联动来源）不再被手动组件核对弹窗阻塞，支持自动按需下载与同 JAR 单飞去重缓存（导入后后台预热主 JAR，首次打开即用）；放宽本地单次导入地址上限至 50、子仓 120、总仓数 200、总容量 64 MB、JAR 上限 64 MB、本地非 peer 来源校验降级放行；`Net.base` 新增进程级 5 分钟 `FastDns` 缓存与 128/24 高并发连接池，允许 10 跳重定向与本地 HTTPS→HTTP 重定向。
+- **全面提速站点与脚本访问**：`DirectorySessions` 常驻保活延长至 5 分钟、槽位扩至 8；`CatalogMemo` 扩展缓存首页与分类（120s TTL），`CinemaModel` 首页与豆瓣推荐并行拉取、片架缓存扩至 16；`ScriptSandbox` 复用 V8 沙箱连接并内存缓存静态脚本资产；`SpiderProxyServer` 扩至 16 线程。
+
+### 封面加速与哔哩哔哩全链路升级
+
+- **封面加载提速**：`CoverArt` 改用快速缓存 DNS、96/24 高并发与 32 连接池，新增死链主机 60 秒熔断（避免同失效图床拖慢整屏）、常见 HTTPS 图床预升级、5 分钟失败记忆与异步防抖磁盘缓存（彻底移除主线程 Vault 读写）；B 站封面自动追加 WebP 缩略参数（`@480w_270h_1c.webp` / `@360w_480h_1c.webp`）减少 85% 以上流量。
+- **B 站头像、大会员识别与剧集提速**：登录及页面打开时完整解析并持久化用户头像（`face`）与大会员状态（`vipStatus`/`vip.label.text`），在哔哩哔哩页渲染真实圆形头像与大会员徽章；`BiliDirectory` 并行初始化 `spi` 与 `nav`，为收藏夹、首页、排行与剧集详情增加 90 秒内存缓存并消除切换排序/搜索时重复拉取收藏夹。
+- **彻底修复 B 站无法播放并支持大会员高画质与高音质**：修复 `MediaNetwork` 在 CDN 跨域重定向或音画分离流下误删 `Referer` 与强行覆盖自定义浏览器 `User-Agent` 导致的 403 失败；升级 `BiliClient.resolve` 全面支持 B 站 DASH（`fnval=4048&fourk=1&try_look=1` + WBI 签名与番剧多音轨）并保留 `durl` 兜底；EXO 播放器新增 `MergingMediaSource` 音画分离同步播放，完整解锁 **8K 超高清 / 杜比视界 / HDR 真彩 / 4K 超清 / 1080P 60帧 / 1080P 高码率** 与 **Hi-Res 无损 / 杜比全景声 / 192K / 132K / 64K** 音质，在播放偏好与播放器「清晰度与音轨」面板均可原位切换。
+
+### 网盘授权修复与账号去重
+
+- **修复阿里云盘授权报错「目标地址不在名单范围内」**：移除会触发阿里云盘内置 WebView 域名白名单拦截的 `smartdrive://webview?url=...` 包装，优先请求 `passport.alipan.com`；当客户端不支持外部直达确认页时一键自动保存授权码到相册并拉起阿里云盘扫一扫/客户端，全程后台轮询无报错死胡同。
+- **修复夸克等客户端授权后不自动返回且无提示**：后台轮询挂载至持久作用域并覆盖完整 180 秒二维码有效期（1.2 秒间隔），验证通过后立即持久化账号，在离开前台时同步触发四重返回与提示保障（高优先级悬浮通知与超级岛「立即返回流光影院」按钮 + 系统 Toast 提示 + 轻震动反馈 + 自动拉回前台）。
+- **彻底解决网盘同一账号可反复添加**：为阿里云盘、夸克、UC、百度网盘及媒体服务器统一提取稳定 `userId` 与默认昵称，新增 `Account.sameIdentityAs` 与统一 `upsert` 合并写入逻辑——同一账号重复授权或刷新凭据时保留原账号 ID（不丢失历史与收藏）并原位更新登录状态。
+
+适用于 Android 8 至 17，支持 arm64-v8a、armeabi-v7a 和 x86_64。正式包为 `cn.liuguang.cinema`，版本号 `30003`，签名证书 SHA-256 为 `ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429`。
+
+---
+
 # 流光影院 Android 3.0.2
 
 **[下载 Android 3.0.2 安装包](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2.apk)** · [校验文件](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2.apk.sha256) · [播放器原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2-native-sources.zip)

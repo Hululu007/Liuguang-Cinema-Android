@@ -18,7 +18,9 @@ class RepositoryInputTest {
         for (text in listOf("推荐 $two", "$one\n$two#失 效", "$one\n#EXTM3U",
                 """{"url":"$one"}""", "$one\ncontent://video", "$one\nhttp://guest@例子.测试/"))
             assertTrue(RepositoryInput.addresses(text).isEmpty())
-        val many=(1..25).joinToString("\n") { "https://example.org/$it" }
+        assertEquals(50, RepositoryInput.ADDRESS_LIMIT)
+        assertEquals(16 * 1024 * 1024, RepositoryInput.LIMIT)
+        val many=(1..(RepositoryInput.ADDRESS_LIMIT+1)).joinToString("\n") { "https://example.org/$it" }
         assertEquals(RepositoryInput.ADDRESS_LIMIT+1,RepositoryInput.addresses(many).size)
     }
 

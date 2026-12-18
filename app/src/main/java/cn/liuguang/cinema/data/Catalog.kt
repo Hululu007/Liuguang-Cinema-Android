@@ -20,15 +20,30 @@ data class ImportResult(val entries: List<Repository>, val failed: Int, val unre
     }
 }
 
+/** Local non-peer components enable automatically; peer/linked components keep manual review. */
+internal object LocalDirectoryPolicy {
+    fun needsAuto(site: Site) = site.requiresDirectory && !site.fromPeer
+    fun autoKey(site: Site): String {
+        val raw = site.scriptSource?.addresses?.firstOrNull() ?: site.jar
+        val spec = runCatching { DirectoryPackage.parse(raw) }.getOrNull()
+        val address = spec?.address ?: raw.substringBefore(';').trim()
+        return address + "|" + (spec?.digest ?: "")
+    }
+}
+
 class Catalog(context: Context, private val store: Vault) {
     private val appContext = context.applicationContext ?: context
     private val host = DirectoryHost(context, store)
     private val curated = CuratedDirectory()
     private val bili = BiliDirectory()
+    internal fun biliDirectory(): BiliDirectory = bili
     @Volatile private var proxyServer: SpiderProxyServer? = null
     private val proxyLock = Any()
     private val lock = Mutex()
     private val memo = CatalogMemo()
+    private val autoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val autoLock = Any()
+    private val autoFlights = HashMap<String, Deferred<String>>()
     val entries = MutableStateFlow<List<Repository>>(emptyList())
     val generation = MutableStateFlow(0L)
     @Volatile private var initialized = false
@@ -159,7 +174,7 @@ class Catalog(context: Context, private val store: Vault) {
         var used = 0L
         while (pending.isNotEmpty()) {
             ensureActive()
-            val batch = List(minOf(pending.size,8)) { pending.removeFirst() }
+            val batch = List(minOf(pending.size,16)) { pending.removeFirst() }
             // Resolve a bounded group concurrently, then merge in declaration order.
             val results = batch.map { item -> async {
                 val (address, inline, title) = item
@@ -168,14 +183,14 @@ class Catalog(context: Context, private val store: Vault) {
                     // discovered in a collection are always restricted to public destinations.
                     val linked = item.fromPeer || address in linkedOrigins
                     val importTimeout = if (roots.size > 1 || item.input == 0) 12L else 23L
-                    val reply = if (inline == null) RepositoryTransport.fetchImport(address,publicOnly = linked || item.input == 0,timeoutSeconds = importTimeout) else null
+                    val reply = if (inline == null) RepositoryTransport.fetchImport(address,publicOnly = linked || item.fromPeer,timeoutSeconds = importTimeout) else null
                     val base = reply?.url ?: address
                     val doc = RepositoryInput.document(inline ?: RepositoryTransport.content(requireNotNull(reply)),base)
                     val old = originals[address]
                     val label = old?.name ?: title.ifBlank { doc.text("name") }
                     val parsed = CatalogCodec.repository(address,label,doc,linked,base)
                     parsed.copy(backup = old?.backup.orEmpty(),automatic = old?.automatic == true,
-                        nested = item.input == 0) to RepositoryInput.children(base,doc)
+                        nested = item.input == 0 && (linked || parsed.fromPeer)) to RepositoryInput.children(base,doc)
                 } catch (ex: CancellationException) { throw ex }
                 catch (ex: Exception) { if (item.input > 0 && roots.size == 1) throw ex; null }
             } }.awaitAll()
@@ -188,14 +203,14 @@ class Catalog(context: Context, private val store: Vault) {
                 }
                 val (repo,children) = result
                 used += repo.raw.toString().length
-                if (used > 24_000_000) throw UserProblem("仓库内容过多，请分批导入")
+                if (used > MAX_CATALOG) throw UserProblem("仓库内容过多，请分批导入")
                 if (repo.sites.isNotEmpty() || repo.lives.isNotEmpty()) accepted.add(repo)
                 else if (children.isEmpty()) {
                     if (input > 0) unread += input
                     failed++
                 }
                 for ((address, title) in children) {
-                    if (seen.size >= 40) break
+                    if (seen.size >= MAX_CHILDREN) break
                     if (seen.add(address)) pending.add(Document(address,null,title,0,repo.fromPeer))
                 }
             }
@@ -207,7 +222,7 @@ class Catalog(context: Context, private val store: Vault) {
             if (accepted.any { current[it.origin] !== originals[it.origin] }) throw UserProblem("仓库在读取期间已更改，请重新导入")
             accepted.forEach { current[it.origin] = it }
             val next = current.values.toList()
-            if (next.size > 80 || next.sumOf { it.raw.toString().length.toLong() } > 24_000_000)
+            if (next.size > MAX_REPOS || next.sumOf { it.raw.toString().length.toLong() } > MAX_CATALOG)
                 throw UserProblem("已超过仓库容量，请先移除不再使用的来源")
             accepted.forEach { entry -> originals[entry.origin]?.let { keepChoices(it,entry) } }
             replace(next)
@@ -222,9 +237,9 @@ class Catalog(context: Context, private val store: Vault) {
         val before = next.size
         var bytes = next.sumOf { it.raw.toString().length.toLong() }
         for (repo in repos) {
-            if (next.size >= 80 || next.any { it.origin.equals(repo.origin, true) }) continue
+            if (next.size >= MAX_REPOS || next.any { it.origin.equals(repo.origin, true) }) continue
             val size = repo.raw.toString().length
-            if (bytes + size > 24_000_000) continue
+            if (bytes + size > MAX_CATALOG) continue
             bytes += size
             next += repo
         }
@@ -252,7 +267,7 @@ class Catalog(context: Context, private val store: Vault) {
         if (index == -1) throw UserProblem("仓库已更改，请重试")
         next[index] = fresh
         if (content) {
-            if (next.sumOf { it.raw.toString().length.toLong() } > 24_000_000) throw UserProblem("仓库容量不足，已保留上次的仓库")
+            if (next.sumOf { it.raw.toString().length.toLong() } > MAX_CATALOG) throw UserProblem("仓库容量不足，已保留上次的仓库")
             keepChoices(previous,fresh)
             replace(next)
         } else {
@@ -306,6 +321,51 @@ class Catalog(context: Context, private val store: Vault) {
     internal suspend fun review(site: Site, file: ByteArray? = null, request: DirectoryRequest? = null) = host.stage(site, file, request)
     internal fun pending(repos: List<Repository> = entries.value) = directoryGroups(repos, ::authorized)
 
+    /** Downloads and trusts a local component on demand, coalescing identical JAR URLs. */
+    internal suspend fun ensureLocal(site: Site): Boolean {
+        if (!site.requiresDirectory) return true
+        if (site.fromPeer) return false
+        if (authorized(site)) return true
+        if (find(site.hash) !== site) throw UserProblem("仓库已更新，请重新核对")
+        val key = LocalDirectoryPolicy.autoKey(site)
+        val request = DirectoryRequest(emptyList(), site, false)
+        val flight = synchronized(autoLock) {
+            autoFlights[key] ?: autoScope.async { host.stage(site, null, request) }.also { autoFlights[key] = it }
+        }
+        val hash = try {
+            flight.await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            synchronized(autoLock) { if (autoFlights[key] === flight) autoFlights.remove(key) }
+            runCatching { host.prune(sites(), request) }
+            throw e
+        }
+        try {
+            approve(listOf(site to hash))
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            synchronized(autoLock) { if (autoFlights[key] === flight) autoFlights.remove(key) }
+            throw e
+        } finally {
+            runCatching { host.prune(sites(), request) }
+        }
+        return authorized(site)
+    }
+
+    /** Warms local primary JARs after import so the first open is already ready. */
+    internal fun prewarmLocal(repos: List<Repository>) {
+        val groups = directoryGroups(repos) { authorized(it) }
+            .filter { LocalDirectoryPolicy.needsAuto(it.first) && !it.first.script }
+            .distinctBy { LocalDirectoryPolicy.autoKey(it.first) }
+            .take(32)
+        if (groups.isEmpty()) return
+        autoScope.launch {
+            for (group in groups) runCatching { ensureLocal(group.first) }
+        }
+    }
+
     suspend fun trust(site: Site, digest: String) = approve(listOf(site to digest))
 
     internal suspend fun approve(items: List<Pair<Site,String>>) = withContext(Dispatchers.IO) {
@@ -325,7 +385,12 @@ class Catalog(context: Context, private val store: Vault) {
 
     internal suspend fun discardStaging(request: DirectoryRequest? = null) = withContext(Dispatchers.IO) { lock.withLock { host.prune(sites(),request) } }
 
-    fun revoke(site: Site) { host.revoke(site); invalidate() }
+    fun revoke(site: Site) {
+        val key = runCatching { LocalDirectoryPolicy.autoKey(site) }.getOrNull()
+        if (key != null) synchronized(autoLock) { autoFlights.remove(key) }
+        host.revoke(site)
+        invalidate()
+    }
     fun share(site: Site, enabled: Boolean) {
         store.put("share." + site.hash, enabled)
         invalidate()
@@ -341,13 +406,16 @@ class Catalog(context: Context, private val store: Vault) {
             catch (_: Exception) { BiliClient.resolve(store, request, personal = false) }
         } else BiliClient.resolve(store, request, personal = false)
         currentCoroutineContext().ensureActive()
-        if (find(site.hash) !== site || !Net.isPublicWeb(result.stream)) throw UserProblem("地址已失效，请重新打开详情")
+        if (find(site.hash) !== site || !Net.isPublicWeb(result.stream) ||
+            result.audioStream.isNotBlank() && !Net.isPublicWeb(result.audioStream))
+            throw UserProblem("地址已失效，请重新打开详情")
         return result.copy(publicOnly=true)
     }
 
     internal fun clearLookupCache() {
         host.clearSessions()
-        bili.clearSession()
+        bili.clearCache()
+        BiliClient.clearCache()
         memo.invalidate()
     }
     @Synchronized private fun invalidate() {
@@ -355,7 +423,7 @@ class Catalog(context: Context, private val store: Vault) {
         clearLookupCache()
     }
     suspend fun query(site: Site, request: CatalogRequest, linked: Boolean = false, reload: Boolean = false): CatalogPage {
-        if (linked || request.op !in setOf("search","detail") || store.flag("private") || !authorized(site))
+        if (linked || store.flag("private") || !authorized(site))
             return fetch(site,request,linked,reload)
         val stamp = generation.value
         if (find(site.hash) !== site) throw UserProblem("片源已更新，请重新选择")
@@ -416,6 +484,9 @@ class Catalog(context: Context, private val store: Vault) {
         })
     }
     companion object {
+        private const val MAX_CHILDREN = 120
+        private const val MAX_REPOS = 200
+        private const val MAX_CATALOG = 64L * 1024 * 1024
         fun buildUrl(site: Site, request: CatalogRequest): String {
             val b = site.directApi.toHttpUrl().newBuilder()
             fun param(k: String, v: String) { b.setQueryParameter(k, v) }

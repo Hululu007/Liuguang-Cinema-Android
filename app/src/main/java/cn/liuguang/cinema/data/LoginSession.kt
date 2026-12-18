@@ -22,8 +22,8 @@ internal class LoginSession(
     private val biliRoot = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
     private val baidu = "https://passport.baidu.com/"
     private val bili = "https://www.bilibili.com/"
-    private var aliRoot = "https://passport.aliyundrive.com/newlogin/qrcode/"
-    private val aliFallback = "https://passport.alipan.com/newlogin/qrcode/"
+    private var aliRoot = "https://passport.alipan.com/newlogin/qrcode/"
+    private val aliFallback = "https://passport.aliyundrive.com/newlogin/qrcode/"
     private var quarkClientId = "386"
     private val uc get() = site == LoginSite.UC
 
@@ -159,7 +159,9 @@ internal class LoginSession(
         val cookie = http.header(if (uc) "https://pc-api.uc.cn/1/clouddrive/file/sort"
             else "https://drive-pc.quark.cn/1/clouddrive/file/sort")
         if (cookie.isBlank()) loginError()
-        return LoginStep.Drive(Account(provider,provider.label,secret=cookie))
+        val identity = accountInfoIdentity(data, cookie)
+        return LoginStep.Drive(Account(provider, identity.name.ifBlank { provider.label },
+            secret = cookie, userId = identity.userId))
     }
 
     private suspend fun pollAli(): LoginStep {
@@ -172,7 +174,13 @@ internal class LoginSession(
                 val raw = try { Base64.getDecoder().decode(encoded.replace('-','+').replace('_','/')) }
                     catch (_: IllegalArgumentException) { loginError() }
                 val session = parseLoginJson(raw.toString(Charsets.UTF_8)).optJSONObject("pds_login_result") ?: loginError()
-                LoginStep.Drive(AliSession.exchange(http,session.requireLogin("refreshToken"),clock()))
+                val refreshToken = session.text("refreshToken").ifBlank { session.text("refresh_token") }
+                    .takeIf { it.length in 1..8192 && it.none(Char::isISOControl) } ?: loginError()
+                val userId = session.text("userId").ifBlank { session.text("user_id") }
+                    .ifBlank { session.text("defaultDriveId") }.ifBlank { session.text("default_drive_id") }
+                val nickname = session.text("nickName").ifBlank { session.text("nick_name") }
+                    .ifBlank { session.text("userName") }.ifBlank { session.text("user_name") }
+                LoginStep.Drive(AliSession.exchange(http,refreshToken,clock(),userId,nickname))
             }
             "CANCELED","CANCELLED","EXPIRED","TIMEOUT" -> codeExpired()
             else -> loginError()
@@ -190,7 +198,19 @@ internal class LoginSession(
                     ?.takeIf { it.isNotBlank() && it.length <= 4096 } ?: loginError()
                 val user = http.json(nav,referer=bili).biliData()
                 if (!user.optBoolean("isLogin") || user.optLong("mid") <= 0) loginError()
-                LoginStep.Bili(BiliClient.Profile(user.getLong("mid"),user.text("uname")),session)
+                val vipObj = user.optJSONObject("vip")
+                val vipLabel = when (val label = vipObj?.opt("label")) {
+                    is JSONObject -> label.text("text")
+                    is String -> label.trim()
+                    else -> ""
+                }
+                val profile = BiliClient.Profile(
+                    id = user.getLong("mid"),
+                    name = user.text("uname").ifBlank { user.text("name") }.ifBlank { "哔哩哔哩用户" },
+                    avatar = BiliClient.image(user.text("face").ifBlank { user.text("avatar") }),
+                    vip = user.optInt("vipStatus", vipObj?.optInt("status",0) ?: 0) == 1,
+                    vipLabel = vipLabel)
+                LoginStep.Bili(profile,session)
             }
             86038 -> codeExpired()
             else -> loginError()
@@ -227,6 +247,16 @@ internal class LoginSession(
         if (!authenticated()) loginError()
         http.load(home,landing=true)
         if (!authenticated()) loginError()
-        return LoginStep.Drive(Account(Provider.BAIDU,site.label,secret=http.header(Provider.BAIDU.web)))
+        val cookie = http.header(Provider.BAIDU.web)
+        val info = try {
+            http.json("https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo",referer=Provider.BAIDU.web)
+        } catch (error: CancellationException) {
+            throw error
+        } catch (_: Exception) {
+            null
+        }
+        val identity = baiduIdentity(info, cookie)
+        return LoginStep.Drive(Account(Provider.BAIDU, identity.name.ifBlank { site.label },
+            secret=cookie, userId=identity.userId))
     }
 }

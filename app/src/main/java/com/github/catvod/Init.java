@@ -2,6 +2,8 @@ package com.github.catvod;
 
 import android.app.Application;
 import android.content.Context;
+import android.os.Handler;
+import android.os.Looper;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -30,6 +32,26 @@ public final class Init {
             }
             runnable.run();
         });
+    }
+    public static void show(String message) {
+        try { com.github.catvod.utils.Notify.show(message); } catch (Throwable ignored) {}
+    }
+    public static void show(String message, int duration) { show(message); }
+    public static void post(Runnable runnable) {
+        if (runnable == null) return;
+        try {
+            Looper looper = Looper.getMainLooper();
+            if (looper != null) { new Handler(looper).post(runnable); return; }
+        } catch (Throwable ignored) {}
+        EXECUTOR.execute(runnable);
+    }
+    public static void postDelayed(Runnable runnable, long delay) {
+        if (runnable == null) return;
+        try {
+            Looper looper = Looper.getMainLooper();
+            if (looper != null) { new Handler(looper).postDelayed(runnable, Math.max(0L, delay)); return; }
+        } catch (Throwable ignored) {}
+        run(runnable, (int) Math.min(Integer.MAX_VALUE, Math.max(0L, delay / 1000L)));
     }
     public static android.app.Activity getActivity() { return null; }
 }

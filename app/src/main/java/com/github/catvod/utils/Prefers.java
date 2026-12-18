@@ -47,6 +47,13 @@ public final class Prefers {
         return Boolean.parseBoolean(get(key, String.valueOf(fallback)));
     }
     public static void putBoolean(String key, boolean value) { put(key, String.valueOf(value)); }
+    public static float getFloat(String key, float fallback) {
+        try { return Float.parseFloat(get(key, String.valueOf(fallback))); } catch (Exception ignored) { return fallback; }
+    }
+    public static void putFloat(String key, float value) { put(key, String.valueOf(value)); }
+    public static String getString(String key) { return get(key); }
+    public static String getString(String key, String fallback) { return get(key, fallback); }
+    public static void putString(String key, String value) { put(key, value); }
     public static void remove(String key) { put(key, ""); }
     public static void clear() {
         SharedPreferences prefs = prefs();

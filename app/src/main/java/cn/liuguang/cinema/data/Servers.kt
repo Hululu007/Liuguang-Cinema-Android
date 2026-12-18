@@ -26,16 +26,120 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
                    val refreshToken: String = "", val expiresAt: Long = 0L) {
     internal val aliWeb get() = type == Provider.ALI && refreshToken.isNotEmpty()
     val source get() = "server:$id"
+    private fun normalizedUrl() = url.trim().trimEnd('/').lowercase()
+    private fun usesDefaultName() = name.trim().isEmpty() || name.trim().equals(type.label, true)
+
+    /** Stable identity used by duplicate detection and legacy-record merging. */
+    fun canonicalIdentity(): String {
+        val kind = type.name.lowercase()
+        return when (type) {
+            Provider.DAV -> "$kind|${normalizedUrl()}|${login.trim().lowercase()}"
+            Provider.JELLY, Provider.EMBY -> {
+                val root = normalizedUrl()
+                when {
+                    userId.isNotBlank() -> "$kind|$root|${userId.trim().lowercase()}"
+                    login.isNotBlank() -> "$kind|$root|login:${login.trim().lowercase()}"
+                    else -> "$kind|$root"
+                }
+            }
+            else -> {
+                if (userId.isNotBlank()) "$kind|${userId.trim().lowercase()}"
+                else {
+                    val token = refreshToken.ifBlank { secret }
+                    if (token.isNotBlank()) "$kind|token:${token.sha256().take(16)}"
+                    else "$kind|name:${name.trim().lowercase()}"
+                }
+            }
+        }
+    }
+
+    /** Same account if ids match, or provider identity matches (userId/url/login), including legacy rows. */
+    fun sameIdentityAs(other: Account): Boolean {
+        if (this === other) return true
+        if (id.isNotBlank() && other.id.isNotBlank() && id == other.id) return true
+        if (type != other.type) return false
+        return when (type) {
+            Provider.DAV -> normalizedUrl() == other.normalizedUrl() &&
+                login.trim().equals(other.login.trim(), true)
+            Provider.JELLY, Provider.EMBY -> {
+                if (userId.isNotBlank() && other.userId.isNotBlank())
+                    normalizedUrl() == other.normalizedUrl() && userId.trim().equals(other.userId.trim(), true)
+                else if (userId.isBlank() && other.userId.isBlank())
+                    normalizedUrl() == other.normalizedUrl() &&
+                        (login.trim().equals(other.login.trim(), true) ||
+                            usesDefaultName() && other.usesDefaultName())
+                else false
+            }
+            else -> {
+                if (userId.isNotBlank() && other.userId.isNotBlank())
+                    userId.trim().equals(other.userId.trim(), true)
+                else {
+                    val sameSecret = secret.isNotBlank() && secret == other.secret
+                    val sameRefresh = refreshToken.isNotBlank() && refreshToken == other.refreshToken
+                    sameSecret || sameRefresh || usesDefaultName() && other.usesDefaultName()
+                }
+            }
+        }
+    }
+
     fun json() = JSONObject().put("type",type.name).put("name",name).put("url",url).put("login",login)
         .put("secret",secret).put("userId",userId).put("id",id)
         .apply { if (aliWeb) put("refreshToken",refreshToken).put("expiresAt",expiresAt) }
     override fun toString() = type.label
     companion object {
-        fun read(store: Vault): List<Account> = store.array("accounts").objects().mapNotNull { row ->
+        internal fun merge(existing: Account, incoming: Account): Account = existing.copy(
+            secret = incoming.secret.ifBlank { existing.secret },
+            refreshToken = incoming.refreshToken.ifBlank { existing.refreshToken },
+            expiresAt = if (incoming.expiresAt > 0) incoming.expiresAt else existing.expiresAt,
+            userId = incoming.userId.trim().ifBlank { existing.userId },
+            name = incoming.name.trim().ifBlank { existing.name }
+        )
+
+        /** Inserts or updates [incoming] while preserving the existing account id and associated history. */
+        fun upsert(list: List<Account>, incoming: Account): List<Account> {
+            val out = ArrayList<Account>(list.size + 1)
+            var merged: Account? = null
+            for (row in list) {
+                if (merged == null && row.sameIdentityAs(incoming)) {
+                    val next = merge(row, incoming)
+                    out.add(next)
+                    merged = next
+                } else if (merged != null && row.sameIdentityAs(merged)) {
+                    continue
+                } else {
+                    out.add(row)
+                }
+            }
+            if (merged == null) out.add(0, incoming)
+            return out
+        }
+
+        /** Collapses legacy duplicate rows, keeping the first row's id and filling missing fields. */
+        internal fun dedupe(rows: List<Account>): List<Account> {
+            val out = ArrayList<Account>(rows.size)
+            for (row in rows) {
+                val index = out.indexOfFirst { it.sameIdentityAs(row) }
+                if (index < 0) {
+                    out.add(row)
+                } else {
+                    val kept = out[index]
+                    out[index] = kept.copy(
+                        secret = kept.secret.ifBlank { row.secret },
+                        refreshToken = kept.refreshToken.ifBlank { row.refreshToken },
+                        expiresAt = maxOf(kept.expiresAt, row.expiresAt),
+                        userId = kept.userId.ifBlank { row.userId },
+                        name = kept.name.ifBlank { row.name }
+                    )
+                }
+            }
+            return out
+        }
+
+        fun read(store: Vault): List<Account> = dedupe(store.array("accounts").objects().mapNotNull { row ->
             val type = Provider.entries.firstOrNull { it.name == row.text("type") } ?: return@mapNotNull null
             Account(type,row.text("name"),row.text("url"),row.text("login"),row.text("secret"),row.text("userId"),row.text("id"),
                 if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0))
-        }
+        })
         fun save(store: Vault, accounts: List<Account>) = store.put("accounts", JSONArray(accounts.map { it.json() }))
     }
 }
@@ -49,6 +153,39 @@ fun urlParams(url: String, vararg params: Pair<String, Any?>): String {
     val out = url.toHttpUrl().newBuilder()
     params.forEach { (key, value) -> if (value != null) out.addQueryParameter(key, value.toString()) }
     return out.build().toString()
+}
+
+internal data class DriveIdentity(val userId: String, val name: String)
+
+/** Extracts a stable Quark/UC identity from account/info data. */
+internal fun accountInfoIdentity(raw: JSONObject, fallbackSecret: String): DriveIdentity {
+    val data = raw.optJSONObject("data") ?: raw.optJSONObject("result") ?: raw
+    val direct = data.text("uid").ifBlank { data.text("open_id") }.ifBlank { data.text("openId") }
+        .ifBlank { data.text("user_id") }.ifBlank { data.text("userId") }
+    val nickname = data.text("nickname").ifBlank { data.text("nick_name") }.ifBlank { data.text("nickName") }
+    val stable = listOf("mobilekps","mobile","email","phone")
+        .firstNotNullOfOrNull { key -> data.text(key).takeIf { it.isNotBlank() } }
+    val userId = direct.ifBlank {
+        val seed = stable ?: fallbackSecret
+        if (seed.isNotBlank()) seed.sha256().take(16) else ""
+    }
+    return DriveIdentity(userId, nickname)
+}
+
+/** Extracts Baidu netdisk uk/display name, falling back to a stable BDUSS hash. */
+internal fun baiduIdentity(raw: JSONObject?, fallbackCookie: String): DriveIdentity {
+    val data = raw?.optJSONObject("data") ?: raw
+    val direct = data?.text("uk").orEmpty().ifBlank { data?.text("uid").orEmpty() }
+        .ifBlank { data?.text("user_id").orEmpty() }
+    val name = data?.text("netdisk_name").orEmpty().ifBlank { data?.text("baidu_name").orEmpty() }
+        .ifBlank { data?.text("username").orEmpty() }
+    val userId = direct.ifBlank {
+        val bduss = fallbackCookie.split(';').map { it.trim() }
+            .firstOrNull { it.startsWith("BDUSS=", ignoreCase = true) }?.substringAfter('=').orEmpty()
+        val seed = bduss.ifBlank { fallbackCookie }
+        if (seed.isNotBlank()) seed.sha256().take(16) else ""
+    }
+    return DriveIdentity(userId, name)
 }
 fun String.domain(name: String) = this == name || endsWith(".$name")
 private const val aliRoot = "https://openapi.alipan.com/adrive/v1.0/"
@@ -96,11 +233,7 @@ internal object CloudCredentials {
         Account.read(store).firstOrNull { it.type == type && it.secret.isNotBlank() }?.secret.orEmpty()
     fun saved(store: Vault, type: Provider): Boolean = secret(store, type).isNotBlank()
     fun replace(store: Vault, account: Account) {
-        val all = Account.read(store)
-        val index = all.indexOfFirst { it.id == account.id || it.type == account.type && it.name.equals(account.name, true) }
-        val next = all.toMutableList()
-        if (index >= 0) next[index] = account else next.add(0, account)
-        Account.save(store, next)
+        Account.save(store, Account.upsert(Account.read(store), account))
     }
     fun remove(store: Vault, type: Provider): Boolean {
         val all = Account.read(store)
@@ -122,10 +255,17 @@ object Servers {
     }
     private suspend fun json(url: String, headers: Map<String,String>, value: JSONObject? = null): JSONObject {
         val cloud = url.toHttpUrl().host in setOf("openapi.alipan.com","api.alipan.com","drive-pc.quark.cn",
-            "drive.quark.cn","pc-api.uc.cn","pan.baidu.com")
+            "drive.quark.cn","pc-api.uc.cn","pan.quark.cn","drive.uc.cn","pan.baidu.com")
         val data = Net.read(url,headers,method = if (value != null) "POST" else "GET", body = value?.body(),
             publicOnly = cloud, follow = !cloud)
         return JSONObject(data.text())
+    }
+    private suspend fun <T> optional(block: suspend () -> T): T? = try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (_: Exception) {
+        null
     }
     private fun JSONObject.requireCloud(): JSONObject {
         if (optInt("errno",0) != 0 || optInt("status",200) !in 200..299 || optInt("code",0) != 0)
@@ -154,10 +294,36 @@ object Servers {
                     a
                 } else {
                     val reply = json(aliRoot + "user/getDriveInfo",headers(a),JSONObject())
-                    a.copy(userId = reply.requireLogin("default_drive_id"))
+                    val info = reply.optJSONObject("data") ?: reply
+                    val uid = info.text("user_id").ifBlank { info.text("userId") }
+                        .ifBlank { info.text("default_drive_id") }.ifBlank { info.text("defaultDriveId") }
+                        .ifBlank { info.text("resource_drive_id") }.ifBlank { info.text("resourceDriveId") }
+                    if (uid.isBlank()) throw UserProblem("阿里云盘未返回账号信息，请重新授权")
+                    val nickname = info.text("nick_name").ifBlank { info.text("nickName") }
+                        .ifBlank { info.text("user_name") }.ifBlank { info.text("userName") }
+                    val name = if (a.name.isBlank() || a.name == Provider.ALI.label)
+                        nickname.ifBlank { a.name } else a.name
+                    a.copy(userId = uid, name = name)
                 }
             }
-            else -> { folder(a); a }
+            Provider.QUARK, Provider.UC -> {
+                val info = optional { json(a.type.web + "account/info", headers(a)) }
+                val identity = accountInfoIdentity(info ?: JSONObject(), a.secret)
+                val updated = a.copy(
+                    userId = identity.userId.ifBlank { a.userId },
+                    name = if (a.name.isBlank() || a.name == a.type.label) identity.name.ifBlank { a.name } else a.name)
+                folder(updated)
+                updated
+            }
+            Provider.BAIDU -> {
+                val info = optional { json("https://pan.baidu.com/rest/2.0/xpan/nas?method=uinfo", headers(a)) }
+                val identity = baiduIdentity(info, a.secret)
+                val updated = a.copy(
+                    userId = identity.userId.ifBlank { a.userId },
+                    name = if (a.name.isBlank() || a.name == Provider.BAIDU.label) identity.name.ifBlank { a.name } else a.name)
+                folder(updated)
+                updated
+            }
         }
     }
     suspend fun folder(account: Account, path: String = "", term: String = "", marker: String = "", store: Vault? = null): Folder {

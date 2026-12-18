@@ -32,9 +32,14 @@ data class WebResult(val bytes: ByteArray, val headers: Headers, val url: String
 }
 
 object Net {
+    internal val fastDns = FastDns()
     private val base = OkHttpClient.Builder().connectTimeout(9, TimeUnit.SECONDS)
         .readTimeout(16, TimeUnit.SECONDS).callTimeout(23, TimeUnit.SECONDS)
-        .followRedirects(false).followSslRedirects(false).build()
+        .followRedirects(false).followSslRedirects(false)
+        .dns(fastDns)
+        .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 24 })
+        .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
+        .build()
     fun publicAddress(ip: InetAddress): Boolean {
         if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress ||
             ip.isMulticastAddress || ip.isAnyLocalAddress) return false
@@ -68,14 +73,14 @@ object Net {
         if (site.fromPeer || !address.web() || !site.source.web()) return false
         return runCatching {
             val path = address.toHttpUrl()
-            path.port in 1..65535 && publicTarget(path.newBuilder().port(HttpUrl.defaultPort(path.scheme)).build()) &&
+            path.username.isEmpty() && path.password.isEmpty() && path.port in 1..65535 &&
                 listOf(site.source,site.repositoryBase).filter(String::web).any {
                     val root = it.toHttpUrl()
                     path.scheme == root.scheme && path.host == root.host && path.port == root.port
                 }
         }.getOrDefault(false)
     }
-    private val fileTransport = base.newBuilder().proxy(java.net.Proxy.NO_PROXY).dns(lookup)
+    private val fileTransport = base.newBuilder().proxy(java.net.Proxy.NO_PROXY).dns(fastDns)
         .retryOnConnectionFailure(false).build()
 
     internal suspend fun repositoryFile(site: Site, address: String, limit: Int, seconds: Long = 10): WebResult {
@@ -111,7 +116,7 @@ object Net {
         if (!url.web()) throw UserProblem("请填写完整的 http 或 https 地址")
         var target = url.toHttpUrl()
         var scoped = headers
-        repeat(5) {
+        repeat(10) {
             if (subscription && (!target.isHttps || target.query != null || target.fragment != null)) throw UserProblem("订阅跳转不符合要求")
             if (publicOnly && !allowAnyPort && target.port != HttpUrl.defaultPort(target.scheme)) throw UserProblem("此目录只允许公共网站的标准端口")
             if (publicOnly && allowAnyPort && !publicEndpoint(target)) throw UserProblem("目标不是公开服务")
@@ -132,10 +137,15 @@ object Net {
             if (!result.first) return result.second
             if (!follow) throw UserProblem("目标设备返回了意外跳转")
             val next = result.second.headers["Location"]?.let(target::resolve) ?: throw UserProblem("跳转地址无效")
-            if (method != "GET" || next.username.isNotEmpty() || next.password.isNotEmpty() || target.isHttps && !next.isHttps)
+            val relaxedRedirect = !subscription && !publicOnly
+            if (method != "GET" || next.username.isNotEmpty() || next.password.isNotEmpty() ||
+                (target.isHttps && !next.isHttps && !relaxedRedirect))
                 throw UserProblem("无法安全地跟随跳转")
             if (next.host != target.host || target.port != next.port || target.scheme != next.scheme)
-                scoped = scoped.filterKeys { it.equals("user-agent", true) || it.equals("accept", true) }
+                scoped = scoped.filterKeys {
+                    it.equals("user-agent", true) || it.equals("accept", true) ||
+                        relaxedRedirect && it.equals("referer", true)
+                }
             target = next
         }
         throw UserProblem("地址跳转次数过多")
@@ -152,7 +162,7 @@ object Net {
         var scoped = headers
         var currentMethod = verb
         var currentBody = body
-        repeat(6) {
+        repeat(10) {
             if (publicOnly && !allowAnyPort && target.port != HttpUrl.defaultPort(target.scheme))
                 throw UserProblem("此目录只允许公共网站的标准端口")
             if (publicOnly && !(if (allowAnyPort) publicEndpoint(target) else publicTarget(target))) throw UserProblem("目标不是公开服务")
@@ -177,7 +187,9 @@ object Net {
             val redirect = result.code in setOf(301, 302, 303, 307, 308) && result.headers["Location"] != null
             if (!redirect || !follow) return result
             val next = result.headers["Location"]!!.let { target.resolve(it) } ?: throw UserProblem("跳转地址无效")
-            if (next.username.isNotEmpty() || next.password.isNotEmpty() || target.isHttps && !next.isHttps)
+            val relaxedRedirect = !publicOnly
+            if (next.username.isNotEmpty() || next.password.isNotEmpty() ||
+                (target.isHttps && !next.isHttps && !relaxedRedirect))
                 throw UserProblem("无法安全地跟随跳转")
             if (!next.toString().web()) throw UserProblem("跳转地址无效")
             if (result.code in setOf(301, 302, 303) && currentMethod != "GET" && currentMethod != "HEAD") {

@@ -36,6 +36,23 @@ import java.util.concurrent.TimeUnit
 object MediaNetwork {
     private val base = OkHttpClient.Builder().followSslRedirects(false)
         .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val crossOriginStrip = setOf("authorization", "cookie", "x-emby-token")
+
+    internal fun headerAllowed(name: String, sameOrigin: Boolean): Boolean =
+        sameOrigin || name.lowercase() !in crossOriginStrip
+
+    internal fun scopedHeaders(origin: okhttp3.HttpUrl?, target: okhttp3.HttpUrl,
+                               headers: Map<String, String>): Map<String, String> {
+        val same = origin != null && target.host == origin.host &&
+            target.port == origin.port && target.scheme == origin.scheme
+        return headers.filterKeys { headerAllowed(it, same) }
+    }
+
+    internal fun effectiveUserAgent(headers: Map<String, String>, agent: String): String =
+        headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value?.trim()?.takeIf { it.isNotEmpty() }
+            ?: agent.trim().takeIf { it.isNotEmpty() }
+            ?: "LiuguangCinema/${BuildConfig.VERSION_NAME} (Android)"
+
     private fun isAllowedPublicMedia(url: okhttp3.HttpUrl): Boolean =
         Net.publicEndpoint(url) || runCatching { CinemaData.catalog.isOwnProxy(url) }.getOrDefault(false)
     private val publicTransport by lazy {
@@ -99,12 +116,12 @@ object MediaNetwork {
             val same = req.url.host == origin?.host && req.url.port == origin.port && req.url.scheme == origin.scheme
             val out = req.newBuilder()
             for ((key,value) in headers) {
-                if (same || key.lowercase() == "user-agent") out.header(key, value) else out.removeHeader(key)
+                if (headerAllowed(key, same)) out.header(key, value) else out.removeHeader(key)
             }
             chain.proceed(out.build())
         }.build()
         val checked=if(ranges==null) client else client.newBuilder().addNetworkInterceptor(ranges).build()
-        return OkHttpDataSource.Factory(checked).setUserAgent(agent.ifBlank { "LiuguangCinema/${BuildConfig.VERSION_NAME} (Android)" })
+        return OkHttpDataSource.Factory(checked).setUserAgent(effectiveUserAgent(headers, agent))
     }
 }
 

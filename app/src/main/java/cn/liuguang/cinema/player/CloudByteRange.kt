@@ -60,6 +60,8 @@ internal data class CloudByteRange(val first: Long,val last: Long,val total: Lon
 
 /** Offsets always refer to the original identity representation, never a compressed body. */
 internal fun Response.identityLength(): Long? {
+    if (headers("ETag").size > 1 || headers("Last-Modified").size > 1 ||
+        headers("Content-Type").distinct().size > 1) throw ProtocolException("Ambiguous media representation")
     if (headers("Content-Encoding").any { !it.equals("identity",true) } ||
         header("Content-Type")?.startsWith("multipart/",true) == true ||
         code == 200 && header("Content-Range") != null) throw ProtocolException("Unexpected media representation")
@@ -79,6 +81,12 @@ internal fun InputStream.readCloudChunk(expected: Int): ByteArray =
     ByteArray(expected).also { readCloudChunk(it,expected) }
 
 internal fun InputStream.readCloudChunk(bytes: ByteArray,expected: Int) {
+    readCloudBytes(bytes,expected)
+    if (read() != -1) throw ProtocolException("Oversized media range")
+}
+
+/** A direct GET can have a further suffix after the requested bytes. */
+internal fun InputStream.readCloudBytes(bytes: ByteArray,expected: Int) {
     require(expected in 1..bytes.size)
     var offset = 0
     while (offset < expected) {
@@ -86,5 +94,4 @@ internal fun InputStream.readCloudChunk(bytes: ByteArray,expected: Int) {
         if (read <= 0) throw EOFException("Incomplete media range")
         offset += read
     }
-    if (read() != -1) throw ProtocolException("Oversized media range")
 }

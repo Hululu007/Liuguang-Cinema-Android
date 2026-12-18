@@ -118,3 +118,5 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 用 `./gradlew.bat --offline :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.TvPushServerTest` 验证回环 HTTP。分片测试使用固定种子的非周期数据，覆盖忽略非零偏移的 200、无效的 206、分片截断与超长、版本变化、回退、缓冲区复用和取消。并行窗口共用 16 MiB 分片预算，待任务实际退出后归还。
 
 `TvPushPayload` 统一网页和接收端限制。原文件按 UTF-8 字节数计量，上限为 524288 字节。允许最坏情况下每字节转义成六个字符，另留 4096 字节给字段名、令牌和文件名。验证令牌、请求体长度、编码与解码后的大小后才交付。并发接收至多四个请求，正在解码的封装合计不超过一个最大请求体。
+
+当上游忽略非零 Range 并以未声明长度的 200 返回整文件时，只有验证强 ETag 一致后才沿用探测长度。从文件开头顺序跳到目标偏移，只返回请求区间。小范围读完再发头，末尾校验截断或超长。重复版本头或相互矛盾的 Content-Type 不能作为拼接依据。电视端接收成功后的导入由当前应用会话处理，避免关闭扫码页时丢失已接受的任务。

@@ -69,7 +69,11 @@ internal class CloudRangeProxy {
         val etag: String? = null,
         val modified: String? = null
     ) {
-        val validator = etag?.takeIf { it.startsWith('"') && it.endsWith('"') } ?: modified
+        val strongTag = etag?.takeIf { tag ->
+            tag.length >= 2 && tag.first() == '"' && tag.last() == '"' &&
+                (1 until tag.lastIndex).none { tag[it] == '"' || tag[it].code <= 32 || tag[it].code == 127 }
+        }
+        val validator = strongTag ?: modified
 
         fun verify(response: Response,total: Long?) {
             fun changed(key: String,expected: String?) =
@@ -77,7 +81,7 @@ internal class CloudRangeProxy {
             if (size != null && total != null && size != total ||
                 changed("ETag",etag) || changed("Last-Modified",modified) ||
                 response.code == 200 && validator != null &&
-                response.header("ETag") != validator && response.header("Last-Modified") != validator)
+                response.header(if (strongTag != null) "ETag" else "Last-Modified") != validator)
                 throw ProtocolException("The cloud object changed")
         }
     }
@@ -450,9 +454,10 @@ internal class CloudRangeProxy {
                 }
                 val declared = received?.total ?: response.identityLength()
                 info.verify(response,declared)
-                // A close-delimited full reply must not silently truncate an object
-                // of known length. Do not infer a partial response just from this hint.
-                val total = declared ?: info.size?.takeIf { range == null }
+                // A chunked 200 has no length of its own. Only carry the probe size
+                // across a seek when verify() matched the same strong entity tag.
+                // For a full GET the probe length still prevents silent truncation.
+                val total = declared ?: info.size?.takeIf { range == null || info.strongTag != null }
                 val target = when {
                     range == null -> null
                     total != null -> range.resolve(total) ?: return reply.error(416,total)
@@ -463,15 +468,6 @@ internal class CloudRangeProxy {
                     throw ProtocolException("Unexpected range in direct response")
                 val input = response.body!!.byteStream()
                 val type = response.header("Content-Type") ?: info.type
-                if (received != null && received.length <= COPY_BUFFER) {
-                    val bytes = input.readCloudChunk(received.length.toInt())
-                    transfer.checkActive()
-                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,received.length,
-                        true,target?.contentRange)
-                    reply.out.write(bytes)
-                    reply.out.flush()
-                    return
-                }
                 val buffer = ByteArray(COPY_BUFFER)
                 // A 200 starts at byte zero even when its advertised length matches a chunk.
                 // Discard the real prefix once, before claiming a nonzero range to the player.
@@ -484,7 +480,20 @@ internal class CloudRangeProxy {
                 }
                 val length = target?.length ?: total
                 var left = length ?: Long.MAX_VALUE
-                if (left == 0L && !reply.committed) return reply.start(200,type,0,false)
+                val requireEnd = received != null || declared == null && (target == null || target.last == target.total-1)
+                if (left == 0L && !reply.committed) {
+                    if (requireEnd && input.read() != -1) throw ProtocolException("Unexpected nonempty media")
+                    return reply.start(200,type,0,false)
+                }
+                if (left <= COPY_BUFFER) {
+                    if (requireEnd) input.readCloudChunk(buffer,left.toInt()) else input.readCloudBytes(buffer,left.toInt())
+                    transfer.checkActive()
+                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,length,
+                        received != null || target != null,target?.contentRange)
+                    reply.out.write(buffer,0,left.toInt())
+                    reply.out.flush()
+                    return
+                }
                 while (left > 0) {
                     transfer.checkActive()
                     val n = input.read(buffer,0,minOf(left,buffer.size.toLong()).toInt())
@@ -493,7 +502,7 @@ internal class CloudRangeProxy {
                         break
                     }
                     left -= n
-                    if (left == 0L && (received != null || declared == null) && input.read() != -1)
+                    if (left == 0L && requireEnd && input.read() != -1)
                         throw ProtocolException("Oversized media range")
                     if (!reply.committed) reply.start(if (target == null) 200 else 206,type,length,
                         received != null || target != null,target?.contentRange)

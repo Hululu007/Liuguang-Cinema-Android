@@ -51,6 +51,8 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
     }
 
     fun handlePush(item: TvPushServer.PushItem): TvPushServer.PushResult {
+        // This request has already been accepted. Navigation can dispose of the
+        // dialog before the main-thread dispatch, so only the log belongs to its scope.
         val raw = item.content.trim()
         if (raw.isEmpty()) return TvPushServer.PushResult(false, "内容不能为空")
         return when (item.type) {
@@ -59,7 +61,7 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
                 when {
                     share != null -> {
                         pushLog("收到${share.provider.label}分享链接")
-                        scope.launch(Dispatchers.Main) {
+                        model.work {
                             model.promptTvPush = false
                             model.shareInput = raw
                         }
@@ -67,13 +69,10 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
                     }
                     MagnetStream.isMagnet(raw) -> {
                         pushLog("收到磁力链接，正在解析节点…")
-                        scope.launch(Dispatchers.Main) {
+                        model.work {
                             model.promptTvPush = false
                             model.alert("正在解析推送的磁力资源，请稍候…")
-                            model.work {
-                                val opened = MagnetStream.open(context, raw, item.name)
-                                model.play(opened)
-                            }
+                            model.play(MagnetStream.open(context.applicationContext, raw, item.name))
                         }
                         TvPushServer.PushResult(true, "已发送到电视端，正在解析磁力节点")
                     }
@@ -83,7 +82,7 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
                         val private = raw.contains('?') || raw.contains('#') || !raw.web()
                         val film = singleFilm(title, raw, if (private) "ephemeral:direct" else "direct")
                         pushLog("播放：$title")
-                        scope.launch(Dispatchers.Main) {
+                        model.work {
                             model.promptTvPush = false
                             model.play(Playback(film.copy(remark = if (audio) "音乐" else "视频"), audio = audio))
                         }
@@ -100,19 +99,19 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
                 when {
                     links.size > 1 -> {
                         pushLog("导入 ${links.size} 个仓库地址")
-                        scope.launch(Dispatchers.Main) { model.importAddresses(links) }
+                        model.work { model.importAddresses(links) }
                         TvPushServer.PushResult(true, "已推送 ${links.size} 条仓库地址，电视端正在导入")
                     }
                     links.size == 1 -> {
                         val label = item.name.ifBlank { links.single().label() }
                         pushLog("导入仓库：$label")
-                        scope.launch(Dispatchers.Main) { model.importSource(links.single(), name = item.name) }
+                        model.work { model.importSource(links.single(), name = item.name) }
                         TvPushServer.PushResult(true, "已推送仓库链接，电视端正在导入")
                     }
                     else -> {
                         val label = item.name.ifBlank { "扫码推送的仓库" }
                         pushLog("导入配置：$label")
-                        scope.launch(Dispatchers.Main) {
+                        model.work {
                             model.importSource("file:" + raw.sha256(), raw, label)
                         }
                         TvPushServer.PushResult(true, "已上传配置文本，电视端正在导入")

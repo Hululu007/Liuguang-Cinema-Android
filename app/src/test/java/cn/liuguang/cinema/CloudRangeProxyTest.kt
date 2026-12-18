@@ -319,6 +319,60 @@ class CloudRangeProxyTest {
         assertEquals(7,ranges.distinct().size)
     }
 
+    @Test fun ignoredRangeWithChunkedTransferRequiresAStableObjectBeforeUsingTheProbeSize() {
+        val strong = "\"fixture-v1\""
+        val start = block+11
+        val end = 3*block+37
+        for (threads in listOf(1,3)) {
+            val url = route(threads) { request ->
+                if (request.getHeader("Range") == "bytes=0-0") slice(0,0).addHeader("ETag",strong)
+                else MockResponse().setChunkedBody(Buffer().write(data),701).addHeader("ETag",strong)
+            }
+            get(url,"bytes=$start-$end").use { response ->
+                assertEquals(206,response.code)
+                assertEquals("bytes $start-$end/${data.size}",response.header("Content-Range"))
+                assertArrayEquals(data.copyOfRange(start,end+1),response.body!!.bytes())
+            }
+            get(url,"bytes=-87").use { response ->
+                assertEquals(206,response.code)
+                assertArrayEquals(data.takeLast(87).toByteArray(),response.body!!.bytes())
+            }
+        }
+        for (etag in listOf(null,"W/\"weak\"")) {
+            val unstable = route { request ->
+                (if (request.getHeader("Range") == "bytes=0-0") slice(0,0)
+                else MockResponse().setChunkedBody(Buffer().write(data),321)).apply {
+                    if (etag != null) addHeader("ETag",etag)
+                }
+            }
+            get(unstable,"bytes=$start-$end").use { assertEquals(502,it.code) }
+        }
+    }
+
+    @Test fun smallIgnoredRangeDoesNotCommitAShortOrOversizedFinalSlice() {
+        for (length in listOf(data.size-1,data.size+1)) {
+            val url = route(threads=1) { request ->
+                (if (request.getHeader("Range") == "bytes=0-0") slice(0,0)
+                 else MockResponse().setChunkedBody(Buffer().write(data.copyOf(length)),19))
+                    .addHeader("ETag","\"same\"")
+            }
+            get(url,"bytes=-300").use { response ->
+                assertEquals(502,response.code)
+                assertEquals(0,response.body!!.bytes().size)
+            }
+        }
+    }
+
+    @Test fun conflictingRepresentationHeadersAreRejectedRatherThanUsingTheLastValue() {
+        for (name in listOf("ETag","Last-Modified","Content-Type")) {
+            val url = route { request ->
+                if (request.getHeader("Range") == "bytes=0-0") slice(0,0)
+                else valid(request).addHeader(name,"other").addHeader(name,"expected")
+            }
+            get(url,"bytes=50-199").use { assertEquals(name,502,it.code) }
+        }
+    }
+
     @Test fun knownSizeIsNotLostWhenFullResponseHasNoContentLength() {
         val url = route(threads=1) { request ->
             if (request.getHeader("Range") == "bytes=0-0") slice(0,0)

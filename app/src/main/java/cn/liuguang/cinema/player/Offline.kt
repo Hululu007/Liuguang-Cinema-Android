@@ -37,17 +37,20 @@ object MediaNetwork {
     private val base = OkHttpClient.Builder().dns(Net.fastDns)
         .followRedirects(true).followSslRedirects(true).retryOnConnectionFailure(true)
         .connectTimeout(12, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
-    private val crossOriginStrip = setOf("authorization", "cookie", "x-emby-token")
+    private val publicHeaders = setOf("origin","referer","user-agent","accept-language","accept","cache-control")
     private val cloudFamilies = listOf(
         setOf("quark.cn"),
         setOf("uc.cn"),
         setOf("baidu.com", "baidupcs.com"),
-        setOf("alipan.com", "aliyundrive.com", "aliyundrive.net", "aliyuncs.com"),
+        setOf("alipan.com", "aliyundrive.com", "aliyundrive.net"),
         setOf("bilibili.com", "bilivideo.com", "bilivideo.cn")
     )
 
     internal fun isSameCloudOrOrigin(origin: okhttp3.HttpUrl, target: okhttp3.HttpUrl): Boolean {
         if (target.host == origin.host && target.port == origin.port && target.scheme == origin.scheme) return true
+        // Same-provider credentials only cross hosts over standard HTTPS. A
+        // signed object-store URL uses its own signature, never the account cookie.
+        if (!origin.isHttps || !target.isHttps || origin.port != 443 || target.port != 443) return false
         val o = origin.host.lowercase()
         val t = target.host.lowercase()
         return cloudFamilies.any { domains ->
@@ -56,7 +59,7 @@ object MediaNetwork {
     }
 
     internal fun headerAllowed(name: String, sameOrigin: Boolean): Boolean =
-        sameOrigin || name.lowercase() !in crossOriginStrip
+        sameOrigin || name.lowercase() in publicHeaders
 
     internal fun scopedHeaders(origin: okhttp3.HttpUrl?, target: okhttp3.HttpUrl,
                                headers: Map<String, String>): Map<String, String> {

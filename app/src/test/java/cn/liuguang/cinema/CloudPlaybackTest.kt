@@ -30,6 +30,9 @@ class CloudPlaybackTest {
         assertTrue(MediaNetwork.isSameCloudOrOrigin("https://api.bilibili.com/x".toHttpUrl(), "https://upos-sz-mirrorcos.bilivideo.com/v.m4s".toHttpUrl()))
         assertFalse(MediaNetwork.isSameCloudOrOrigin("https://drive-pc.quark.cn/file".toHttpUrl(), "https://example.com/steal".toHttpUrl()))
         assertFalse(MediaNetwork.isSameCloudOrOrigin("https://pan.baidu.com/api".toHttpUrl(), "https://notbaidu.com/x".toHttpUrl()))
+        assertFalse(MediaNetwork.isSameCloudOrOrigin("https://pan.baidu.com/api".toHttpUrl(), "http://pan.baidu.com/x".toHttpUrl()))
+        assertFalse(MediaNetwork.isSameCloudOrOrigin("https://api.alipan.com/x".toHttpUrl(), "https://other.oss.aliyuncs.com/x".toHttpUrl()))
+        assertFalse(MediaNetwork.isSameCloudOrOrigin("https://drive-pc.uc.cn/file".toHttpUrl(), "https://dl.uc.cn:8000/file".toHttpUrl()))
     }
 
     @Test fun extendedMediaUrlFormatsAndProtocols() {

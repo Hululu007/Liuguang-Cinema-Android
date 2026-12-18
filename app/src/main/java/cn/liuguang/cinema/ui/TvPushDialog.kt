@@ -127,6 +127,7 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
         val job = scope.launch(Dispatchers.IO) {
             try {
                 val boundPort = server.start()
+                ensureActive()
                 val detected = TvPushServer.lanAddresses()
                 withContext(Dispatchers.Main) {
                     port = boundPort
@@ -134,7 +135,12 @@ private val tvPushAudioExt = setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "
                     hosts = detected
                     if (detected.isEmpty()) startupError = "未检测到局域网 IP，请检查电视 Wi-Fi 或网线连接"
                 }
+            } catch (e: CancellationException) {
+                // Disposal may have run just before the IO thread acquired the listener.
+                server.stop()
+                throw e
             } catch (ex: Exception) {
+                server.stop()
                 withContext(Dispatchers.Main) {
                     startupError = ex.message ?: "无法启动扫码推送服务"
                 }

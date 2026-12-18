@@ -112,3 +112,9 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
     -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
 ./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.2-native-sources.zip
 ```
+
+## 网盘分片与电视推送
+
+用 `./gradlew.bat --offline :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.TvPushServerTest` 验证回环 HTTP。分片测试使用固定种子的非周期数据，覆盖忽略非零偏移的 200、无效的 206、分片截断与超长、版本变化、回退、缓冲区复用和取消。并行窗口共用 16 MiB 分片预算，待任务实际退出后归还。
+
+`TvPushPayload` 统一网页和接收端限制。原文件按 UTF-8 字节数计量，上限为 524288 字节。允许最坏情况下每字节转义成六个字符，另留 4096 字节给字段名、令牌和文件名。验证令牌、请求体长度、编码与解码后的大小后才交付。并发接收至多四个请求，正在解码的封装合计不超过一个最大请求体。

@@ -1,3 +1,8 @@
+# 待发布修复
+
+- 修复网盘拖动时可能混入文件开头的问题。分片核对位置、总长度与版本，必要时只用一个连接读取剩余部分。停止播放和拖动时会中止旧请求。
+- 修复电视扫码上传配置时，文件未超过 512 KB 却因中文、引号或换行而被拒绝的问题。网页和电视统一按 UTF-8 字节数验收。
+
 # 流光影院 Android 3.0.3
 
 **[下载 Android 3.0.3 安装包](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3.apk)** · [校验文件](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3.apk.sha256) · [播放器原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.3/Liuguang-Cinema-Android-3.0.3-native-sources.zip)

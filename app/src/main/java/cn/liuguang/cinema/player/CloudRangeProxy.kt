@@ -3,52 +3,126 @@ package cn.liuguang.cinema.player
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import cn.liuguang.cinema.data.CloudSettings
+import cn.liuguang.cinema.data.LocalHttpRequest
 import cn.liuguang.cinema.data.Net
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
+import java.io.EOFException
 import java.io.IOException
-import java.io.InputStream
+import java.io.InterruptedIOException
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.Proxy
 import java.net.ServerSocket
 import java.net.Socket
 import java.util.UUID
-import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
+import java.util.concurrent.ArrayBlockingQueue
+import java.util.concurrent.CancellationException
+import java.util.concurrent.RejectedExecutionException
+import java.util.concurrent.Semaphore
+import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
 
-/**
- * Local 127.0.0.1 multi-threaded sliding-window HTTP Range proxy for cloud drive video & audio.
- * Splits large range requests into bounded parallel chunks (driven by CloudSettings) to overcome
- * single-connection throttling on Quark, UC, Baidu, and Aliyun CDNs while preserving headers.
- */
+/** Session-local, single-range media endpoint. Unverified bytes never enter the output window. */
 internal class CloudRangeProxy {
-    private data class Route(
-        val url: String,
-        val headers: Map<String, String>,
+    companion object {
+        private const val MAX_CLIENTS = 8
+        private const val MAX_CHUNK = 8 * 1024 * 1024
+        const val MAX_WINDOW = 16 * 1024 * 1024
+        private const val COPY_BUFFER = 64 * 1024
+        private val reservedHeaders = setOf("range","if-range","accept-encoding","content-length","transfer-encoding",
+            "connection","host","if-none-match","if-modified-since","proxy-authorization")
+
+        // Reserve the whole ordered window before submitting any work. A later chunk
+        // must never take the last permits away from the first chunk in a stream.
+        private val budget = Semaphore(MAX_WINDOW)
+        private fun pool(name: String) = ThreadPoolExecutor(MAX_CLIENTS,MAX_CLIENTS,15,TimeUnit.SECONDS,
+            ArrayBlockingQueue(MAX_CLIENTS * 6)) { r -> Thread(r,"cloud-proxy-$name").apply { isDaemon = true } }
+            .apply { allowCoreThreadTimeOut(true) }
+        private val clients = pool("conn")
+        private val watchers = pool("disconnect")
+        private val chunks = pool("chunk")
+    }
+
+    private class Route(
+        val request: Request,
+        val client: OkHttpClient,
         val threads: Int,
         val chunkBytes: Int
     ) {
-        @Volatile var contentLength: Long = -1L
-        @Volatile var acceptRanges: Boolean = false
-        @Volatile var contentType: String = "application/octet-stream"
-        @Volatile var probed: Boolean = false
-        val probeLock = Any()
+        @Volatile var probe: Probe? = null
+        @Volatile var sequential = false
     }
 
-    private val routes = ConcurrentHashMap<String, Route>()
-    private val clientPool = Executors.newCachedThreadPool { r ->
-        Thread(r, "cloud-proxy-conn").apply { isDaemon = true }
+    private class Probe(
+        val size: Long? = null,
+        val type: String = "application/octet-stream",
+        val partial: Boolean = false,
+        val etag: String? = null,
+        val modified: String? = null
+    ) {
+        val validator = etag?.takeIf { it.startsWith('"') && it.endsWith('"') } ?: modified
+
+        fun verify(response: Response,total: Long?) {
+            fun changed(key: String,expected: String?) =
+                expected != null && response.header(key)?.let { it != expected } == true
+            if (size != null && total != null && size != total ||
+                changed("ETag",etag) || changed("Last-Modified",modified) ||
+                response.code == 200 && validator != null &&
+                response.header("ETag") != validator && response.header("Last-Modified") != validator)
+                throw ProtocolException("The cloud object changed")
+        }
     }
-    private val chunkPool: ExecutorService = Executors.newFixedThreadPool(8) { r ->
-        Thread(r, "cloud-proxy-chunk").apply { isDaemon = true }
+
+    private class Transfer(val socket: Socket) {
+        @Volatile var route: Route? = null
+        @Volatile var cancelled = false
+        private val calls = ConcurrentHashMap.newKeySet<Call>()
+        private val pending = ConcurrentHashMap.newKeySet<Future<*>>()
+
+        fun checkActive() {
+            if (cancelled || Thread.currentThread().isInterrupted) throw InterruptedIOException("Cancelled")
+        }
+
+        fun call(route: Route,range: String? = null): Call {
+            checkActive()
+            val request = route.request.newBuilder().apply {
+                if (range != null) {
+                    header("Range",range)
+                    route.probe?.validator?.let { header("If-Range",it) }
+                }
+            }.build()
+            val call = route.client.newCall(request)
+            calls.add(call)
+            // A disconnect can race registration.
+            if (cancelled) call.cancel()
+            return call
+        }
+
+        fun release(call: Call) { calls.remove(call) }
+        fun track(task: Future<*>) {
+            pending.add(task)
+            if (cancelled) task.cancel(true)
+        }
+        fun release(task: Future<*>) { pending.remove(task) }
+        fun cancel() {
+            cancelled = true
+            pending.forEach { it.cancel(true) }
+            calls.forEach { it.cancel() }
+            runCatching { socket.close() }
+        }
     }
+
+    private val routes = linkedMapOf<String,Route>()
+    private val active = mutableSetOf<Transfer>()
     private val http: OkHttpClient = OkHttpClient.Builder()
         .dns(Net.fastDns)
         .connectTimeout(12, TimeUnit.SECONDS)
@@ -60,20 +134,37 @@ internal class CloudRangeProxy {
         .build()
 
     @Volatile private var server: ServerSocket? = null
-    @Volatile private var running = false
     val port: Int get() = server?.localPort ?: 0
 
     @Synchronized fun start() {
-        if (running) return
-        val socket = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1"))
-        server = socket
-        running = true
+        if (server != null) return
+        val listener = ServerSocket(0,32,InetAddress.getByName("127.0.0.1"))
+        server = listener
         Thread({
-            while (running) {
-                val conn = try { socket.accept() } catch (_: IOException) { break }
-                clientPool.execute { handle(conn) }
+            while (server === listener) {
+                val socket = try { listener.accept() } catch (_: IOException) { break }
+                accept(listener,Transfer(socket))
             }
-        }, "cloud-proxy-accept").apply { isDaemon = true }.start()
+        },"cloud-proxy-accept").apply { isDaemon = true }.start()
+    }
+
+    @Synchronized private fun accept(listener: ServerSocket,transfer: Transfer) {
+        if (server !== listener || active.size >= MAX_CLIENTS) return transfer.cancel()
+        active.add(transfer)
+        try {
+            clients.execute {
+                try { handle(transfer) }
+                catch (_: IOException) { /* Reader left during headers or a write. */ }
+                catch (_: RejectedExecutionException) { /* Too many simultaneous local readers. */ }
+                finally {
+                    transfer.cancel()
+                    synchronized(this) { active.remove(transfer) }
+                }
+            }
+        } catch (_: RejectedExecutionException) {
+            active.remove(transfer)
+            transfer.cancel()
+        }
     }
 
     private val localHttp: OkHttpClient = OkHttpClient.Builder()
@@ -86,26 +177,39 @@ internal class CloudRangeProxy {
 
     fun dataSourceFactory(): DataSource.Factory = OkHttpDataSource.Factory(localHttp)
 
-    /** Registers a cloud media URL for this session and returns a loopback URL. */
-    fun register(
+    @Synchronized fun register(
         url: String,
-        headers: Map<String, String>,
+        headers: Map<String,String>,
         config: CloudSettings.Accel,
         hintName: String = "",
         chunkBytesOverride: Int? = null
     ): String {
-        start()
-        val token = UUID.randomUUID().toString().replace("-", "")
-        val threads = config.threads.coerceIn(1, 6)
-        val chunkBytes = chunkBytesOverride?.coerceIn(16 * 1024, 8 * 1024 * 1024)
-            ?: (config.chunkMb.coerceIn(1, 4) * 1024 * 1024)
-        // Keep only the latest few routes so memory stays tiny across episode switches.
-        if (routes.size >= 6) {
-            val oldest = routes.keys.firstOrNull()
-            if (oldest != null) routes.remove(oldest)
+        val source = Request.Builder().url(url).header("Accept-Encoding","identity")
+        val scoped = headers.filter { (k,v) ->
+            k.isNotBlank() && v.isNotBlank() && k.trim().lowercase() !in reservedHeaders
         }
-        routes[token] = Route(url, headers, threads, chunkBytes)
-        val ext = extractExtension(hintName).ifEmpty { extractExtension(url.substringBefore('?').substringBefore('#')) }
+        scoped.forEach { (k,v) -> source.header(k,v) }
+        val request = source.build()
+        val origin = request.url
+        val client = if (scoped.isEmpty()) http else http.newBuilder().addNetworkInterceptor { chain ->
+            val req = chain.request()
+            val out = req.newBuilder()
+            val same = (!origin.isHttps || req.url.isHttps) && MediaNetwork.isSameCloudOrOrigin(origin,req.url)
+            for ((k,v) in scoped) {
+                if (MediaNetwork.headerAllowed(k,same)) out.header(k,v) else out.removeHeader(k)
+            }
+            chain.proceed(out.build())
+        }.build()
+        start()
+        val token = UUID.randomUUID().toString().replace("-","")
+        val chunkBytes = chunkBytesOverride?.coerceIn(16 * 1024,MAX_CHUNK)
+            ?: config.chunkMb.coerceIn(1,8) * 1024 * 1024
+        if (routes.size >= 6) {
+            val oldest = routes.remove(routes.keys.first())
+            active.filter { it.route === oldest }.forEach { it.cancel() }
+        }
+        routes[token] = Route(request,client,if (config.enabled) config.threads.coerceIn(1,6) else 1,chunkBytes)
+        val ext = extractExtension(hintName).ifEmpty { extractExtension(request.url.encodedPath) }
         val suffix = if (ext.isNotEmpty()) "/media.$ext" else ""
         return "http://127.0.0.1:$port/cloud/$token$suffix"
     }
@@ -115,291 +219,291 @@ internal class CloudRangeProxy {
         return if (ext.length in 2..5 && ext.all { it in 'a'..'z' || it in '0'..'9' }) ext else ""
     }
 
-    fun isOwnUrl(url: String): Boolean {
-        val p = port
-        if (p <= 0) return false
+    @Synchronized fun isOwnUrl(url: String): Boolean {
         val parsed = url.toHttpUrlOrNull() ?: return false
-        return parsed.scheme == "http" && parsed.host == "127.0.0.1" &&
-            parsed.port == p && parsed.encodedPath.startsWith("/cloud/")
+        return parsed.scheme == "http" && parsed.host == "127.0.0.1" && parsed.port == port &&
+            parsed.encodedPath.startsWith("/cloud/") && routes.containsKey(parsed.pathSegments.getOrNull(1))
     }
 
-    fun clearRoutes() {
+    @Synchronized fun clearRoutes() {
         routes.clear()
+        active.forEach { it.cancel() }
     }
 
     @Synchronized fun stop() {
-        running = false
-        routes.clear()
-        runCatching { server?.close() }
+        val listener = server
         server = null
+        runCatching { listener?.close() }
+        clearRoutes()
     }
 
-    private fun buildRequest(route: Route, rangeHeader: String? = null, head: Boolean = false): Request {
-        val origin = route.url.toHttpUrlOrNull()
-        val builder = Request.Builder().url(route.url)
-        for ((k, v) in route.headers) {
-            if (k.isNotBlank() && v.isNotBlank()) builder.header(k, v)
-        }
-        if (rangeHeader != null) builder.header("Range", rangeHeader)
-        if (head) builder.head()
-        // Note: OkHttp preserves explicit headers across redirects unless stripped by an interceptor;
-        // our CloudRangeProxy http client uses a dedicated redirect-preserving interceptor below.
-        return builder.build()
-    }
-
-    private fun clientFor(route: Route): OkHttpClient {
-        val origin = route.url.toHttpUrlOrNull()
-        if (route.headers.isEmpty()) return http
-        return http.newBuilder().addNetworkInterceptor { chain ->
-            val req = chain.request()
-            val out = req.newBuilder()
-            val same = origin != null && MediaNetwork.isSameCloudOrOrigin(origin, req.url)
-            for ((k, v) in route.headers) {
-                if (MediaNetwork.headerAllowed(k, same)) out.header(k, v) else out.removeHeader(k)
+    private fun probe(route: Route,transfer: Transfer): Probe = synchronized(route) {
+        route.probe?.let { return it }
+        val call = transfer.call(route,"bytes=0-0")
+        try {
+            val probe = call.execute().use { response ->
+                val type = response.header("Content-Type") ?: "application/octet-stream"
+                val etag = response.header("ETag")
+                val modified = response.header("Last-Modified")
+                when (response.code) {
+                    206 -> {
+                        val part = CloudByteRange.from(response)
+                        if (part.first != 0L || part.last != 0L) throw ProtocolException("Not a one-byte probe")
+                        response.body!!.byteStream().readCloudChunk(1)
+                        Probe(part.total,type,true,etag,modified)
+                    }
+                    // Accept-Ranges is only a hint. A 200 did not demonstrate random access.
+                    200 -> Probe(response.identityLength(),type,false,etag,modified)
+                    else -> throw ProtocolException("Probe failed")
+                }
             }
-            chain.proceed(out.build())
-        }.build()
+            transfer.checkActive()
+            route.probe = probe
+            probe
+        } catch (e: IOException) {
+            transfer.checkActive()
+            // A failed probe does not authorize splicing. Give this GET one direct attempt.
+            Probe()
+        } finally {
+            transfer.release(call)
+        }
     }
 
-    private fun ensureProbed(route: Route) {
-        if (route.probed) return
-        synchronized(route.probeLock) {
-            if (route.probed) return
-            val client = clientFor(route)
-            // Probe with a tiny 1-byte Range GET — more reliable than HEAD across Aliyun/Quark/Baidu CDNs.
-            try {
-                client.newCall(buildRequest(route, rangeHeader = "bytes=0-0")).execute().use { resp ->
-                    val ct = resp.header("Content-Type")?.takeIf { it.isNotBlank() }
-                    if (ct != null) route.contentType = ct
-                    if (resp.code == 206) {
-                        val cr = resp.header("Content-Range").orEmpty()
-                        val total = cr.substringAfter('/', "").trim().toLongOrNull() ?: -1L
-                        if (total > 0L) {
-                            route.contentLength = total
-                            route.acceptRanges = true
-                        }
-                    } else if (resp.code == 200) {
-                        val len = resp.header("Content-Length")?.toLongOrNull() ?: -1L
-                        if (len > 0L) route.contentLength = len
-                        route.acceptRanges = resp.header("Accept-Ranges").equals("bytes", ignoreCase = true)
+    private class Reply(val out: BufferedOutputStream) {
+        var committed = false
+            private set
+        fun start(code: Int,type: String,length: Long?,ranges: Boolean,contentRange: String? = null) {
+            check(!committed)
+            val status = when (code) {
+                200 -> "OK"
+                206 -> "Partial Content"
+                400 -> "Bad Request"
+                404 -> "Not Found"
+                405 -> "Method Not Allowed"
+                416 -> "Range Not Satisfiable"
+                502 -> "Bad Gateway"
+                else -> "Upstream Error"
+            }
+            val text = buildString {
+                append("HTTP/1.1 $code $status\r\nContent-Type: $type\r\n")
+                if (length != null) append("Content-Length: $length\r\n")
+                if (contentRange != null) append("Content-Range: $contentRange\r\n")
+                if (ranges) append("Accept-Ranges: bytes\r\n")
+                append("Connection: close\r\n\r\n")
+            }
+            committed = true
+            out.write(text.toByteArray(Charsets.ISO_8859_1))
+            out.flush()
+        }
+
+        fun error(code: Int,total: Long? = null) {
+            // A partial response must end in a short read, never a second HTTP header.
+            if (!committed) start(code,"text/plain",0,false,
+                if (code == 416 && total != null) "bytes */$total" else null)
+        }
+    }
+
+    private fun handle(transfer: Transfer) {
+        val conn = transfer.socket
+        conn.soTimeout = 15_000
+        val input = BufferedInputStream(conn.getInputStream())
+        val reply = Reply(BufferedOutputStream(conn.getOutputStream(),COPY_BUFFER))
+        val request = LocalHttpRequest.read(input) ?: return reply.error(400)
+        if (request.method != "GET" && request.method != "HEAD") return reply.error(405)
+        if (!request.target.startsWith("/cloud/")) return reply.error(404)
+        val token = request.target.substringBefore('?').removePrefix("/cloud/").substringBefore('/')
+        val route = synchronized(this) { routes[token]?.also { transfer.route = it } } ?: return reply.error(404)
+        // No HTTP pipelining on this endpoint. A seek may close the reader while
+        // the first upstream request is still blocked, before any writes would detect it.
+        conn.soTimeout = 0
+        watchers.execute {
+            try { input.read() } catch (_: IOException) { /* Socket closed. */ }
+            finally { transfer.cancel() }
+        }
+        try {
+            val info = probe(route,transfer)
+            transfer.checkActive()
+            val total = info.size
+            if (request.method == "HEAD") {
+                if (route.probe == null) return reply.error(502)
+                return reply.start(200,info.type,total,info.partial && !route.sequential)
+            }
+            val range = request.range?.let { CloudRangeRequest.parse(it) ?: return reply.error(416,total) }
+            val target = if (total == null || total == 0L) null
+                else if (range == null) CloudByteRange(0,total-1,total) else range.resolve(total)
+            if (range != null && total != null && target == null) return reply.error(416,total)
+            if (target != null && info.partial && !route.sequential && route.threads > 1 &&
+                target.total > route.chunkBytes) {
+                val count = minOf(route.threads,MAX_WINDOW / route.chunkBytes,
+                    ((target.length - 1) / route.chunkBytes + 1).coerceAtMost(6).toInt())
+                val bytes = minOf(count * route.chunkBytes.toLong(),target.length).toInt()
+                val reservation = CloudChunkWindow.reserve(budget,bytes)
+                if (reservation != null) {
+                    val next = reservation.use {
+                        parallel(transfer,route,info,target,count,range != null,reply,it)
+                    }
+                    if (next == null) return
+                    transfer.checkActive()
+                    // The failed window is completely closed. Retry only the unwritten
+                    // suffix using one validated connection, never the already sent bytes.
+                    route.sequential = true
+                    if (reply.committed) {
+                        val tail = CloudRangeRequest(next,target.last)
+                        return direct(transfer,route,info,tail,"bytes=$next-${target.last}",reply)
                     }
                 }
-            } catch (_: Exception) {
-                // Fall back to direct pass-through if probe fails.
-            } finally {
-                route.probed = true
+            }
+            direct(transfer,route,info,range,request.range,reply)
+        } catch (_: IOException) {
+            if (!transfer.cancelled) reply.error(502)
+        }
+    }
+
+    private class Job(val call: Call,val future: Future<Unit>,val buffer: ByteArray,val length: Int)
+
+    /** Return null on completion, or the first byte for a single sequential retry. */
+    private fun parallel(
+        transfer: Transfer,route: Route,info: Probe,target: CloudByteRange,
+        capacity: Int,partial: Boolean,reply: Reply,reservation: CloudChunkWindow
+    ): Long? {
+        val window = ArrayDeque<Job>()
+        var spare: ByteArray? = null
+        var queued = target.first
+        var delivered = target.first
+        try {
+            while (delivered <= target.last) {
+                transfer.checkActive()
+                while (window.size < capacity && queued <= target.last) {
+                    val part = target.chunk(queued,route.chunkBytes)
+                    val call = transfer.call(route,part.header)
+                    val length = part.length.toInt()
+                    // At most capacity buffers per transfer, including on long videos.
+                    val buffer = spare ?: ByteArray(length)
+                    spare = null
+                    val task = try {
+                        reservation.submit(chunks) {
+                            transfer.checkActive()
+                            call.execute().use { response ->
+                                if (CloudByteRange.from(response) != part) throw ProtocolException("Mismatched media range")
+                                info.verify(response,part.total)
+                                response.body!!.byteStream().readCloudChunk(buffer,length)
+                            }
+                        }
+                    } catch (_: RejectedExecutionException) {
+                        transfer.release(call)
+                        transfer.checkActive()
+                        return delivered
+                    }
+                    transfer.track(task)
+                    window.addLast(Job(call,task,buffer,length))
+                    queued = part.last + 1
+                }
+                val first = window.first()
+                try {
+                    first.future.get()
+                } catch (_: CancellationException) {
+                    throw InterruptedIOException("Chunk cancelled")
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    transfer.cancel()
+                    throw InterruptedIOException("Interrupted")
+                } catch (e: ExecutionException) {
+                    transfer.checkActive()
+                    if (e.cause !is IOException) throw IOException("Chunk worker failed",e.cause)
+                    return delivered
+                }
+                window.removeFirst()
+                transfer.release(first.call)
+                transfer.release(first.future)
+                transfer.checkActive()
+                if (!reply.committed) reply.start(if (partial) 206 else 200,info.type,target.length,true,
+                    if (partial) target.contentRange else null)
+                reply.out.write(first.buffer,0,first.length)
+                reply.out.flush()
+                delivered += first.length
+                spare = first.buffer
+            }
+            return null
+        } finally {
+            for (job in window) {
+                job.call.cancel()
+                job.future.cancel(true)
+                transfer.release(job.future)
+                transfer.release(job.call)
             }
         }
     }
 
-    private fun handle(socket: Socket) {
-        socket.use { conn ->
-            conn.soTimeout = 30_000
-            val input = BufferedInputStream(conn.getInputStream())
-            val output = BufferedOutputStream(conn.getOutputStream(), 64 * 1024)
-            val requestLine = readLine(input) ?: return
-            val parts = requestLine.split(' ')
-            if (parts.size < 2) return
-            val method = parts[0].uppercase()
-            val path = parts[1].substringBefore('?')
-            var rangeHeader: String? = null
-            while (true) {
-                val line = readLine(input) ?: break
-                if (line.isEmpty()) break
-                val colon = line.indexOf(':')
-                if (colon > 0 && line.substring(0, colon).trim().equals("Range", ignoreCase = true)) {
-                    rangeHeader = line.substring(colon + 1).trim()
+    private fun direct(
+        transfer: Transfer,route: Route,info: Probe,range: CloudRangeRequest?,header: String?,reply: Reply
+    ) {
+        val call = transfer.call(route,header)
+        try {
+            call.execute().use { response ->
+                transfer.checkActive()
+                if (response.code !in 200..299)
+                    return reply.error(response.code.takeIf { it in 400..599 } ?: 502,info.size)
+                val received = when (response.code) {
+                    200 -> null
+                    206 -> CloudByteRange.from(response)
+                    else -> throw ProtocolException("Missing media")
                 }
-            }
-            if (method != "GET" && method != "HEAD") {
-                writeError(output, 405, "Method Not Allowed")
-                return
-            }
-            val token = path.removePrefix("/cloud/").substringBefore('/')
-            val route = routes[token]
-            if (route == null) {
-                writeError(output, 404, "Not Found")
-                return
-            }
-            ensureProbed(route)
-            val total = route.contentLength
-            if (method == "HEAD") {
-                val headers = buildString {
-                    append("HTTP/1.1 200 OK\r\n")
-                    append("Content-Type: ").append(route.contentType).append("\r\n")
-                    if (total > 0L) append("Content-Length: ").append(total).append("\r\n")
-                    if (route.acceptRanges) append("Accept-Ranges: bytes\r\n")
-                    append("Connection: close\r\n\r\n")
+                val declared = received?.total ?: response.identityLength()
+                info.verify(response,declared)
+                // A close-delimited full reply must not silently truncate an object
+                // of known length. Do not infer a partial response just from this hint.
+                val total = declared ?: info.size?.takeIf { range == null }
+                val target = when {
+                    range == null -> null
+                    total != null -> range.resolve(total) ?: return reply.error(416,total)
+                    range.first == 0L && range.last == null -> null
+                    else -> throw ProtocolException("Unverifiable file size")
                 }
-                output.write(headers.toByteArray(Charsets.ISO_8859_1))
-                output.flush()
-                return
-            }
-            // Use multi-threaded sliding-window range fetch when upstream supports Range and file is large enough.
-            if (route.acceptRanges && total > route.chunkBytes && route.threads > 1) {
-                val (start, end) = parseRange(rangeHeader, total) ?: run {
-                    writeError(output, 416, "Range Not Satisfiable")
+                if (received != null && (target != received && (range != null || received.length != total)))
+                    throw ProtocolException("Unexpected range in direct response")
+                val input = response.body!!.byteStream()
+                val type = response.header("Content-Type") ?: info.type
+                if (received != null && received.length <= COPY_BUFFER) {
+                    val bytes = input.readCloudChunk(received.length.toInt())
+                    transfer.checkActive()
+                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,received.length,
+                        true,target?.contentRange)
+                    reply.out.write(bytes)
+                    reply.out.flush()
                     return
                 }
-                val isPartial = rangeHeader != null
-                serveMultiThreaded(route, start, end, total, isPartial, output)
-            } else {
-                servePassThrough(route, rangeHeader, output)
-            }
-        }
-    }
-
-    private fun servePassThrough(route: Route, rangeHeader: String?, output: BufferedOutputStream) {
-        val client = clientFor(route)
-        try {
-            client.newCall(buildRequest(route, rangeHeader = rangeHeader)).execute().use { resp ->
-                val sb = StringBuilder()
-                sb.append("HTTP/1.1 ").append(resp.code).append(' ')
-                    .append(resp.message.ifBlank { "OK" }).append("\r\n")
-                val ct = resp.header("Content-Type") ?: route.contentType
-                sb.append("Content-Type: ").append(ct).append("\r\n")
-                resp.header("Content-Length")?.let { sb.append("Content-Length: ").append(it).append("\r\n") }
-                resp.header("Content-Range")?.let { sb.append("Content-Range: ").append(it).append("\r\n") }
-                resp.header("Accept-Ranges")?.let { sb.append("Accept-Ranges: ").append(it).append("\r\n") }
-                sb.append("Connection: close\r\n\r\n")
-                output.write(sb.toString().toByteArray(Charsets.ISO_8859_1))
-                val body = resp.body?.byteStream() ?: return
-                val buf = ByteArray(64 * 1024)
-                while (running) {
-                    val n = body.read(buf)
-                    if (n < 0) break
-                    output.write(buf, 0, n)
+                val buffer = ByteArray(COPY_BUFFER)
+                // A 200 starts at byte zero even when its advertised length matches a chunk.
+                // Discard the real prefix once, before claiming a nonzero range to the player.
+                var skip = if (received == null && target != null) target.first else 0L
+                while (skip > 0) {
+                    transfer.checkActive()
+                    val n = input.read(buffer,0,minOf(skip,buffer.size.toLong()).toInt())
+                    if (n <= 0) throw EOFException("File ended before requested offset")
+                    skip -= n
                 }
-                output.flush()
+                val length = target?.length ?: total
+                var left = length ?: Long.MAX_VALUE
+                if (left == 0L && !reply.committed) return reply.start(200,type,0,false)
+                while (left > 0) {
+                    transfer.checkActive()
+                    val n = input.read(buffer,0,minOf(left,buffer.size.toLong()).toInt())
+                    if (n <= 0) {
+                        if (length != null) throw EOFException("Incomplete media response")
+                        break
+                    }
+                    left -= n
+                    if (left == 0L && (received != null || declared == null) && input.read() != -1)
+                        throw ProtocolException("Oversized media range")
+                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,length,
+                        received != null || target != null,target?.contentRange)
+                    reply.out.write(buffer,0,n)
+                }
+                if (!reply.committed) reply.start(200,type,0,false)
+                reply.out.flush()
             }
-        } catch (_: IOException) {
-            // Client closed or seeked away.
-        }
-    }
-
-    private fun serveMultiThreaded(
-        route: Route,
-        start: Long,
-        end: Long,
-        total: Long,
-        isPartial: Boolean,
-        output: BufferedOutputStream
-    ) {
-        val length = end - start + 1
-        val headerText = buildString {
-            if (isPartial) {
-                append("HTTP/1.1 206 Partial Content\r\n")
-                append("Content-Range: bytes ").append(start).append('-').append(end).append('/').append(total).append("\r\n")
-            } else {
-                append("HTTP/1.1 200 OK\r\n")
-            }
-            append("Content-Type: ").append(route.contentType).append("\r\n")
-            append("Content-Length: ").append(length).append("\r\n")
-            append("Accept-Ranges: bytes\r\n")
-            append("Connection: close\r\n\r\n")
-        }
-        val client = clientFor(route)
-        val window = ArrayDeque<Future<ByteArray>>()
-        val maxWindow = (route.threads + 1).coerceIn(2, 6)
-        val chunkSize = route.chunkBytes.toLong()
-        var nextStart = start
-
-        fun scheduleMore() {
-            while (window.size < maxWindow && nextStart <= end && running) {
-                val cStart = nextStart
-                val cEnd = minOf(cStart + chunkSize - 1, end)
-                nextStart = cEnd + 1
-                window.addLast(chunkPool.submit(Callable { fetchChunk(client, route, cStart, cEnd) }))
-            }
-        }
-
-        try {
-            output.write(headerText.toByteArray(Charsets.ISO_8859_1))
-            output.flush()
-            scheduleMore()
-            while (window.isNotEmpty() && running) {
-                val future = window.removeFirst()
-                val bytes = future.get()
-                output.write(bytes)
-                output.flush()
-                scheduleMore()
-            }
-        } catch (_: Exception) {
-            // Seek or close cancelled the downstream socket; cancel all in-flight chunks immediately.
         } finally {
-            while (window.isNotEmpty()) window.removeFirst().cancel(true)
-        }
-    }
-
-    private fun fetchChunk(client: OkHttpClient, route: Route, start: Long, end: Long): ByteArray {
-        val expected = (end - start + 1).toInt()
-        var lastError: Exception? = null
-        for (attempt in 0..2) {
-            if (Thread.currentThread().isInterrupted || !running) throw IOException("Cancelled")
-            val call = client.newCall(buildRequest(route, rangeHeader = "bytes=$start-$end"))
-            try {
-                call.execute().use { resp ->
-                    if (resp.code !in setOf(200, 206)) throw IOException("HTTP ${resp.code}")
-                    val body = resp.body ?: throw IOException("Empty body")
-                    val bytes = body.bytes()
-                    if (bytes.size == expected) return bytes
-                    if (resp.code == 200 && start == 0L && bytes.size >= expected) {
-                        return bytes.copyOfRange(0, expected)
-                    }
-                    if (bytes.size > expected) return bytes.copyOfRange(0, expected)
-                    throw IOException("Short read ${bytes.size}/$expected")
-                }
-            } catch (ex: Exception) {
-                call.cancel()
-                if (Thread.currentThread().isInterrupted || !running) throw IOException("Cancelled", ex)
-                lastError = ex
-                if (attempt < 2) {
-                    try { Thread.sleep(200L * (attempt + 1)) } catch (_: InterruptedException) {
-                        Thread.currentThread().interrupt()
-                        throw IOException("Interrupted")
-                    }
-                }
-            }
-        }
-        throw lastError ?: IOException("Chunk fetch failed")
-    }
-
-    private fun parseRange(header: String?, total: Long): Pair<Long, Long>? {
-        if (header.isNullOrBlank()) return 0L to (total - 1)
-        val spec = header.trim()
-        if (!spec.startsWith("bytes=", ignoreCase = true)) return 0L to (total - 1)
-        val first = spec.substring(6).substringBefore(',').trim()
-        val dash = first.indexOf('-')
-        if (dash < 0) return null
-        val left = first.substring(0, dash).trim()
-        val right = first.substring(dash + 1).trim()
-        return if (left.isEmpty()) {
-            val suffix = right.toLongOrNull()?.takeIf { it > 0 } ?: return null
-            maxOf(0L, total - suffix) to (total - 1)
-        } else {
-            val start = left.toLongOrNull()?.takeIf { it in 0 until total } ?: return null
-            val end = if (right.isEmpty()) total - 1 else (right.toLongOrNull()?.coerceAtMost(total - 1) ?: return null)
-            if (end < start) null else start to end
-        }
-    }
-
-    private fun readLine(input: InputStream): String? {
-        val out = StringBuilder()
-        var b = input.read()
-        if (b < 0) return null
-        while (b >= 0) {
-            if (b == '\n'.code) break
-            if (b != '\r'.code) out.append(b.toChar())
-            if (out.length > 8192) return null
-            b = input.read()
-        }
-        return out.toString()
-    }
-
-    private fun writeError(output: BufferedOutputStream, code: Int, text: String) {
-        runCatching {
-            output.write("HTTP/1.1 $code $text\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(Charsets.ISO_8859_1))
-            output.flush()
+            transfer.release(call)
         }
     }
 }

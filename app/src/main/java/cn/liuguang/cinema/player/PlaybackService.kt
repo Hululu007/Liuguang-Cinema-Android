@@ -41,7 +41,8 @@ internal object CloudPlayback {
     }
     fun adjustPlan(base: BufferPlan, config: CloudSettings.Accel, cloud: Boolean): BufferPlan {
         if (!cloud || !config.enabled) return base
-        val extra = config.threads.toLong() * config.chunkMb * 1024 * 1024
+        val extra = minOf(CloudRangeProxy.MAX_WINDOW.toLong(),
+            config.threads.coerceIn(1,6).toLong() * config.chunkMb.coerceIn(1,8) * 1024 * 1024)
         val bytes = (base.bytes.toLong() + extra).coerceAtMost(96L * 1024 * 1024).toInt()
         val ceiling = (base.ceiling.toLong() + extra).coerceAtMost(128L * 1024 * 1024).toInt().coerceAtLeast(bytes)
         return base.copy(bytes = bytes, ceiling = ceiling)
@@ -829,6 +830,8 @@ class PlaybackService : MediaSessionService() {
         val cloud = CloudPlayback.isCloud(store, item)
         val accel = CloudSettings.read(store)
         val lowerPath = runCatching { URI(item.episode.url).path.orEmpty().lowercase() }.getOrDefault("")
+        // Neither old signed URLs nor their outstanding reads belong to this selection.
+        cloudProxy?.clearRoutes()
         val useCloudProxy = cloud && accel.enabled && item.episode.url.web() && !item.discImage &&
             !item.live && item.cacheId.isBlank() && !lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mpd")
         val playUri = if (useCloudProxy) {

@@ -14,6 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -24,18 +26,32 @@ import cn.liuguang.cinema.data.*
 import kotlin.math.abs
 
 @Composable internal fun StageShade(modifier: Modifier = Modifier) {
+    val shade = Color(0xff060f17)
     Box(modifier.background(Brush.verticalGradient(
-        0f to Color(0xa1040e18), .24f to Color(0x24030b14), .42f to Color.Transparent,
-        .65f to Color(0x72010b14), .88f to Color(0xde050f18), 1f to Color(0xff060f17))))
+        0f to shade.copy(alpha = .44f), .20f to shade.copy(alpha = .18f), .40f to Color.Transparent,
+        .64f to shade.copy(alpha = .16f), .82f to shade.copy(alpha = .46f),
+        .94f to shade.copy(alpha = .72f), 1f to shade.copy(alpha = .84f))))
 }
 
 @Composable internal fun StageEdge(modifier: Modifier = Modifier) {
     val layout = LocalLayout.current
-    if (LocalGlass.current.light)
-        Box(modifier.fillMaxWidth().height(20.dp)
-            .background(palette.background, RoundedCornerShape(topStart = 24.dp,topEnd = 24.dp)))
-    else Box(modifier.fillMaxWidth().height(if (layout.tv) 28.dp else 52.dp)
-        .background(Brush.verticalGradient(listOf(Color.Transparent,palette.background))))
+    val sky = LocalDaylight.current
+    val target = sky.surfaceAt(.35f)
+    if (LocalGlass.current.light) {
+        val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
+        Box(modifier.fillMaxWidth().height(26.dp).clip(shape)
+            .background(Brush.verticalGradient(listOf(sky.surfaceAt(.26f).copy(alpha = .94f), target)))
+            .drawWithContent {
+                drawContent()
+                val stroke = .8.dp.toPx()
+                drawLine(Color.White.copy(alpha = .80f), Offset(0f, stroke / 2f),
+                    Offset(size.width, stroke / 2f), strokeWidth = stroke)
+            })
+    } else Box(modifier.fillMaxWidth().height(if (layout.tv) 30.dp else 44.dp)
+        .background(Brush.verticalGradient(
+            0f to target.copy(alpha = 0f), .30f to target.copy(alpha = .05f),
+            .55f to target.copy(alpha = .16f), .78f to target.copy(alpha = .46f),
+            .92f to target.copy(alpha = .80f), 1f to target)))
 }
 
 @Composable internal fun ScoreLabel(value: String, luminous: Boolean) {
@@ -63,8 +79,8 @@ import kotlin.math.abs
             }
         }, edge = true)
         StageShade(Modifier.fillMaxSize())
-        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 40.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp)) {
+        Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = 20.dp, end = 20.dp, bottom = 52.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(film.name,style = typography.headlineLarge,color = pearl,maxLines = 2,overflow = TextOverflow.Ellipsis,
                 fontWeight = FontWeight.Bold)
             if (film.subtitle.isNotBlank() || film.score.toDoubleOrNull()?.let { it > 0 } == true) Row(
@@ -130,7 +146,7 @@ import kotlin.math.abs
     val revision by model.store.revision.collectAsState()
     Column {
         HomeSection("继续观看","全部") { model.libraryTab = 0; model.go(Screen.Library) }
-        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),horizontalArrangement = Arrangement.spacedBy(11.dp)) {
+        LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(films,key = { it.identity }) { film ->
                 val progress = remember(revision,film) { model.store.resume(film) }
                 Column(Modifier.width(180.dp).focusRing(radius,Optic.Card).clip(radius).clickable { model.open(film,playNow = true) }) {
@@ -147,7 +163,7 @@ import kotlin.math.abs
                             Box(Modifier.fillMaxWidth(progress.progress).fillMaxHeight().background(signal))
                         }
                     }
-                    Text(film.name,Modifier.padding(top = 6.dp),style = typography.titleSmall, fontFamily = LocalFonts.current.family("poster"),
+                    Text(film.name,Modifier.padding(top = 7.dp),style = typography.titleSmall, fontFamily = LocalFonts.current.family("poster"),
                         maxLines = 1,overflow = TextOverflow.Ellipsis)
                 }
             }

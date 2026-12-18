@@ -1,6 +1,9 @@
 package cn.liuguang.cinema.ui
 
 import android.view.KeyEvent as NativeKey
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -11,6 +14,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
@@ -41,15 +45,23 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
     val choose = { model.picker=true }
     val refresh = { if (repo != null && model.selected === site && model.screen==Screen.Home) model.refreshFromRemote(repo) }
     val width = if(text) Modifier.widthIn(max=LocalLayout.current.width*.18f) else Modifier
+    val grow by animateFloatAsState(
+        if (lit) 1.05f else 1f,
+        if (LocalLayout.current.reduce) snap() else spring(dampingRatio = 0.78f, stiffness = 460f),
+        label = "片源按钮焦点"
+    )
     Box {
-        Row(width.heightIn(min=48.dp).widthIn(min=48.dp).testTag("tv-source").onFocusChanged { over=it.isFocused }
+        Row(width.heightIn(min=48.dp).widthIn(min=48.dp).zIndex(if (lit) 2f else 0f).testTag("tv-source").onFocusChanged { over=it.isFocused }
             .tvConfirm(true,site,choose,refresh)
             .onPreviewKeyEvent {
                 if(it.key!=Key.DirectionDown) false
                 else { if(it.type==KeyEventType.KeyUp && !it.nativeKeyEvent.isCanceled) choose(); true }
-            }.clip(glassPill).background(if(lit) pearl else ink.copy(.24f))
+            }.graphicsLayer { scaleX = grow; scaleY = grow }
+            .then(if (lit) Modifier.border(3.dp, day.lightTrack.copy(.78f), glassPill) else Modifier)
+            .clip(glassPill).background(if(lit) pearl else ink.copy(.28f))
+            .border(1.dp, if (lit) pearl else pearl.copy(.18f), glassPill)
             .combinedClickable(role=Role.Button,onClickLabel="切换仓库或站点",onLongClickLabel="刷新当前仓库",
-                onLongClick=refresh,onClick=choose).padding(horizontal=10.dp),
+                onLongClick=refresh,onClick=choose).padding(horizontal=12.dp),
             verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(5.dp,Alignment.CenterHorizontally)) {
             val color=if(lit) ink else pearl
             if (text) Text(site.name,Modifier.weight(1f,false),style=typography.titleMedium,color=color,maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -109,9 +121,11 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
             Column(Modifier.weight(.38f)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text("仓库",Modifier.weight(1f),fontWeight=FontWeight.SemiBold,style=typography.titleMedium)
+                    if (tv) Tool(Icons.Outlined.QrCode2,"扫码推送") { model.picker=false; model.promptTvPush = true }
                     Tool(Icons.Outlined.Tune,"管理仓库") { model.picker=false; model.go(Screen.Sources) }
                 }
-                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=repos,verticalArrangement=Arrangement.spacedBy(6.dp)) {
+                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=repos,
+                    contentPadding = PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     items(items,key={ it.id }) { r ->
                         fun enter() {
                             if(repo?.id!=r.id) id=r.id
@@ -143,7 +157,8 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
                         Icon(if(editing) Icons.Outlined.Close else Icons.Outlined.Search,if(editing) "取消筛选" else "按站名筛选")
                     }
                 }
-                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=siteState) {
+                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=siteState,
+                    contentPadding = PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                     itemsIndexed(sites) { i, site ->
                         val used=site.hash==active
                         Box(Modifier.then(if (i==initial) Modifier.focusRequester(row) else Modifier).focusProperties { left=group }) {

@@ -96,23 +96,25 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
     Panel {
         SavedToggle(model, CloudSettings.ACCEL, "启用预读加速",
             "为网盘直链增加缓冲并按并发上限读取；限流或弱网时自动退回普通播放", CloudSettings.DEFAULT_ACCEL)
-        Field("并发连接数（1-6）", threads, number = true, limit = 1) {
-            threads = it
-            it.toIntOrNull()?.takeIf { value -> value in 1..6 }?.let { value -> store.put(CloudSettings.THREADS, value.toString()) }
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Field("并发连接数（1-6）", threads, number = true, limit = 1) {
+                threads = it
+                it.toIntOrNull()?.takeIf { value -> value in 1..6 }?.let { value -> store.put(CloudSettings.THREADS, value.toString()) }
+            }
+            if (threads.toIntOrNull() !in 1..6) Text("请输入 1 到 6",color=palette.error,style=typography.bodySmall)
+            Field("预读分块（1-8 MB）", chunk, number = true, limit = 1) {
+                chunk = it
+                it.toIntOrNull()?.takeIf { value -> value in 1..8 }?.let { value -> store.put(CloudSettings.CHUNK, value.toString()) }
+            }
+            if (chunk.toIntOrNull() !in 1..8) Text("请输入 1 到 8",color=palette.error,style=typography.bodySmall)
+            Text("默认值：启用预读加速、并发 3、分块 2 MB。设置仅保存在本机。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+            TextButton({
+                CloudSettings.reset(store)
+                threads = CloudSettings.DEFAULT_THREADS.toString()
+                chunk = CloudSettings.DEFAULT_CHUNK.toString()
+                model.alert("已恢复默认网盘加速设置")
+            }) { Text("恢复默认") }
         }
-        if (threads.toIntOrNull() !in 1..6) Text("请输入 1 到 6",color=palette.error,style=typography.bodySmall)
-        Field("预读分块（1-8 MB）", chunk, number = true, limit = 1) {
-            chunk = it
-            it.toIntOrNull()?.takeIf { value -> value in 1..8 }?.let { value -> store.put(CloudSettings.CHUNK, value.toString()) }
-        }
-        if (chunk.toIntOrNull() !in 1..8) Text("请输入 1 到 8",color=palette.error,style=typography.bodySmall)
-        Text("默认值：启用预读加速、并发 3、分块 2 MB。设置仅保存在本机。",style=typography.bodySmall,color=palette.onSurfaceVariant)
-        TextButton({
-            CloudSettings.reset(store)
-            threads = CloudSettings.DEFAULT_THREADS.toString()
-            chunk = CloudSettings.DEFAULT_CHUNK.toString()
-            model.alert("已恢复默认网盘加速设置")
-        }) { Text("恢复默认") }
     }
 }
 
@@ -121,14 +123,16 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
     val revision by store.revision.collectAsState()
     var value by remember(revision) { mutableStateOf(SearchSettings.read(store).toString()) }
     Panel {
-        Field("跨站搜索并发（1-36）", value, number = true, limit = 2) {
-            value = it
-            it.toIntOrNull()?.takeIf { number -> number in 1..36 }?.let { number ->
-                store.put(SearchSettings.KEY, number.toString())
+        Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Field("跨站搜索并发（1-36）", value, number = true, limit = 2) {
+                value = it
+                it.toIntOrNull()?.takeIf { number -> number in 1..36 }?.let { number ->
+                    store.put(SearchSettings.KEY, number.toString())
+                }
             }
+            if (value.toIntOrNull() !in 1..36) Text("请输入 1 到 36",color=palette.error,style=typography.bodySmall)
+            Text("默认 8。仅影响聚合搜索与查找换源的站点并发请求数。",style=typography.bodySmall,color=palette.onSurfaceVariant)
         }
-        if (value.toIntOrNull() !in 1..36) Text("请输入 1 到 36",color=palette.error,style=typography.bodySmall)
-        Text("默认 8。仅影响聚合搜索与查找换源的站点并发请求数。",style=typography.bodySmall,color=palette.onSurfaceVariant)
     }
 }
 

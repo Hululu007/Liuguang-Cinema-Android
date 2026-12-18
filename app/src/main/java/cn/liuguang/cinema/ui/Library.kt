@@ -180,9 +180,9 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                 LensButton(Icons.Outlined.AddLink,"打开链接或磁力") { model.promptStream = true }
             })
         } else if (managing) {
-            if (phone) Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.safeDrawing))
-            Box {
-                Row(Modifier.fillMaxWidth().padding(horizontal = layout.edge),verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)) {
+                if (phone) Spacer(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.safeDrawing))
+                Row(Modifier.fillMaxWidth().padding(horizontal = layout.edge, vertical = 4.dp),verticalAlignment = Alignment.CenterVertically) {
                     Tool(Icons.Outlined.Close,"退出管理") { exitBatch() }
                     Text("已选 ${chosen.size}",Modifier.weight(1f),style = typography.titleMedium)
                     val all = items.isNotEmpty() && items.all { it.identity in chosen }
@@ -202,7 +202,8 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
             if (phone) CategoryStrip(tabs,tab,onSelect = { switch(it) })
             else Box(Modifier.padding(horizontal = layout.edge)) { Tags(tabs,tab,{ switch(it) }) }
         }
-        if (searching && !managing) Field("搜索标题或演员", term, Modifier.padding(horizontal = layout.edge), limit = 100) { term = it }
+        if (searching && !managing) Field("搜索标题或演员", term,
+            Modifier.padding(horizontal = layout.edge, vertical = 6.dp), limit = 100) { term = it }
         LazyVerticalGrid(if (phone && tab == 3) GridCells.Fixed(1) else if (phone && tab == 1) GridCells.Fixed(if (narrow) 2 else 3) else
             GridCells.Adaptive(if (tab in 2..3) layout.minPoster * 1.3f else layout.minPoster),
             modifier = Modifier.weight(1f), state = state,
@@ -355,22 +356,23 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
     var error by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
     val raw = address.trim()
-    val magnet = raw.startsWith("magnet:", true)
+    val magnet = MagnetStream.isMagnet(raw)
     val share = remember(raw) { CloudShare.parse(raw) }
-    val valid = raw.web() || raw.startsWith("rtsp://") || magnet || share != null
+    val valid = raw.web() || raw.startsWith("rtsp://", true) || raw.startsWith("rtmp://", true) ||
+        raw.startsWith("rtmps://", true) || magnet || share != null
     fun close() { job?.cancel(); model.promptStream = false; model.pendingShare = "" }
-    Form(if (magnet) "确认连接节点" else "打开媒体链接", { close() }) {
+    Form(if (magnet) "连接磁力资源" else "打开媒体链接", { close() }) {
         val network = !LocalNetwork.address(raw) || localAccess("播放家庭网络中的媒体需要本地网络权限。")
-        Field("媒体、网盘分享或 magnet 链接", address, limit = 8192,paste = true) { address = it; error = "" }
-        if (magnet) Text("只播放有权使用的内容。节点会看到本机网络地址，播放会消耗流量并上传已有分片。默认选择最大的媒体，结束后清理缓存。", style = typography.bodyMedium)
+        Field("媒体、网盘分享或 magnet / thunder 链接", address, limit = 16384) { address = it; error = "" }
+        if (magnet) Text("自动识别磁力内全部音视频并支持选集播放，播放结束后自动清理本地临时缓存。", style = typography.bodyMedium)
         else if (share != null) Hint("已识别${share.provider.label}分享，确认后可选择文件")
         else Field("片名（选填）", title, limit = 100) { title = it }
         if (error.isNotBlank()) Text(error, color = palette.error)
         if (job != null) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
-            Text("正在获取元数据，最长等待 80 秒。")
+            Text("正在连接节点并获取元数据，最长等待 80 秒。")
             Action("取消连接") { close() }
-        } else Action(if (magnet) "同意并连接" else if (share != null) "打开分享" else "开始播放", Icons.Outlined.PlayArrow, true, valid && network) {
+        } else Action(if (magnet) "开始播放" else if (share != null) "打开分享" else "开始播放", Icons.Outlined.PlayArrow, true, valid && network) {
             if (share != null) { close(); model.shareInput = raw }
             else if (magnet) job = scope.launch {
                 try {
@@ -386,7 +388,8 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                 val private = raw.contains('?') || raw.contains('#') || !raw.web()
                 val film = singleFilm(title.ifBlank { raw.label() }, raw, if (private) "ephemeral:direct" else "direct")
                 close()
-                val audio = raw.substringBefore('?').substringAfterLast('.').lowercase() in setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "wav")
+                val audio = raw.substringBefore('?').substringAfterLast('.').lowercase() in
+                    setOf("mp3", "m4a", "flac", "aac", "ogg", "opus", "wav", "ape", "wma", "alac", "dsf", "dff", "mka")
                 model.play(Playback(film.copy(remark = if (audio) "音乐" else "视频"), audio = audio))
             }
         }

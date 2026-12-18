@@ -17,7 +17,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.blur
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.graphics.*
@@ -33,11 +36,23 @@ import cn.liuguang.cinema.platform.CinemaShare
 @Composable internal fun LensBar(model: CinemaModel, page: Screen, title: String, back: () -> Unit,
                                  solid: Boolean = true, actions: @Composable RowScope.(Boolean) -> Unit = {}) {
     val reduce = LocalLayout.current.reduce
+    val sky = LocalDaylight.current
     val shade by animateFloatAsState(if (solid) 1f else 0f,tween(if (reduce) 0 else 165),label = "顶栏遮罩")
-    val top = lerp(ink.copy(.58f),palette.background,shade)
-    val onCanvas = if (LocalDaylight.current.light) top.compositeOver(ink).luminance() > .20f else shade >= .55f
+    val surface = sky.unifiedHeaderSurface
+    val top = lerp(ink.copy(.58f), surface, shade)
+    val onCanvas = if (sky.light) top.compositeOver(ink).luminance() > .20f else shade >= .55f
     FollowHeader(model,page,onCanvas)
-    Row(Modifier.fillMaxWidth().background(Brush.verticalGradient(listOf(top,lerp(ink.copy(0f),palette.background,shade))))
+    val divider = palette.outlineVariant
+    Row(Modifier.fillMaxWidth().drawBehind {
+        drawRect(Brush.verticalGradient(listOf(top, surface.copy(alpha = shade))))
+        if (shade > 0f) {
+            val depth = 12.dp.toPx()
+            drawRect(Brush.verticalGradient(listOf(surface.copy(alpha = shade * .80f), surface.copy(alpha = 0f))),
+                topLeft = Offset(0f, size.height), size = Size(size.width, depth))
+            drawRect(divider.copy(alpha = shade * .55f),
+                topLeft = Offset(0f, size.height - .5.dp.toPx()), size = Size(size.width, .5.dp.toPx()))
+        }
+    }
         .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
         .padding(start = 8.dp,end = 8.dp).heightIn(min = 58.dp),verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(5.dp)) {
@@ -82,16 +97,16 @@ import cn.liuguang.cinema.platform.CinemaShare
     val tools = 2 + (if(change == null) 0 else 1) + (if(download == null) 0 else 1)
     val compressed = compact || layout.width.value < 118f + 72f * scale + 56f * tools || scale > 1.35f
     val poster = if (compact) (layout.width * .24f).coerceIn(59.dp,91.dp) else (layout.width * .29f).coerceIn(78.dp,147.dp)
-    Box(Modifier.fillMaxWidth().background(light.skyTop)) {
+    Box(Modifier.fillMaxWidth().background(lerp(light.skyTop, ink, if (light.light) .35f else .15f))) {
         val haze = if (android.os.Build.VERSION.SDK_INT >= 31 && LocalGlass.current.enabled)
             Modifier.blur(36.dp) else Modifier
         Artwork(film,true,Modifier.matchParentSize().then(haze),edge = true)
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(
-            light.skyTop.copy(.58f),light.skyTop.copy(.82f),ink.copy(.92f)))))
-        Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to ink.copy(.60f),.56f to Color.Transparent,1f to ink.copy(.9f))))
+            light.skyTop.copy(.46f),light.skyTop.copy(.70f),ink.copy(.88f)))))
+        Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to ink.copy(.48f),.56f to Color.Transparent,1f to ink.copy(.82f))))
         Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
             .padding(horizontal = if (compact) 12.dp else 17.dp)
-            .padding(top = if (compact) 60.dp else 68.dp,bottom = if (compact) 22.dp else 34.dp),
+            .padding(top = if (compact) 60.dp else 68.dp,bottom = if (compact) 50.dp else 56.dp),
             verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 14.dp)) {
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 17.dp)) {
                 val shape = RoundedCornerShape(12.dp)

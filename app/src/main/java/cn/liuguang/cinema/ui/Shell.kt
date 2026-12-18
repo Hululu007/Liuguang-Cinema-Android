@@ -16,10 +16,14 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.semantics.Role
@@ -38,7 +42,10 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
 @Composable fun CinemaShell(model: CinemaModel, activity: MainActivity) {
     val layout = LocalLayout.current
     val message by model.store.errors.collectAsState()
-    val offset = with(androidx.compose.ui.platform.LocalDensity.current) { 22.dp.roundToPx() }
+    val density = androidx.compose.ui.platform.LocalDensity.current
+    val offset = with(density) { 22.dp.roundToPx() }
+    val micro = with(density) { 12.dp.roundToPx() }
+    val canvas = LocalCanvas.current
     val notices = remember { SnackbarHostState() }
     val holder = rememberSaveableStateHolder()
     val player = model.screen == Screen.Player
@@ -74,7 +81,15 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
     val tvHome = tvRoot && model.screen == Screen.Home
     val tvFocus = remember(theatre) { if(theatre) TvFocus() else null }
     val dock = atRoot && !theatre && !player
-    val page = rememberPageLayer(dock && model.ready)
+    var dockRetained by remember { mutableStateOf(dock) }
+    LaunchedEffect(dock) {
+        if (dock) dockRetained = true
+        else {
+            delay(if (layout.reduce) 16 else 210)
+            dockRetained = false
+        }
+    }
+    val page = rememberPageLayer((dock || dockRetained) && model.ready)
     // Pause offscreen GPU backdrop re-recording while a screen transition is animating so 120Hz stays silky.
     LaunchedEffect(model.screen, model.stack.size, page) {
         if (page == null) return@LaunchedEffect
@@ -95,8 +110,8 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
     LaunchedEffect(player,layout.reduce,theatre) {
         when {
             layout.reduce || theatre -> returnFromPlayer.snapTo(1f)
-            player -> returnFromPlayer.snapTo(0f)
-            returnFromPlayer.value != 1f -> returnFromPlayer.animateTo(1f,tween(175,easing=pageArrival))
+            player -> returnFromPlayer.snapTo(if (layout.reduce) 1f else .92f)
+            returnFromPlayer.value != 1f -> returnFromPlayer.animateTo(1f,tween(190,easing=pageArrival))
         }
     }
     val frame = if (player || tvHome || theatre && model.screen==Screen.Detail) Modifier else Modifier.windowInsetsPadding(insets)
@@ -125,22 +140,21 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
                                 val enterFade = fadeIn(tween(175, easing = pageArrival))
                                 val leaveFade = fadeOut(tween(130, easing = pageDeparture))
                                 val spec = when {
-                                    tabs && !layout.tv -> (enterFade + slideInHorizontally(tween(215, easing = pageArrival)) {
-                                        sign * minOf(it / 14, offset)
-                                    }) togetherWith (leaveFade + slideOutHorizontally(tween(155, easing = pageDeparture)) {
-                                        -sign * minOf(it / 22, offset / 2)
-                                    })
-                                    tabs -> fadeIn(tween(145, easing = pageArrival)) togetherWith
-                                        fadeOut(tween(105, easing = pageDeparture))
+                                    tabs -> (fadeIn(tween(160, easing = pageArrival)) +
+                                        slideInHorizontally(tween(160, easing = pageArrival)) { sign * micro }) togetherWith
+                                        (fadeOut(tween(140, easing = pageDeparture)) +
+                                            slideOutHorizontally(tween(140, easing = pageDeparture)) { -sign * micro })
                                     targetState.page == Screen.Search -> (enterFade + slideInVertically(tween(205, easing = pageArrival)) { -offset }) togetherWith leaveFade
                                     initialState.page == Screen.Search && !forward -> enterFade togetherWith
                                         (leaveFade + slideOutVertically(tween(150, easing = pageDeparture)) { -offset })
                                     forward -> (enterFade + slideInHorizontally(tween(240, easing = pageArrival)) { minOf(it / 5, offset * 4) }) togetherWith
                                         (leaveFade + scaleOut(tween(195, easing = pageArrival), targetScale = .968f))
-                                    else -> (enterFade + scaleIn(tween(215, easing = pageArrival), initialScale = .968f)) togetherWith
-                                        (leaveFade + slideOutHorizontally(tween(190, easing = pageArrival)) { minOf(it / 4, offset * 4) })
+                                    else -> (fadeIn(tween(190, easing = pageArrival)) +
+                                        scaleIn(tween(235, easing = pageArrival), initialScale = .985f)) togetherWith
+                                        (fadeOut(tween(180, easing = pageDeparture)) +
+                                            slideOutHorizontally(tween(215, easing = pageArrival)) { minOf(it / 4, offset * 4) })
                                 }
-                                spec.apply { targetContentZIndex = targetState.depth.toFloat() }
+                                spec.apply { targetContentZIndex = if (forward) 1f else -1f }
                             }
                         }, label = "页面") { destination ->
                             val screen = destination.page
@@ -152,7 +166,11 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
                                 else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                             val bottom = if (!layout.rail && (destination.depth > 1 || screen !in Screen.primary))
                                 Modifier.windowInsetsPadding(phoneBottom) else Modifier
-                            Box(Modifier.fillMaxSize().then(status).then(bottom)) {
+                            val sliding = destination.depth > 1 || screen !in Screen.primary
+                            val bleed = if (sliding && !(theatre && screen == Screen.Detail)) Modifier.drawBehind {
+                                drawRect(canvas)
+                            } else Modifier
+                            Box(Modifier.fillMaxSize().then(bleed).then(status).then(bottom)) {
                             when (screen) {
                                 Screen.Home -> CompositionLocalProvider(LocalCatalogNotice provides if (headerNotice) notices else null) { Home(model) }
                                 Screen.Sources -> Sources(model)
@@ -195,6 +213,7 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
             ) { PhoneDock(model,page) }
         }
         if (model.picker) SourcePicker(model)
+        if (model.promptTvPush) TvPushDialog(model)
         if (model.ready && !activity.inPip && !player) model.directoryRequest?.let { DirectoryReview(model,it) }
         if (model.ready && !activity.inPip && !player) model.biliVerification?.let { BiliVerificationSheet(model, it) }
         if (model.ready && !activity.inPip && !player) model.spiderAction?.let { SpiderActionSheet(model, it) }
@@ -206,7 +225,7 @@ private val pageDeparture = CubicBezierEasing(.3f,0f,.8f,.15f)
                 model.pendingShare = ""
                 model.promptStream = false
             }
-        } else if (model.promptStream || model.pendingShare.startsWith("magnet:", true)) OpenStream(model, model.pendingShare)
+        } else if (model.promptStream || MagnetStream.isMagnet(model.pendingShare)) OpenStream(model, model.pendingShare)
         else if (model.pendingShare.isNotBlank()) {
             val raw = model.pendingShare
             val isMedia = raw.mediaUrl()

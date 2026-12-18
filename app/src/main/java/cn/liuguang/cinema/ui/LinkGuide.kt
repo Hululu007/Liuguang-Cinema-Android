@@ -339,7 +339,7 @@ private val LinkPath.prompt get() = when (this) {
                 if (manual) {
                     OutlinedTextField(code, { code = it.take(768) }, Modifier.fillMaxWidth(), shape = radius, singleLine = true,
                         visualTransformation = PasswordVisualTransformation(), label = { Text("电脑端配对串") },
-                        trailingIcon = { if (code.isEmpty()) PasteButton(768) { code = it } })
+                        trailingIcon = if (code.isEmpty()) null else ({ Tool(Icons.Outlined.Close, "清除") { code = "" } }))
                     Action("核对电脑", enabled = code.isNotBlank()) { review(code) }
                 }
             } else {

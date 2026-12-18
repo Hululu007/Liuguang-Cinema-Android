@@ -21,10 +21,15 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.*
@@ -67,6 +72,35 @@ val typography: Typography @Composable get() = MaterialTheme.typography
 val radius = RoundedCornerShape(14.dp)
 val largeRadius = RoundedCornerShape(20.dp)
 val controlRadius = RoundedCornerShape(12.dp)
+
+@Composable internal fun Modifier.headerSurface(feather: Dp = 12.dp, divider: Boolean = false, alpha: Float = 1f): Modifier {
+    val surface = LocalDaylight.current.unifiedHeaderSurface
+    val line = palette.outlineVariant
+    return drawBehind {
+        drawRect(surface, alpha = alpha)
+        if (feather > 0.dp) {
+            val depth = feather.toPx()
+            drawRect(
+                Brush.verticalGradient(listOf(surface.copy(alpha = alpha * .80f), surface.copy(alpha = 0f))),
+                topLeft = Offset(0f, size.height),
+                size = Size(size.width, depth)
+            )
+        }
+        if (divider) drawRect(
+            line.copy(alpha = alpha * .55f),
+            topLeft = Offset(0f, size.height - .5.dp.toPx()),
+            size = Size(size.width, .5.dp.toPx())
+        )
+    }
+}
+
+@Composable internal fun Modifier.selectedPill(shape: Shape, selected: Boolean = true): Modifier {
+    if (!selected) return this
+    val sky = LocalDaylight.current
+    val light = LocalGlass.current.light
+    return glass(shape, Optic.Control, sky.choice.copy(alpha = if (light) .16f else .22f))
+        .border(.75.dp, sky.choice.copy(alpha = if (light) .58f else .46f), shape)
+}
 
 @Composable internal fun systemTelevision(): Boolean {
     val context = LocalContext.current
@@ -147,20 +181,53 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
 internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radius, profile: Optic = Optic.Control): Modifier {
     var ownsFocus by remember { mutableStateOf(false) }
     val layout = LocalLayout.current
+    val day = LocalDaylight.current
     // Read the input mode consistently. A conditional CompositionLocal read
     // here can detach and restore the focus modifier on every keyboard frame.
     val touch = LocalInputModeManager.current.inputMode == androidx.compose.ui.input.InputMode.Touch
     val focused = ownsFocus && (layout.tv || !touch)
     val kind = if (LocalCinema.current) Optic.Cinema else profile
-    val scale by animateFloatAsState(if (focused && layout.tv && !layout.reduce) 1.025f else 1f, tween(if (layout.reduce) 0 else 130, easing = glide), label = "焦点")
-    return this.onFocusChanged { ownsFocus = it.hasFocus }.graphicsLayer { scaleX = scale; scaleY = scale }
-        .then(if (focused) Modifier.border(2.dp, if (kind == Optic.Cinema) Color.White else palette.secondary, shape) else Modifier)
+    val targetScale = when {
+        !focused || layout.reduce -> 1f
+        layout.tv && profile == Optic.Card -> 1.045f
+        layout.tv -> 1.032f
+        else -> 1f
+    }
+    val scale by animateFloatAsState(
+        targetScale,
+        if (layout.reduce) tween(0) else androidx.compose.animation.core.spring(dampingRatio = 0.78f, stiffness = 560f),
+        label = "焦点"
+    )
+    val outerColor = when {
+        kind == Optic.Cinema -> pearl
+        layout.tv -> if (day.light) palette.primary else day.brightTrack
+        else -> palette.secondary
+    }
+    val tvGlow = if (focused && layout.tv) {
+        Modifier.zIndex(2f)
+            .drawBehind {
+                val outline = shape.createOutline(size, layoutDirection, this)
+                drawOutline(outline, outerColor.copy(alpha = if (day.light) 0.24f else 0.34f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 6.dp.toPx()))
+                drawOutline(outline, Color.Black.copy(alpha = 0.42f),
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.2.dp.toPx()))
+                drawOutline(outline, outerColor,
+                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.4.dp.toPx()))
+            }
+    } else if (focused) {
+        Modifier.border(2.dp, outerColor, shape)
+    } else Modifier
+    return this.onFocusChanged { ownsFocus = it.hasFocus }
+        .then(if (focused && layout.tv) Modifier.zIndex(2f) else Modifier)
+        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .then(tvGlow)
         .opticalTouch(shape,kind,focused)
 }
 
 @Composable
 fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowScope.() -> Unit = {}) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = LocalLayout.current.edge, vertical = 8.dp).heightIn(min = 52.dp),
+    Row(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)
+        .padding(horizontal = LocalLayout.current.edge, vertical = 8.dp).heightIn(min = 52.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
         if (onBack != null) Tool(Icons.AutoMirrored.Outlined.ArrowBack, "返回", onBack)
         else if (title == "流光影院") Image(painterResource(R.drawable.app_icon), null, Modifier.size(38.dp))
@@ -205,7 +272,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
     }
 }
 @Composable fun Panel(modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
-    Column(modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Standard).padding(4.dp), content = content)
+    Column(modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Standard).padding(6.dp), content = content)
 }
 
 @Composable fun Toggle(title: String, hint: String = "", checked: Boolean, onChange: (Boolean) -> Unit) {
@@ -318,11 +385,15 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 @Composable fun Poster(film: Film, modifier: Modifier = Modifier, wide: Boolean = false, progress: Float = 0f,
                        site: String = "", onClick: () -> Unit) {
     Column(modifier.focusRing(radius,Optic.Card).clip(radius).clickable(role = Role.Button, onClick = onClick)) {
-        Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16f / 9f else 2f / 3f).clip(radius)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16f / 9f else 2f / 3f).clip(radius)
+            .border(.8.dp, palette.onSurface.copy(alpha = .08f), radius)) {
             Artwork(film, wide, Modifier.fillMaxSize())
-            if (film.remark.isNotEmpty()) Text(film.remark, Modifier.align(Alignment.BottomEnd).padding(7.dp)
-                .background(Color.Black.copy(alpha = .72f), RoundedCornerShape(7.dp)).padding(horizontal = 7.dp, vertical = 3.dp),
-                color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = typography.labelMedium)
+            if (film.remark.isNotEmpty()) Box(Modifier.align(Alignment.BottomEnd).padding(7.dp)
+                .clip(glassPill).background(Color(0xff08151d).copy(alpha = .64f))
+                .border(.75.dp, Color.White.copy(alpha = .16f), glassPill)
+                .padding(horizontal = 8.dp, vertical = 3.dp)) {
+                Text(film.remark, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, style = typography.labelSmall)
+            }
             if (progress > 0f) LinearProgressIndicator({ progress }, Modifier.fillMaxWidth().height(4.dp).align(Alignment.BottomCenter),
                 color = palette.tertiary, trackColor = Color.Black.copy(alpha = .46f))
         }
@@ -366,7 +437,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
                     scaleX = s; scaleY = s
                 }
                 .clip(largeRadius)
-                .glass(largeRadius, Optic.Standard, palette.surface.copy(.985f))
+                .glass(largeRadius, Optic.Standard)
                 .padding(20.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {

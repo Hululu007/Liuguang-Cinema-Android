@@ -43,6 +43,23 @@ internal class Daylight(source: JSONObject, val name: String) {
     private val key = ambient.color("solarKey")
     private val mid = ambient.color("solarMid")
     private val sky = source.stops("canvasGradient")
+    val canvasTop: Color get() = sky.first().second
+    val canvasBottom: Color get() = sky.last().second
+    fun surfaceAt(fraction: Float): Color {
+        val position = fraction.coerceIn(sky.first().first, sky.last().first)
+        var previous = sky.first()
+        for (index in 1 until sky.size) {
+            val next = sky[index]
+            if (position <= next.first) {
+                val span = next.first - previous.first
+                val t = if (span <= 0f) 0f else ((position - previous.first) / span).coerceIn(0f, 1f)
+                return lerp(previous.second, next.second, t)
+            }
+            previous = next
+        }
+        return sky.last().second
+    }
+    val unifiedHeaderSurface: Color get() = surfaceAt(.08f)
     val edge = Brush.linearGradient(*ambient.stops("edge"))
     val inner = Brush.verticalGradient(*ambient.stops("inner"))
     val chip = Brush.verticalGradient(*ambient.stops("chip"))

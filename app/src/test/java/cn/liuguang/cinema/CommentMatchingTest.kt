@@ -12,31 +12,42 @@ class CommentMatchingTest {
     private val movie=Playback(film,index=1)
     private val show=CommentSeries(CommentSource.Bili,"ss10","夜航","2023",emptyList())
 
-    @Test fun preferenceAndOptInAreIndependentOfManualChoice() {
-        val pref=CommentPreference()
-        assertFalse(pref.auto)
-        val orders=CommentPreference.orders.map { pref.copy(order=it).groups(true) }.distinct()
-        assertEquals(6,orders.size)
+    @Test fun preferenceDefaultsToDesktopAutoAndSupportsOrderSwapping() {
+        val pref = CommentPreference()
+        assertTrue(pref.auto)
+        val orders = CommentPreference.orders.map { pref.copy(order = it).groups(true) }.distinct()
+        assertEquals(6, orders.size)
         for (order in orders) {
-            assertEquals(CommentSource.entries.toSet(),order.flatten().toSet())
-            assertEquals(3,order.size)
+            assertEquals(CommentSource.entries.toSet(), order.flatten().toSet())
+            assertEquals(3, order.size)
         }
-        assertEquals(listOf(listOf(CommentSource.Bili)),pref.copy(aggregate=emptyList()).groups(false))
-        assertTrue(pref.copy(source=CommentPreference.ORIGINAL).groups(true).isEmpty())
-        assertTrue(pref.copy(source=CommentPreference.DANDAN).groups(false).isEmpty())
-        assertEquals(listOf(listOf(CommentSource.Renren)),
-            pref.copy(source=CommentPreference.AGGREGATE,aggregate=listOf(CommentSource.Renren)).groups(true))
+        assertEquals(listOf(listOf(CommentSource.Bili)), pref.copy(aggregate = emptyList()).groups(false))
+        assertTrue(pref.copy(source = CommentPreference.ORIGINAL).groups(true).isEmpty())
+        assertTrue(pref.copy(source = CommentPreference.DANDAN).groups(false).isEmpty())
+        val customAgg = CommentPreference.parseAggregateOrder("renren,iqiyi,tencent")
+        assertEquals(listOf(CommentSource.Renren, CommentSource.Iqiyi, CommentSource.Tencent, CommentSource.Aiyifan), customAgg)
+        assertEquals("renren,iqiyi,tencent,aiyifan", CommentPreference.encodeAggregateOrder(customAgg))
+        assertEquals(listOf(listOf(CommentSource.Renren, CommentSource.Iqiyi)),
+            pref.copy(source = CommentPreference.AGGREGATE, aggregate = listOf(CommentSource.Renren, CommentSource.Iqiyi)).groups(true))
     }
 
-    @Test fun onlyCatalogTitlesAreEligibleForAutoSearch() {
-        assertTrue(CommentMatcher.maySend(movie,false,true))
-        assertFalse(CommentMatcher.maySend(movie,true,true))
-        assertFalse(CommentMatcher.maySend(movie,false,false))
-        for (other in listOf(movie.copy(audio=true),movie.copy(live=true),movie.copy(cacheId="offline")) +
-            listOf("local","server:1","ephemeral:1","bili").map { movie.copy(film=film.copy(site=it)) } +
-            listOf("movie.mp4","https://example.invalid/1","a@b","C:\\test","/folder/test","a?b=c","a#b","a\u0001b")
-                .map { movie.copy(film=film.copy(name=it)) }) {
-            assertFalse(CommentMatcher.maySend(other,false,true))
+    @Test fun desktopParityEligibilityAndTitleCleaning() {
+        assertTrue(CommentMatcher.maySend(movie, false, true))
+        assertFalse(CommentMatcher.maySend(movie, true, true))
+        assertFalse(CommentMatcher.maySend(movie, false, false))
+        // Cloud, local, direct, and magnet videos are eligible with cleaned titles.
+        for (site in listOf("local", "server:1", "direct", "ephemeral:direct", "ephemeral:magnet", "download")) {
+            assertTrue(CommentMatcher.maySend(movie.copy(film = film.copy(site = site, name = "三体.S01E03.1080p.HEVC.mkv")), false, false))
+        }
+        val cleanedItem = movie.copy(film = film.copy(site = "server:1", name = "[蓝光] 三体.S01E03.2160p.WEB-DL.mkv",
+            lines = listOf(Line("原画", listOf(Episode("[蓝光] 三体.S01E03.2160p.WEB-DL.mkv", "https://example.invalid/a.mkv"))))), index = 0)
+        assertEquals("三体", CommentMatcher.title(cleanedItem))
+        assertEquals(3, CommentMatcher.episodeNumber(cleanedItem))
+        for (other in listOf(movie.copy(audio = true), movie.copy(live = true),
+            movie.copy(film = film.copy(site = "bili")),
+            movie.copy(film = film.copy(name = "https://example.invalid/1")),
+            movie.copy(film = film.copy(name = "a\u0001b")))) {
+            assertFalse(CommentMatcher.maySend(other, false, true))
         }
     }
 

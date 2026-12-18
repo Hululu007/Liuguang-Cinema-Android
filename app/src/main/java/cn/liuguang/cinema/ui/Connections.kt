@@ -65,9 +65,14 @@ import kotlinx.coroutines.withContext
         }
     }
     val scan = rememberLauncherForActivityResult(ScanContract()) { result -> result.contents?.let { input = it.trim() } }
+    val tv = LocalLayout.current.tv
     Column(Modifier.fillMaxSize()) {
         Head("片源管理", { model.back() }, actions = {
-            Tool(Icons.Outlined.QrCodeScanner, "扫码填写仓库地址") { scan.launch(scanOptions("扫描仓库地址")) }
+            if (tv) Tool(Icons.Outlined.QrCode2, "手机扫码推送仓库与资源") { model.promptTvPush = true }
+            else {
+                Tool(Icons.Outlined.QrCode2, "局域网扫码推送") { model.promptTvPush = true }
+                Tool(Icons.Outlined.QrCodeScanner, "扫码填写仓库地址") { scan.launch(scanOptions("扫描仓库地址")) }
+            }
         })
         LazyColumn(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 820.dp).fillMaxSize().testTag("source-manager"), contentPadding = PaddingValues(LocalLayout.current.edge),
             verticalArrangement = Arrangement.spacedBy(13.dp)) {
@@ -75,10 +80,9 @@ import kotlinx.coroutines.withContext
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Section("导入 TVBox 仓库")
                     OutlinedTextField(input, { input = it.take(262144) }, Modifier.fillMaxWidth().opticalTouch(radius,Optic.Control,false), label = { Text("链接或配置文本") },
-                        shape = radius, maxLines = 4, trailingIcon = {
-                            if (input.isEmpty()) PasteButton(262144) { input = it }
-                            else Tool(Icons.Outlined.Close, "清除") { input = "" }
-                        })
+                        shape = radius, maxLines = 4, trailingIcon = if (input.isEmpty()) null else ({
+                            Tool(Icons.Outlined.Close, "清除") { input = "" }
+                        }))
                     val multiple = addresses.size > 1
                     val overflow = addresses.size > RepositoryInput.ADDRESS_LIMIT
                     val access = !addresses.any(LocalNetwork::address) || localAccess("从家庭服务器读取仓库需要本地网络权限。")
@@ -96,6 +100,7 @@ import kotlinx.coroutines.withContext
                             }
                         }
                         Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
+                        if (tv) Action("扫码推送", Icons.Outlined.QrCode2, modifier = Modifier.weight(1f), enabled = !model.busy) { model.promptTvPush = true }
                     }
                     Text("每行一条仓库链接。内置目录可直接使用，其他组件在导入后集中确认。", color = palette.onSurfaceVariant, style = typography.bodySmall)
                     if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())

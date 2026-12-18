@@ -42,8 +42,8 @@ fun String.label(): String = runCatching {
     val uri = URI(this)
     uri.host ?: uri.rawAuthority?.substringBefore(':')?.takeIf { web() }
 }.getOrNull() ?: "本地文件"
-fun String.mediaUrl(): Boolean = web() && Regex(
-    """(?i)\.(m3u8?|mpd|m4[av]|mov|webm|mkv|mp[34]|flac|ogg|aac|ts|wav|opus|flv|m2ts|mpg|mpeg|avi|iso)(?:[?#]|$)"""
+fun String.mediaUrl(): Boolean = (web() || startsWith("rtsp://", true) || startsWith("rtmp://", true) || startsWith("rtmps://", true)) && Regex(
+    """(?i)(?:^rt(?:sp|mps?)://|\.(m3u8?|mpd|ism|m4[av]|mov|webm|mkv|mp[34]|flac|ape|ogg|aac|ts|m2ts|mts|wav|opus|flv|f4v|wmv|rmvb|rm|mpg|mpeg|vob|3gp2?|ogv|asf|divx|avi|wma|alac|dsf|dff|mka|iso)(?:[?#]|$))"""
 ).containsMatchIn(this)
 fun formatTime(milliseconds: Long): String {
     val total = milliseconds.coerceAtLeast(0) / 1000

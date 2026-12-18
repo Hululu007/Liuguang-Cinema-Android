@@ -17,6 +17,8 @@ import kotlinx.coroutines.sync.withLock
 import org.libtorrent4j.*
 import org.libtorrent4j.swig.settings_pack
 import java.io.*
+import java.net.URLEncoder
+import java.util.Base64
 import java.util.UUID
 
 /** A confirmed magnet owns one session and one private, disposable directory.
@@ -25,16 +27,76 @@ object MagnetStream {
     private val lock = Mutex()
     private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var live: Stream? = null
-    private val media = Regex("""(?i)\.(mp4|mkv|webm|avi|mov|m4a|mp3|ogg|opus|flac|ts|m4v|wav|aac)$""")
-    fun parse(raw: String): String {
-        if (!raw.trim().startsWith("magnet:?", true) || raw.length > 8192) throw UserProblem("请输入有效的磁力链接")
-        val uri = ("https://local.invalid/?" + raw.trim().substringAfter('?')).toUri()
-        val id = uri.getQueryParameters("xt").firstOrNull { Regex("""(?i)urn:btih:([0-9a-f]{40}|[a-z2-7]{32})""").matches(it) }
-            ?: throw UserProblem("需要包含 BTIH 标识的磁力链接")
-        // Resolve peers by DHT. Do not contact URLs, peers or web seeds supplied by the link.
-        return "magnet:?xt=" + id
+    private val media = Regex(
+        """(?i)\.(mp4|mkv|webm|avi|mov|m4v|ts|mts|m2ts|flv|f4v|wmv|asf|rmvb|rm|mpg|mpeg|vob|3gp|3g2|ogv|divx|m4a|mp3|ogg|opus|flac|wav|aac|ape|wma|alac|dsf|dff|mka)$"""
+    )
+    private val audioExt = setOf("mp3", "m4a", "flac", "ogg", "aac", "opus", "wav", "ape", "wma", "alac", "dsf", "dff", "mka")
+    private const val DHT_ROUTERS =
+        "router.bittorrent.com:6881,dht.transmissionbt.com:6881,router.utorrent.com:6881,dht.aelitis.com:6881"
+
+    fun decodeThunder(raw: String): String {
+        val trimmed = raw.trim()
+        if (!trimmed.startsWith("thunder://", true)) return trimmed
+        val payload = trimmed.substring(10).trim()
+        return runCatching {
+            val decoded = String(Base64.getDecoder().decode(payload), Charsets.UTF_8)
+            if (decoded.startsWith("AA") && decoded.endsWith("ZZ") && decoded.length > 4)
+                decoded.substring(2, decoded.length - 2).trim()
+            else decoded.trim()
+        }.getOrDefault(trimmed)
     }
-    suspend fun open(context: Context, raw: String): Playback = withContext(Dispatchers.IO) {
+
+    fun isMagnet(raw: String): Boolean {
+        val normalized = decodeThunder(raw).trim()
+        return normalized.startsWith("magnet:?", true)
+    }
+
+    fun parse(raw: String): String {
+        val normalized = decodeThunder(raw).trim()
+        if (!normalized.startsWith("magnet:?", true) || normalized.length > 16384)
+            throw UserProblem("请输入有效的磁力链接")
+        val query = normalized.substringAfter('?')
+        val params = query.split('&').mapNotNull { part ->
+            val eq = part.indexOf('=')
+            if (eq <= 0) null else part.substring(0, eq).lowercase() to part.substring(eq + 1)
+        }
+        val id = params.firstOrNull { (k, v) ->
+            k == "xt" && Regex("""(?i)urn:btih:([0-9a-f]{40}|[a-z2-7]{32})""").matches(
+                runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v)
+            )
+        }?.second?.let { runCatching { java.net.URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            ?: throw UserProblem("需要包含 BTIH 标识的磁力链接")
+        val out = StringBuilder("magnet:?xt=").append(id)
+        val dn = params.firstOrNull { it.first == "dn" }?.second?.takeIf { it.isNotBlank() && it.length <= 512 }
+        if (dn != null) out.append("&dn=").append(dn)
+        val trackers = linkedSetOf<String>()
+        for ((k, v) in params) {
+            if (k != "tr" || trackers.size >= 24) continue
+            val decoded = runCatching { java.net.URLDecoder.decode(v, "UTF-8") }.getOrDefault(v).trim()
+            if (decoded.length !in 8..512 || decoded.any(Char::isISOControl)) continue
+            val allowed = when {
+                decoded.startsWith("http://", true) || decoded.startsWith("https://", true) -> Net.isPublicEndpoint(decoded)
+                decoded.startsWith("udp://", true) || decoded.startsWith("wss://", true) -> {
+                    val host = decoded.substringAfter("://").substringBefore('/').substringBefore(':').lowercase()
+                    host.isNotBlank() && host != "localhost" && !host.startsWith("127.") && !host.startsWith("10.") &&
+                        !host.startsWith("192.168.") && !host.startsWith("169.254.")
+                }
+                else -> false
+            }
+            if (allowed) trackers += decoded
+        }
+        for (tr in trackers) {
+            out.append("&tr=").append(URLEncoder.encode(tr, "UTF-8"))
+        }
+        return out.toString()
+    }
+
+    suspend fun open(
+        context: Context,
+        raw: String,
+        preferredTitle: String = "",
+        preferredPicture: String = ""
+    ): Playback = withContext(Dispatchers.IO) {
         val magnet = parse(raw)
         lock.withLock {
             live?.let { live = null; it.stop() }
@@ -45,10 +107,11 @@ object MagnetStream {
             var published = false
             try {
                 val settings = SettingsPack()
-                    .setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), false)
-                    .setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), false)
-                    .setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), false)
+                    .setBoolean(settings_pack.bool_types.enable_upnp.swigValue(), true)
+                    .setBoolean(settings_pack.bool_types.enable_natpmp.swigValue(), true)
+                    .setBoolean(settings_pack.bool_types.enable_lsd.swigValue(), true)
                     .setBoolean(settings_pack.bool_types.ssrf_mitigation.swigValue(), true)
+                    .setString(settings_pack.string_types.dht_bootstrap_nodes.swigValue(), DHT_ROUTERS)
                 settings.setEnableDht(true)
                 manager.start(SessionParams(settings))
                 val hash = AddTorrentParams.parseMagnetUri(magnet).infoHashes.best
@@ -57,7 +120,7 @@ object MagnetStream {
                 var info: TorrentInfo? = null
                 var handle: TorrentHandle? = null
                 while (info == null && SystemClock.elapsedRealtime() < end) {
-                    delay(400)
+                    delay(350)
                     handle = manager.find(hash)
                     if (handle != null && handle.isValid) info = handle.torrentFile()?.takeIf { it.isValid }
                 }
@@ -69,21 +132,44 @@ object MagnetStream {
                     val file = File(directory, files.filePath(i)).canonicalFile
                     if (!file.toPath().startsWith(directory.canonicalFile.toPath()) ||
                         files.fileFlags(i).and_(FileStorage.FLAG_SYMLINK).to_int() != 0) throw UserProblem("资源包含异常路径或符号链接")
-                    !files.padFileAt(i) && media.containsMatchIn(files.fileName(i))
+                    !files.padFileAt(i) && files.fileSize(i) > 0 && media.containsMatchIn(files.fileName(i))
+                }.sortedWith(compareBy<Int> { files.filePath(it).lowercase() })
+                if (candidates.isEmpty()) throw UserProblem("未找到可播放的音视频文件")
+                val defaultFileIndex = candidates.maxByOrNull { files.fileSize(it) } ?: candidates.first()
+                val defaultSize = files.fileSize(defaultFileIndex)
+                if (defaultSize <= 0 || defaultSize > directory.usableSpace - 256L * 1024 * 1024)
+                    throw UserProblem("本机剩余空间不足以缓存所选媒体")
+                val entries = linkedMapOf<Int, FileEntry>()
+                for (idx in candidates) {
+                    entries[idx] = FileEntry(
+                        index = idx,
+                        file = File(directory, files.filePath(idx)).canonicalFile,
+                        offset = files.fileOffset(idx),
+                        length = files.fileSize(idx)
+                    )
                 }
-                val index = candidates.maxByOrNull { files.fileSize(it) } ?: throw UserProblem("未找到可播放的音视频文件")
-                val size = files.fileSize(index)
-                if (size <= 0 || size > directory.usableSpace - 256L * 1024 * 1024) throw UserProblem("本机剩余空间不足以缓存所选媒体")
-                val priority = Array(files.numFiles()) { if (it == index) Priority.DEFAULT else Priority.IGNORE }
-                torrent.prioritizeFiles(priority)
-                val file = File(directory, files.filePath(index)).canonicalFile
-                val stream = Stream(manager, torrent, directory, file, files.fileOffset(index), size, meta.pieceLength())
+                val stream = Stream(manager, torrent, directory, files.numFiles(), meta.pieceLength(), entries, defaultFileIndex)
+                stream.focusFile(defaultFileIndex)
                 currentCoroutineContext().ensureActive()
                 live = stream
                 published = true
-                val name = files.fileName(index)
-                val item = singleFilm(name, "lgstream://media/" + directory.name, "ephemeral:magnet", id = directory.name)
-                Playback(item, audio = name.substringAfterLast('.').lowercase() in setOf("mp3","m4a","flac","ogg","aac","opus","wav"))
+                val episodes = candidates.map { idx ->
+                    Episode(files.fileName(idx), "lgstream://media/${directory.name}/$idx")
+                }
+                val startEpisodeIndex = candidates.indexOf(defaultFileIndex).coerceAtLeast(0)
+                val title = preferredTitle.ifBlank {
+                    meta.name()?.takeIf { it.isNotBlank() } ?: files.fileName(defaultFileIndex)
+                }
+                val film = Film(
+                    id = directory.name,
+                    site = "ephemeral:magnet",
+                    name = title,
+                    picture = preferredPicture,
+                    remark = if (episodes.size > 1) "磁力 · ${episodes.size} 个文件" else "磁力播放",
+                    lines = listOf(Line("磁力文件", episodes))
+                )
+                val ext = files.fileName(defaultFileIndex).substringAfterLast('.', "").lowercase()
+                Playback(film, line = 0, index = startEpisodeIndex, audio = ext in audioExt)
             } catch (_: LinkageError) { throw UserProblem("当前系统不支持磁力播放") }
             finally {
                 if (!published) {
@@ -118,9 +204,28 @@ object MagnetStream {
         } }
     }
     fun source(id: String) = DataSource.Factory { Reader(id) }
-    private class Stream(val manager: SessionManager, val torrent: TorrentHandle, val directory: File,
-                         val file: File, val offset: Long, val length: Long, val piece: Int) {
+    private data class FileEntry(val index: Int, val file: File, val offset: Long, val length: Long)
+    private class Stream(
+        val manager: SessionManager,
+        val torrent: TorrentHandle,
+        val directory: File,
+        val numFiles: Int,
+        val piece: Int,
+        val entries: Map<Int, FileEntry>,
+        val defaultIndex: Int
+    ) {
         private var closed = false
+        private var activeIndex = -1
+        @Synchronized fun focusFile(index: Int): FileEntry? {
+            if (closed || !torrent.isValid) return null
+            val entry = entries[index] ?: entries[defaultIndex] ?: return null
+            if (activeIndex != entry.index) {
+                activeIndex = entry.index
+                val priority = Array(numFiles) { if (it == entry.index) Priority.DEFAULT else Priority.IGNORE }
+                runCatching { torrent.prioritizeFiles(priority) }
+            }
+            return entry
+        }
         @Synchronized fun stop() {
             closed = true
             try { manager.stop() } finally { erase(directory) }
@@ -134,6 +239,7 @@ object MagnetStream {
     }
     private class Reader(private val id: String) : BaseDataSource(true) {
         private var stream: Stream? = null
+        private var entry: FileEntry? = null
         private var file: RandomAccessFile? = null
         private var uri: Uri? = null
         private var position = 0L
@@ -142,11 +248,14 @@ object MagnetStream {
         override fun open(dataSpec: DataSpec): Long {
             transferInitializing(dataSpec)
             val item = live?.takeIf { it.directory.name == id } ?: throw IOException("No active stream")
+            val requestedIndex = dataSpec.uri.pathSegments.getOrNull(1)?.toIntOrNull() ?: item.defaultIndex
+            val target = item.focusFile(requestedIndex) ?: throw IOException("File unavailable")
             position = dataSpec.position
-            if (position > item.length) throw EOFException()
-            remaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) item.length - position else minOf(item.length - position, dataSpec.length)
+            if (position > target.length) throw EOFException()
+            remaining = if (dataSpec.length == C.LENGTH_UNSET.toLong()) target.length - position else minOf(target.length - position, dataSpec.length)
             uri = dataSpec.uri
             stream = item
+            entry = target
             transferStarted(dataSpec)
             return remaining
         }
@@ -154,17 +263,18 @@ object MagnetStream {
             if (length == 0) return 0
             if (remaining <= 0) return C.RESULT_END_OF_INPUT
             val input = stream ?: throw IOException("Stream closed")
-            val cursor = input.offset + position
+            val target = entry ?: throw IOException("Stream closed")
+            val cursor = target.offset + position
             val piece = (cursor / input.piece).toInt()
             val cap = minOf(length.toLong(), remaining, input.piece - cursor % input.piece).toInt()
             val until = SystemClock.elapsedRealtime() + 30000
             var urgent = true
-            while (!input.ready(piece, urgent) || !input.file.exists() || input.file.length() < position + cap) {
+            while (!input.ready(piece, urgent) || !target.file.exists() || target.file.length() < position + cap) {
                 urgent = false
                 if (SystemClock.elapsedRealtime() > until) throw IOException("Piece timeout")
                 try { Thread.sleep(75) } catch (_: InterruptedException) { throw InterruptedIOException() }
             }
-            val reader = file ?: RandomAccessFile(input.file, "r").also { file = it }
+            val reader = file ?: RandomAccessFile(target.file, "r").also { file = it }
             reader.seek(position)
             reader.readFully(buffer, offset, cap)
             position += cap
@@ -174,7 +284,7 @@ object MagnetStream {
         }
         override fun close() {
             try { file?.close() } finally {
-                file = null; uri = null
+                file = null; uri = null; entry = null
                 if (stream != null) { stream = null; transferEnded() }
             }
         }

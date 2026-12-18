@@ -145,7 +145,9 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
 }
 data class RemoteFile(val id: String, val name: String, val directory: Boolean = false, val size: Long = 0,
                       val music: Boolean = false, val description: String = "", val picture: String = "") {
-    val audio get() = music || name.substringAfterLast('.').lowercase() in setOf("mp3","m4a","wav","flac","aac","opus","ogg","amr")
+    val audio get() = music || name.substringAfterLast('.').lowercase() in setOf(
+        "mp3","m4a","wav","flac","aac","opus","ogg","amr","ape","dsf","dff","alac","wma","mka"
+    )
 }
 data class Folder(val items: List<RemoteFile>, val next: String = "")
 fun JSONObject.body() = toString().toRequestBody("application/json; charset=utf-8".toMediaType())
@@ -245,21 +247,48 @@ internal object CloudCredentials {
 }
 
 object Servers {
+    private const val QUARK_PC_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
+    private const val UC_PC_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
+    private const val BAIDU_DLINK_UA = "pan.baidu.com"
+    private const val BROWSER_UA =
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
+
     private fun origin(url: String) = url.toHttpUrl().let { Triple(it.scheme,it.host,it.port) }
     private fun jellyAuth(account: Account) = "MediaBrowser Client=\"LiuguangCinema\", Device=\"Android\", DeviceId=\"${account.id}\", Version=\"3.0\""
     private fun headers(a: Account): Map<String,String> = when (a.type) {
         Provider.DAV -> if (a.login.isNotBlank()) mapOf("Authorization" to Credentials.basic(a.login,a.secret,Charsets.UTF_8)) else emptyMap()
         Provider.JELLY, Provider.EMBY -> mapOf("X-Emby-Token" to a.secret, "Authorization" to jellyAuth(a))
-        Provider.ALI -> mapOf("Authorization" to "Bearer ${a.secret}", "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'))
-        else -> mapOf("Cookie" to a.secret, "Referer" to a.type.web)
+        Provider.ALI -> mapOf("Authorization" to "Bearer ${a.secret}", "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to BROWSER_UA)
+        Provider.QUARK -> mapOf("Cookie" to a.secret, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to QUARK_PC_UA)
+        Provider.UC -> mapOf("Cookie" to a.secret, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to UC_PC_UA)
+        Provider.BAIDU -> mapOf("Cookie" to a.secret, "Referer" to a.type.web, "User-Agent" to BROWSER_UA)
     }
-    private suspend fun json(url: String, headers: Map<String,String>, value: JSONObject? = null): JSONObject {
-        val cloud = url.toHttpUrl().host in setOf("openapi.alipan.com","api.alipan.com","drive-pc.quark.cn",
-            "drive.quark.cn","pc-api.uc.cn","pan.quark.cn","drive.uc.cn","pan.baidu.com")
-        val data = Net.read(url,headers,method = if (value != null) "POST" else "GET", body = value?.body(),
-            publicOnly = cloud, follow = !cloud)
-        return JSONObject(data.text())
+    internal fun mergeCookies(existing: String, setCookies: List<String>): String {
+        if (setCookies.isEmpty()) return existing
+        val map = linkedMapOf<String, String>()
+        for (part in existing.split(';')) {
+            val trimmed = part.trim()
+            val eq = trimmed.indexOf('=')
+            if (eq > 0) map[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
+        }
+        for (raw in setCookies) {
+            val pair = raw.substringBefore(';').trim()
+            val eq = pair.indexOf('=')
+            if (eq > 0) {
+                val name = pair.substring(0, eq).trim()
+                val value = pair.substring(eq + 1).trim()
+                if (name.isNotEmpty() && value.isNotEmpty()) map[name] = value
+            }
+        }
+        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
+    private suspend fun readRaw(url: String, headers: Map<String,String>, value: JSONObject? = null): WebResult =
+        Net.read(url, headers, method = if (value != null) "POST" else "GET", body = value?.body(),
+            publicOnly = false, follow = true)
+    private suspend fun json(url: String, headers: Map<String,String>, value: JSONObject? = null): JSONObject =
+        JSONObject(readRaw(url, headers, value).text())
     private suspend fun <T> optional(block: suspend () -> T): T? = try {
         block()
     } catch (e: CancellationException) {
@@ -295,9 +324,9 @@ object Servers {
                 } else {
                     val reply = json(aliRoot + "user/getDriveInfo",headers(a),JSONObject())
                     val info = reply.optJSONObject("data") ?: reply
-                    val uid = info.text("user_id").ifBlank { info.text("userId") }
-                        .ifBlank { info.text("default_drive_id") }.ifBlank { info.text("defaultDriveId") }
+                    val uid = info.text("default_drive_id").ifBlank { info.text("defaultDriveId") }
                         .ifBlank { info.text("resource_drive_id") }.ifBlank { info.text("resourceDriveId") }
+                        .ifBlank { info.text("user_id") }.ifBlank { info.text("userId") }
                     if (uid.isBlank()) throw UserProblem("阿里云盘未返回账号信息，请重新授权")
                     val nickname = info.text("nick_name").ifBlank { info.text("nickName") }
                         .ifBlank { info.text("user_name") }.ifBlank { info.text("userName") }
@@ -390,36 +419,85 @@ object Servers {
     }
     private fun uc(account: Account, action: String) = if (account.type == Provider.UC)
         "https://pc-api.uc.cn/1/clouddrive/file/$action?pr=UCBrowser&fr=pc"
-        else "https://${if (action == "download") "drive" else "drive-pc"}.quark.cn/1/clouddrive/file/$action?pr=ucpro&fr=pc"
+        else "https://drive-pc.quark.cn/1/clouddrive/file/$action?pr=ucpro&fr=pc"
+
+    private suspend fun aliPreviewFallback(a: Account, item: RemoteFile, credentials: Map<String, String>): String {
+        val endpoint = if (item.audio) {
+            if (a.aliWeb) "https://api.alipan.com/v2/file/get_audio_play_info"
+            else aliRoot + "openFile/getAudioPlayInfo"
+        } else {
+            if (a.aliWeb) "https://api.alipan.com/v2/file/get_video_preview_play_info"
+            else aliRoot + "openFile/getVideoPreviewPlayInfo"
+        }
+        val body = JSONObject().put("drive_id", a.userId).put("file_id", item.id)
+            .put("category", "live_transcoding").put("get_subtitle_info", true)
+        val reply = optional { json(endpoint, credentials, body) } ?: return ""
+        val tasks = reply.optJSONObject("video_preview_play_info")?.objects("live_transcoding_task_list")
+            ?: reply.optJSONObject("audio_play_info")?.objects("template_list")
+            ?: emptyList()
+        val rank = listOf("QHD", "FHD", "HD", "SD", "LD")
+        return tasks.filter { it.text("url").web() }
+            .sortedBy { row -> rank.indexOf(row.text("template_id").uppercase()).let { if (it < 0) 99 else it } }
+            .firstOrNull()?.text("url").orEmpty()
+    }
+
+    private suspend fun ucTranscodeFallback(a: Account, item: RemoteFile, credentials: Map<String, String>): String {
+        val reply = optional {
+            json(uc(a, "v2/play"), credentials,
+                JSONObject().put("fid", item.id).put("resolutions", "normal,low,high,super,2k,4k").put("supports", "fmp4,m3u8"))
+        } ?: return ""
+        val videos = reply.optJSONObject("data")?.objects("video_list").orEmpty()
+        return videos.mapNotNull { it.optJSONObject("video_info")?.text("url")?.takeIf(String::web) }.firstOrNull().orEmpty()
+    }
+
     suspend fun play(account: Account, item: RemoteFile, store: Vault): Playback {
         val a = AliSession.active(account,store)
         if (item.directory || item.id.isBlank()) throw UserProblem("请选择媒体文件")
         val credentials = headers(a)
+        var effectiveCookie = a.secret
         val url = when (a.type) {
             Provider.DAV -> item.id.takeIf { allowedDav(a.url + "/", it) } ?: throw UserProblem("链接超出 WebDAV 目录")
             Provider.JELLY,Provider.EMBY -> {
                 if (!item.id.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) throw UserProblem("媒体 ID 无效")
                 "${a.url}/${if (item.audio) "Audio" else "Videos"}/${item.id}/stream?static=true"
             }
-            Provider.ALI -> json(AliSession.url(a,"getDownloadUrl"), credentials,
-                JSONObject().put("drive_id",a.userId).put("file_id",item.id)).text("url")
+            Provider.ALI -> {
+                val direct = optional {
+                    json(AliSession.url(a,"getDownloadUrl"), credentials,
+                        JSONObject().put("drive_id",a.userId).put("file_id",item.id).put("expire_sec", 14400)).text("url")
+                }.orEmpty()
+                if (direct.web()) direct else aliPreviewFallback(a, item, credentials)
+            }
             Provider.BAIDU -> json(urlParams(baiduRoot+"filemetas", "fsids" to "[${item.id}]","dlink" to 1, "web" to 1,"app_id" to 250528,
                 "channel" to "chunlei"),credentials).requireCloud().objects("list").firstOrNull()?.text("dlink").orEmpty()
             Provider.UC,Provider.QUARK -> {
-                val reply = json(uc(a,"download"), credentials, JSONObject().put("fids",JSONArray().put(item.id))).requireCloud()
-                (reply.objects("data").firstOrNull() ?: reply.optJSONObject("data"))?.text("download_url").orEmpty()
+                val raw = optional {
+                    readRaw(uc(a,"download"), credentials, JSONObject().put("fids",JSONArray().put(item.id)))
+                }
+                val direct = if (raw != null) {
+                    val setCookies = raw.headers.values("Set-Cookie")
+                    if (setCookies.isNotEmpty()) effectiveCookie = mergeCookies(a.secret, setCookies)
+                    val doc = runCatching { JSONObject(raw.text()) }.getOrNull()
+                    if (doc != null && doc.optInt("status", 200) in 200..299 && doc.optInt("code", 0) == 0) {
+                        (doc.objects("data").firstOrNull() ?: doc.optJSONObject("data"))?.text("download_url").orEmpty()
+                    } else ""
+                } else ""
+                if (direct.web()) direct else ucTranscodeFallback(a, item, credentials)
             }
         }
         if (!url.web()) throw UserProblem("服务未提供有权播放的媒体地址")
         val stream = if (!a.type.server && url.startsWith("http://")) "https://" + url.removePrefix("http://") else url
-        val headers = when {
-            a.type.server && origin(stream) == origin(a.url) -> credentials
-            a.type.browser && stream.toHttpUrl().host.domain(a.type.realm) -> credentials
-            else -> mapOf("Referer" to a.type.web)
+        val playHeaders = when (a.type) {
+            Provider.DAV, Provider.JELLY, Provider.EMBY ->
+                if (origin(stream) == origin(a.url)) credentials else mapOf("Referer" to a.url)
+            Provider.ALI -> mapOf("Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to BROWSER_UA)
+            Provider.QUARK -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to QUARK_PC_UA)
+            Provider.UC -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to UC_PC_UA)
+            Provider.BAIDU -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "User-Agent" to BAIDU_DLINK_UA)
         }
         val film = singleFilm(item.name,stream,a.source,id = item.id).copy(remark = if (item.audio) "音乐" else a.name)
         val mark = store.resume(film)
-        return Playback(film, start = if (mark.finished) 0L else mark.position, headers = headers, audio = item.audio)
+        return Playback(film, start = if (mark.finished) 0L else mark.position, headers = playHeaders, audio = item.audio)
     }
 
     private fun allowedDav(root: String, url: String): Boolean = runCatching {

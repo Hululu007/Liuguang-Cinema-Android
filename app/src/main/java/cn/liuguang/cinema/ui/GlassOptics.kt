@@ -82,8 +82,15 @@ internal val LocalCinema = staticCompositionLocalOf { false }
     val tilt = LocalTilt.current
     val chrome = profile == Optic.Rail || profile == Optic.Standard
     val glassControl = profile == Optic.Control && (!tint.isSpecified || tint.alpha < .80f)
+    val baseAlpha = when (profile) {
+        Optic.Rail -> if (style.light) .64f else .76f
+        Optic.Standard -> if (style.light) .72f else .83f
+        Optic.Card -> if (style.light) .77f else .87f
+        Optic.Control -> if (style.light) .82f else .90f
+        Optic.Cinema -> if (style.light) .72f else .84f
+    }
     val base = if (tint.isSpecified) tint else if (profile == Optic.Cinema) Color(0xad080b12)
-               else style.glass.copy(alpha = if (style.light) .72f else .84f)
+               else style.glass.copy(alpha = baseAlpha)
     val stroke = if (profile == Optic.Cinema) Color.White.copy(.10f) else palette.outlineVariant
     val mode = style.tokens.ramps.getValue(if (profile == Optic.Cinema) "cinema" else if (style.light) "light" else "dark")
     return drawWithCache {
@@ -92,8 +99,8 @@ internal val LocalCinema = staticCompositionLocalOf { false }
         val h = size.height.coerceAtLeast(1f)
         val fill = ShaderBrush(mode.getValue("solarFill").linear(w,h))
         val edge = ShaderBrush(mode.getValue("solarBevel").linear(w,h))
-        val line = Stroke(width = max(1f,.8.dp.toPx()))
-        val bevel = Stroke(width = max(1f,1.18.dp.toPx()))
+        val line = Stroke(width = max(1f,.75.dp.toPx()))
+        val bevel = Stroke(width = max(1f,1.05.dp.toPx()))
         val flare = Brush.radialGradient(listOf(Color.White,sky.tint.copy(.28f),Color.Transparent),
             center = Offset(w*.25f,0f),radius = w*.25f)
         onDrawBehind {

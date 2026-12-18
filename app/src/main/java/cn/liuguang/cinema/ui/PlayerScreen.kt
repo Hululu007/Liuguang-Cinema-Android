@@ -160,12 +160,16 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     var request by mutableStateOf<CommentRequest?>(null)
     var searchStatus by mutableStateOf("")
     var commentStyle by mutableStateOf(DanmakuStyle.read(store))
+    var lastMatchedPref by mutableStateOf<CommentPreference?>(null)
+    var manualComments by mutableStateOf(false)
     fun cancelMatch() { request=null; searchStatus="" }
-    fun matchComments(automatic: Boolean = false) {
+    fun matchComments(automatic: Boolean = false, force: Boolean = false) {
         val key=engine.current?.historyKey ?: return
         val pref=CommentPreference.read(store)
-        if (automatic && (!pref.auto || loads.importing() || !showComments || window!=null || comments.isNotEmpty() || request!=null)) return
+        if (automatic && (!pref.auto || loads.importing() || !showComments || manualComments)) return
+        if (automatic && !force && (window!=null || comments.isNotEmpty() || request!=null)) return
         if (pref.source==CommentPreference.ORIGINAL) return
+        if (!automatic) manualComments = false
         loads.invalidate()
         showComments=true
         searchStatus=""
@@ -177,9 +181,12 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         window = null
         comments = emptyList()
         commentStatus = ""
+        lastMatchedPref = null
+        manualComments = false
     }
     fun attach(api: CommentCatalog, match: CommentMatch) {
         clearComments()
+        manualComments = true
         showComments = true
         commentStatus = "正在加载弹幕…"
         window = CommentWindow(api,match,"","")
@@ -197,7 +204,10 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         get() = visibleComments
         set(value) {
             if (!value) { cancelMatch(); loads.invalidate() }
-            visibleComments=value
+            if (visibleComments != value) {
+                visibleComments = value
+                store.put("danmaku", value)
+            }
         }
     var showText by mutableStateOf(true)
     var file by mutableStateOf("字幕")
@@ -277,7 +287,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
             checkCurrent()
             if (cues.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式")
             when (kind) {
-                "弹幕" -> { clearComments(); comments = cues; if (!automatic) showComments = true }
+                "弹幕" -> { clearComments(); comments = cues; if (!automatic) { manualComments = true; showComments = true } }
                 "歌词" -> lyrics = cues
                 else -> { subtitle = cues; showText = true }
             }
@@ -417,27 +427,35 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
             } catch (ex: Exception) { if (ex is CancellationException) throw ex else model.alert("$name 读取失败，可手动导入") }
         }
     }
-    // An embedded track should be available even when the user first enables comments mid-episode.
+    // Desktop-parity auto-loading: enabling danmaku or changing matching source/order
+    // immediately loads native/embedded comments or auto-matches online in priority order.
     LaunchedEffect(item.historyKey,item.danmaku,state.showComments,dmPref,dmPrivate,pip) {
         if (!state.showComments || pip || item.live || item.audio) return@LaunchedEffect
-        val value=item.danmaku
-        if (value.isNotBlank()) try {
-            state.load(item.historyKey,"弹幕",automatic=true) {
-                when {
-                    value.web() && item.film.site=="bili" -> withContext(Dispatchers.IO) {
-                        CommentPayload.decode(Net.read(value,limit=CommentPayload.LIMIT,publicOnly=true).bytes)
+        val value = item.danmaku
+        val preferOrigin = item.film.site == "bili" || dmPref.source == CommentPreference.ORIGINAL ||
+            !dmPref.auto || dmPrivate || value.startsWith("content://") || (value.isNotBlank() && !value.web())
+        if (value.isNotBlank() && preferOrigin && state.comments.isEmpty() && state.window == null) {
+            try {
+                state.load(item.historyKey,"弹幕",automatic=true) {
+                    when {
+                        value.web() -> withContext(Dispatchers.IO) {
+                            CommentPayload.decode(Net.read(value,limit=CommentPayload.LIMIT,publicOnly=item.film.site=="bili").bytes)
+                        }
+                        value.startsWith("content://") && item.film.site=="local" -> MediaExtras.readText(activity,value.toUri())
+                        !value.web() -> value
+                        else -> ""
                     }
-                    value.startsWith("content://") && item.film.site=="local" -> MediaExtras.readText(activity,value.toUri())
-                    !value.web() -> value
-                    else -> ""
                 }
-            }
-        } catch (ex: CancellationException) { throw ex }
-        catch (_: Exception) { model.alert("弹幕读取失败，可手动导入") }
-        if (dmPref.auto && state.engine.current?.historyKey==item.historyKey &&
-            CommentMatcher.maySend(item,dmPrivate,
-                model.catalog.entries.value.any { repo -> repo.sites.any { it.hash==item.film.site } }))
-            state.matchComments(automatic=true)
+            } catch (ex: CancellationException) { throw ex }
+            catch (_: Exception) { model.alert("弹幕读取失败，可手动导入") }
+        }
+        val prefChanged = state.lastMatchedPref != null && state.lastMatchedPref != dmPref
+        val fromCatalog = model.catalog.entries.value.any { repo -> repo.sites.any { it.hash==item.film.site } }
+        if (dmPref.auto && dmPref.source != CommentPreference.ORIGINAL &&
+            state.engine.current?.historyKey == item.historyKey &&
+            CommentMatcher.maySend(item, dmPrivate, fromCatalog)) {
+            state.matchComments(automatic = true, force = prefChanged)
+        }
     }
     FollowComments(state,item)
     LaunchedEffect(engine.explanation, engine.buffering) {

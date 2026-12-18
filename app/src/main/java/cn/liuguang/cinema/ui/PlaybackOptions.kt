@@ -387,8 +387,7 @@ import kotlinx.coroutines.*
                 item {
                     val type = when { item.audio -> "歌词"; messages -> "弹幕"; else -> "字幕" }
                     OutlinedTextField(term, { term = it.take(4096) }, Modifier.fillMaxWidth(), label = { Text("在线${type}地址") }, singleLine = true)
-                    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.SpaceBetween,verticalAlignment = Alignment.CenterVertically) {
-                        PasteButton { term = it.trim() }
+                    Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.End,verticalAlignment = Alignment.CenterVertically) {
                         Action("加载$type", enabled = !loading && term.web()) { read(type) {
                             if (messages) withContext(Dispatchers.IO) {
                                 CommentPayload.decode(Net.read(term,limit=CommentPayload.LIMIT).bytes)

@@ -17,8 +17,10 @@ internal object AliSession {
             JSONObject().put("grant_type","refresh_token").put("refresh_token",token).body(),origin)
         val drive = response.text("default_drive_id").ifBlank { response.text("defaultDriveId") }
             .ifBlank { response.text("resource_drive_id") }.ifBlank { response.text("resourceDriveId") }
-        val uid = response.text("user_id").ifBlank { response.text("userId") }
-            .ifBlank { userIdHint }.ifBlank { drive }
+        // Servers.kt submits Account.userId as drive_id for list/search/getDownloadUrl,
+        // and default_drive_id is also a stable unique identity per Aliyun account.
+        val uid = drive.ifBlank { response.text("user_id") }.ifBlank { response.text("userId") }
+            .ifBlank { userIdHint }
         if (uid.isBlank()) throw UserProblem("阿里云盘没有返回个人空间，请在客户端确认账号")
         val nickname = response.text("nick_name").ifBlank { response.text("nickName") }
             .ifBlank { response.text("user_name") }.ifBlank { response.text("userName") }

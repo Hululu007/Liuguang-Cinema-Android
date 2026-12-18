@@ -109,8 +109,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                         color=pearl.copy(.86f),style=typography.bodyLarge,maxLines=1,overflow=TextOverflow.Ellipsis)
                     if(film.description.isNotBlank()) Text(film.description,Modifier.fillMaxWidth(.56f),
                         style=typography.bodyLarge,color=pearl.copy(.87f),maxLines=if(short) 2 else 3,overflow=TextOverflow.Ellipsis)
-                    FlowRow(Modifier.fillMaxWidth().padding(start=4.dp,top=8.dp),
-                        verticalArrangement=Arrangement.spacedBy(10.dp),horizontalArrangement=Arrangement.spacedBy(13.dp)) {
+                    FlowRow(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
+                        verticalArrangement=Arrangement.spacedBy(12.dp),horizontalArrangement=Arrangement.spacedBy(14.dp)) {
                         when {
                             state.loading -> CircularProgressIndicator(Modifier.size(46.dp),color=pearl)
                             state.error.isNotEmpty() -> TvCommand("重试",Icons.Outlined.Refresh,primary=true) { model.open(film) }
@@ -163,9 +163,9 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                 val target=86.dp * density.fontScale.coerceIn(1f,1.6f)
                 val count=((available+13.dp)/(target+13.dp)).toInt().coerceIn(2,14)
                 val cell=with(density) { ((available.roundToPx()-(count-1)*13.dp.roundToPx())/count).toDp() }
-                TvCellRow(7.dp) {
+                TvCellRow(12.dp) {
                     LazyRow(Modifier.fillMaxWidth().testTag("tv-episodes"),state=row,
-                        horizontalArrangement=Arrangement.spacedBy(13.dp),contentPadding=PaddingValues(7.dp)) {
+                        horizontalArrangement=Arrangement.spacedBy(13.dp),contentPadding=PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
                         itemsIndexed(line.episodes) { i,episode ->
                             val progress = remember(revision,episode.name) { model.store.resume(film,episode.name) }
                             var hot by remember { mutableStateOf(false) }

@@ -64,7 +64,7 @@ object NotificationChannels {
                 description = "应用与组件更新提示"
             })
             manager.createNotificationChannel(NotificationChannel(LIVE_ISLAND, "超级岛与实时状态", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "播放进度、下载进度与电脑联动实况胶囊（静默无震动）"
+                description = "离线下载、电脑联动与授权返回实况胶囊（静默无震动）"
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)

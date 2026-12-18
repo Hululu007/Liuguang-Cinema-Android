@@ -13,6 +13,9 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalDensity
@@ -220,12 +223,32 @@ import kotlinx.coroutines.flow.drop
         }
         val header by animateFloatAsState(if (scrolled) 1f else 0f,
             tween(if (reduce) 0 else 150,easing=glide),label="我的标题栏")
-        FollowHeader(model,Screen.Mine,header > .62f)
-        if (header > 0f) Row(Modifier.fillMaxWidth().graphicsLayer { alpha = header }
-            .background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
-            .padding(start = 18.dp,end = 8.dp).heightIn(min = 56.dp),verticalAlignment = Alignment.CenterVertically) {
-            Text("我的放映室",Modifier.weight(1f),style = typography.titleLarge,color = palette.onSurface)
-            LensButton(Icons.Outlined.Search,"查找设置",onCanvas=true) { search = true }
+        val sky = LocalDaylight.current
+        val surface = sky.unifiedHeaderSurface
+        val divider = palette.outlineVariant
+        val solid = header >= .45f
+        FollowHeader(model,Screen.Mine,solid)
+        if (header > 0f) {
+            Box(Modifier.fillMaxWidth().drawBehind {
+                if (solid) {
+                    drawRect(surface)
+                    val depth = 10.dp.toPx()
+                    drawRect(Brush.verticalGradient(listOf(surface.copy(alpha = .78f), surface.copy(alpha = 0f))),
+                        topLeft = Offset(0f, size.height), size = Size(size.width, depth))
+                    drawRect(divider.copy(alpha = .48f),
+                        topLeft = Offset(0f, size.height - .5.dp.toPx()), size = Size(size.width, .5.dp.toPx()))
+                } else {
+                    drawRect(Brush.verticalGradient(listOf(ink.copy(alpha = .55f * header), Color.Transparent)))
+                }
+            }) {
+                Row(Modifier.fillMaxWidth().graphicsLayer { alpha = if (solid) 1f else header }
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                    .padding(start = 18.dp,end = 8.dp).heightIn(min = 56.dp),verticalAlignment = Alignment.CenterVertically) {
+                    Text("我的放映室",Modifier.weight(1f),style = typography.titleLarge,
+                        color = if (solid) palette.onSurface else pearl)
+                    LensButton(Icons.Outlined.Search,"查找设置",onCanvas = solid) { search = true }
+                }
+            }
         }
     }
     if (search) CinemaSheet("查找设置",{ search = false; query = "" }) {

@@ -140,8 +140,8 @@ private val destinations = listOf(
         navigation > 28.dp || layout.small -> 8.dp
         else -> 12.dp
     }
-    val bg = palette.background
     val sunlight = LocalDaylight.current
+    val bg = sunlight.canvasBottom
     val lens = if (light) Color.White else if (sunlight.summer) Color(0xff253f62) else Color(0xff3c454f)
     val active = sunlight.mark
     val service by PlaybackService.instance.collectAsState()
@@ -168,8 +168,8 @@ private val destinations = listOf(
     Box(Modifier.fillMaxWidth().then(if(pad) Modifier else Modifier
         .drawWithCache {
             val bottom = (size.height - edge.getBottom(this)).coerceAtLeast(1f)
-            val fade = Brush.verticalGradient(0f to bg.copy(0f),.44f to bg.copy(.68f),
-                .85f to bg.copy(.96f),1f to bg,endY = bottom)
+            val fade = Brush.verticalGradient(0f to bg.copy(0f),.40f to bg.copy(.36f),
+                .76f to bg.copy(.72f),1f to bg.copy(.90f),endY = bottom)
             onDrawBehind { drawRect(fade) }
         }.windowInsetsPadding(edge))
         .padding(start = inset,end = inset,bottom = base,top = 8.dp)) {

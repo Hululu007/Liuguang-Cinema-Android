@@ -191,6 +191,7 @@ import org.json.JSONArray
             true
         } else false
     }) {
+        Column(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)) {
         Row(Modifier.fillMaxWidth().padding(start = if (layout.rail) 12.dp else 2.dp,
             end = if (layout.rail) 16.dp else 4.dp, top = 6.dp,bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -225,10 +226,11 @@ import org.json.JSONArray
                 Text("搜索",style = typography.titleSmall,fontWeight = FontWeight.Bold)
             }
         }
-        if (!split && scopes.isNotEmpty()) Box(Modifier.padding(horizontal = margin)) {
+        if (!split && scopes.isNotEmpty()) Box(Modifier.padding(horizontal = margin, vertical = 2.dp)) {
             Tags(listOf("全部站点") + scopes.map { it.name }, scopes.indexOfFirst { it.hash == model.searchScope }+1) {
                 selectScope(scopes.getOrNull(it-1)?.hash.orEmpty())
             }
+        }
         }
         if (state.loading && !input) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp),color = LocalDaylight.current.indicator)
         val space = usable - margin*2 - side - if(split) margin else 0.dp

@@ -43,7 +43,7 @@ import kotlinx.coroutines.launch
             number -> KeyboardOptions(keyboardType = KeyboardType.Number)
             else -> KeyboardOptions.Default
         },
-        trailingIcon = if (paste && value.isEmpty()) ({ PasteButton(limit,edit) }) else if (!secret) null else ({ Tool(if (show) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
+        trailingIcon = if (!secret) null else ({ Tool(if (show) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility,
             if (show) "隐藏" else "显示") { show = !show } }), shape = controlRadius)
 }
 
@@ -65,7 +65,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                     val s = .95f + .05f * v
                     scaleX = s; scaleY = s
                 }
-                .clip(largeRadius).glass(largeRadius,Optic.Standard,palette.surface.copy(.985f)).padding(18.dp),
+                .clip(largeRadius).glass(largeRadius,Optic.Standard,LocalDaylight.current.unifiedHeaderSurface.copy(.96f)).padding(18.dp),
                 verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text(title,Modifier.weight(1f),style=typography.titleLarge,fontWeight=FontWeight.Bold)
@@ -96,7 +96,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
         contentWindowInsets = { WindowInsets(0) },
         scrimColor = Color(0x8206111b)) {
-        Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,palette.surface.copy(.985f))
+        Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,LocalDaylight.current.unifiedHeaderSurface.copy(.96f))
             .windowInsetsPadding(WindowInsets.safeDrawing.union(phoneBottom)
                 .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
             .imePadding().padding(horizontal = 18.dp).padding(bottom = 18.dp),
@@ -133,7 +133,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
             },
             shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface
         ) {
-            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = palette.surface.copy(.97f)).verticalScroll(rememberScrollState()).padding(18.dp),
+            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = LocalDaylight.current.unifiedHeaderSurface.copy(.96f)).verticalScroll(rememberScrollState()).padding(18.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), style = typography.titleLarge)

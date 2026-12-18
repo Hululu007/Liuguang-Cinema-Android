@@ -34,17 +34,33 @@ import java.util.concurrent.TimeUnit
 
 /** Media requests can cross CDNs. Account credentials must never cross origins. */
 object MediaNetwork {
-    private val base = OkHttpClient.Builder().followSslRedirects(false)
-        .connectTimeout(10, TimeUnit.SECONDS).readTimeout(20, TimeUnit.SECONDS).build()
+    private val base = OkHttpClient.Builder().dns(Net.fastDns)
+        .followRedirects(true).followSslRedirects(true).retryOnConnectionFailure(true)
+        .connectTimeout(12, TimeUnit.SECONDS).readTimeout(30, TimeUnit.SECONDS).build()
     private val crossOriginStrip = setOf("authorization", "cookie", "x-emby-token")
+    private val cloudFamilies = listOf(
+        setOf("quark.cn"),
+        setOf("uc.cn"),
+        setOf("baidu.com", "baidupcs.com"),
+        setOf("alipan.com", "aliyundrive.com", "aliyundrive.net", "aliyuncs.com"),
+        setOf("bilibili.com", "bilivideo.com", "bilivideo.cn")
+    )
+
+    internal fun isSameCloudOrOrigin(origin: okhttp3.HttpUrl, target: okhttp3.HttpUrl): Boolean {
+        if (target.host == origin.host && target.port == origin.port && target.scheme == origin.scheme) return true
+        val o = origin.host.lowercase()
+        val t = target.host.lowercase()
+        return cloudFamilies.any { domains ->
+            domains.any { o == it || o.endsWith(".$it") } && domains.any { t == it || t.endsWith(".$it") }
+        }
+    }
 
     internal fun headerAllowed(name: String, sameOrigin: Boolean): Boolean =
         sameOrigin || name.lowercase() !in crossOriginStrip
 
     internal fun scopedHeaders(origin: okhttp3.HttpUrl?, target: okhttp3.HttpUrl,
                                headers: Map<String, String>): Map<String, String> {
-        val same = origin != null && target.host == origin.host &&
-            target.port == origin.port && target.scheme == origin.scheme
+        val same = origin != null && isSameCloudOrOrigin(origin, target)
         return headers.filterKeys { headerAllowed(it, same) }
     }
 
@@ -113,7 +129,7 @@ object MediaNetwork {
         }
         val client = if (headers.isEmpty()) transport else transport.newBuilder().addNetworkInterceptor { chain ->
             val req = chain.request()
-            val same = req.url.host == origin?.host && req.url.port == origin.port && req.url.scheme == origin.scheme
+            val same = origin != null && isSameCloudOrOrigin(origin, req.url)
             val out = req.newBuilder()
             for ((key,value) in headers) {
                 if (headerAllowed(key, same)) out.header(key, value) else out.removeHeader(key)

@@ -166,6 +166,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     internal var returnShare: String? = null
     internal var driveLookup by mutableStateOf<Pair<String,String>?>(null)
     var promptStream by mutableStateOf(false)
+    var promptTvPush by mutableStateOf(false)
     private var listing: Job? = null
     private class InterruptedPage(val site: Site, val revision: Long, val failed: PageState)
     private var interruptedPage by mutableStateOf<InterruptedPage?>(null)
@@ -745,7 +746,8 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             play(Playback(if (film.lines.isEmpty()) film.copy(lines = listOf(Line("原画", listOf(Episode(film.name, film.id))))) else film,
                 subtitle = film.sidecar,
                 start = store.resume(film).let { if (it.finished || !store.flag("resume",true)) 0 else it.position },
-                audio = film.id.substringBefore('?').substringAfterLast('.').lowercase() in listOf("mp3","flac","aac","wav","ogg","m4a") || film.remark == "音乐"))
+                audio = film.id.substringBefore('?').substringAfterLast('.').lowercase() in
+                    setOf("mp3","flac","aac","wav","ogg","opus","m4a","ape","wma","alac","dsf","dff","mka") || film.remark == "音乐"))
             return
         }
         val site = catalog.find(film.site)
@@ -945,19 +947,47 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         resolving = work {
             val value = input()
             currentCoroutineContext().ensureActive()
-            if (CloudShare.parse(value.episode.url) != null && !value.live && value.cacheId.isEmpty()) {
-                if (accept()) shareInput = value.episode.url
+            val rawUrl = value.episode.url
+            if (CloudShare.parse(rawUrl) != null && !value.live && value.cacheId.isEmpty()) {
+                if (accept()) shareInput = rawUrl
+                return@work
+            }
+            if (cn.liuguang.cinema.player.MagnetStream.isMagnet(rawUrl) && !value.live && value.cacheId.isEmpty()) {
+                message = "正在解析磁力节点，请稍候…"
+                val opened = cn.liuguang.cinema.player.MagnetStream.open(
+                    getApplication(), rawUrl, value.film.name, value.film.picture
+                )
+                currentCoroutineContext().ensureActive()
+                if (!accept()) return@work
+                resolving = null
+                if (showPlayer(opened)) onReady(opened)
                 return@work
             }
             val request = when {
-                value.film.site == "bili" && value.episode.url.startsWith("bili:") -> BiliClient.resolve(store,value)
+                value.film.site == "bili" && rawUrl.startsWith("bili:") -> BiliClient.resolve(store,value)
                 else -> catalog.preparePlayback(value)
             }
             currentCoroutineContext().ensureActive()
             if (!accept()) return@work
+            val resolvedUrl = request.episode.url
+            if (CloudShare.parse(resolvedUrl) != null) {
+                resolving = null
+                shareInput = resolvedUrl
+                return@work
+            }
+            if (cn.liuguang.cinema.player.MagnetStream.isMagnet(resolvedUrl)) {
+                message = "正在解析站点磁力资源，请稍候…"
+                val opened = cn.liuguang.cinema.player.MagnetStream.open(
+                    getApplication(), resolvedUrl, request.film.name, request.film.picture
+                )
+                currentCoroutineContext().ensureActive()
+                if (!accept()) return@work
+                resolving = null
+                if (showPlayer(opened)) onReady(opened)
+                return@work
+            }
             resolving = null
-            if (CloudShare.parse(request.episode.url) != null) shareInput = request.episode.url
-            else if (showPlayer(request)) onReady(request)
+            if (showPlayer(request)) onReady(request)
         }
     }
     internal fun presentCast(request: Playback, continuation: Boolean) {
@@ -975,7 +1005,9 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     private fun showPlayer(request: Playback): Boolean {
         val address = request.episode.url
         val magnet = request.film.site == "ephemeral:magnet" && address.startsWith("lgstream://media/")
-        if (!magnet && !address.web() && !address.startsWith("content://") && !address.startsWith("rtsp://") && !address.startsWith("file://")) {
+        val protocolOk = address.web() || address.startsWith("content://") || address.startsWith("file://") ||
+            address.startsWith("rtsp://", true) || address.startsWith("rtmp://", true) || address.startsWith("rtmps://", true)
+        if (!magnet && !protocolOk) {
             message = "本站未给出可直接播放的媒体，请换源或切换线路"
             return false
         }

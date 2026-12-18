@@ -164,7 +164,7 @@ fun SystemAdapt(model: CinemaModel) {
                     model,
                     FocusIslandNotifier.PREF_KEY,
                     "启用超级岛 / 实时进度胶囊",
-                    "播放视频/音乐、离线下载、电脑深度联动、跨端投屏及客户端授权完成时，在状态栏超级岛与通知栏展示实时进度及快捷按钮",
+                    "离线下载、电脑深度联动及客户端授权完成时展示状态栏实况胶囊；视频与音频播放默认交由澎湃OS / 系统原生媒体超级岛接管",
                     true
                 )
                 Text(

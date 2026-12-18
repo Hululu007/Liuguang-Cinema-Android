@@ -21,6 +21,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -39,12 +41,12 @@ import kotlinx.coroutines.*
     val site = model.selected
     val layout = LocalLayout.current
     val sky = LocalDaylight.current
-    val canvas = palette.background
     val amount = collapse.value
     // Finish the transition before the poster leaves the title. The last stop is
     // exactly the tab surface so a pinned header and the categories read as one piece.
-    val top = lerp(ink.copy(.58f),lerp(canvas,sky.rail.copy(alpha=1f),.30f),amount)
-    val floor = lerp(ink.copy(0f),canvas,amount)
+    val surface = sky.unifiedHeaderSurface
+    val top = lerp(ink.copy(.58f), surface, amount)
+    val floor = lerp(ink.copy(0f), surface, amount)
     val onCanvas = if (sky.light) top.compositeOver(ink).luminance() > .20f else amount >= .55f
     FollowHeader(model,Screen.Home,onCanvas)
     val content = if (onCanvas) palette.onSurface else pearl
@@ -187,7 +189,6 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
 @Composable internal fun CategoryStrip(labels: List<String>, selected: Int, modifier: Modifier = Modifier,onSelect: (Int) -> Unit) {
     val layout = LocalLayout.current
     val state = rememberLazyListState()
-    val fade = palette.background
     val indicator = LocalDaylight.current.indicator
     val slide = animateFloatAsState(selected.toFloat(),tween(if (layout.reduce) 0 else 230,easing = glide),label = "分类位置")
     LaunchedEffect(selected,labels) {
@@ -198,7 +199,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
             else state.animateScrollToItem(selected)
         }
     }
-    LazyRow(modifier.drawWithContent {
+    LazyRow(modifier.graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithContent {
         drawContent()
         val visible = state.layoutInfo.visibleItemsInfo
         val index = slide.value
@@ -214,8 +215,14 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                 androidx.compose.ui.geometry.Size(length,3.dp.toPx()),androidx.compose.ui.geometry.CornerRadius(2.dp.toPx()))
         }
         val width = 18.dp.toPx()
-        if (state.canScrollBackward) drawRect(Brush.horizontalGradient(listOf(fade,Color.Transparent),0f,width))
-        if (state.canScrollForward) drawRect(Brush.horizontalGradient(listOf(Color.Transparent,fade),size.width-width,size.width))
+        if (state.canScrollBackward) drawRect(
+            Brush.horizontalGradient(listOf(Color.Transparent, Color.Black), startX = 0f, endX = width),
+            topLeft = Offset.Zero, size = Size(width, size.height), blendMode = BlendMode.DstIn
+        )
+        if (state.canScrollForward) drawRect(
+            Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), startX = size.width - width, endX = size.width),
+            topLeft = Offset(size.width - width, 0f), size = Size(width, size.height), blendMode = BlendMode.DstIn
+        )
     },state,contentPadding = PaddingValues(horizontal = 8.dp)) {
         items(labels.size) { i ->
             val chosen = i == selected
@@ -307,7 +314,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val grid = @Composable {
         LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("vod-list"),state,
             contentPadding = PaddingValues(top = if (hasHero) 0.dp else navHeight, bottom = phoneDockClearance),
-            verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (site == null) {
                 full("arrival") { Arrival(model,Modifier.fillMaxWidth().height(heroHeight).testTag(if (liveOnly) "vod-live-only" else "vod-empty"),liveOnly,compactActions) }
                 full("open") { LaunchTools(model) }
@@ -419,7 +426,8 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
         if (showMenu) {
             // Keep the same tab row and its horizontal scroll position while it moves
             // from just under the feature to its pinned position below the title.
-            val surface = palette.background
+            val surface = LocalDaylight.current.unifiedHeaderSurface
+            val divider = palette.outlineVariant
             Row(Modifier.fillMaxWidth().offset {
                 val limit = navHeight.roundToPx()
                 val top = if (hasHero && state.firstVisibleItemIndex == 0)
@@ -429,11 +437,12 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                 .drawBehind {
                     val alpha = collapse.value
                     if (alpha > 0f) {
-                        drawRect(surface.copy(alpha))
-                        val depth = 9.dp.toPx()
-                        drawRect(Brush.verticalGradient(listOf(surface.copy(alpha*.86f),surface.copy(0f)),
-                            size.height,size.height+depth),androidx.compose.ui.geometry.Offset(0f,size.height),
-                            androidx.compose.ui.geometry.Size(size.width,depth))
+                        drawRect(surface.copy(alpha = alpha))
+                        val depth = 12.dp.toPx()
+                        drawRect(Brush.verticalGradient(listOf(surface.copy(alpha = alpha * .82f), surface.copy(alpha = 0f))),
+                            topLeft = Offset(0f, size.height), size = Size(size.width, depth))
+                        drawRect(divider.copy(alpha = alpha * .55f),
+                            topLeft = Offset(0f, size.height - .5.dp.toPx()), size = Size(size.width, .5.dp.toPx()))
                     }
                 },verticalAlignment = Alignment.CenterVertically) {
                 CategoryStrip(menu.map { it.name },menu.indexOfFirst { it.id == page.category },Modifier.weight(1f)) {

@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.ManageSearch
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -22,18 +23,20 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 @Composable internal fun MatchComments(state: Overlay, item: Playback) = key(item.historyKey) {
     val keyboard = LocalSoftwareKeyboardController.current
     val scope = rememberCoroutineScope()
-    val client = remember { CommentCatalog(credentials = { state.store.string(CommentCatalog.KEY) }) }
+    val client = remember {
+        CommentCatalog(
+            credentials = { state.store.string(CommentCatalog.KEY) },
+            relay = { state.store.string(CommentCatalog.RELAY_KEY) }
+        )
+    }
     val revision by state.store.revision.collectAsState()
-    val pref=remember(revision) { CommentPreference.read(state.store) }
+    val pref = remember(revision) { CommentPreference.read(state.store) }
     val selected = remember { mutableIntStateOf(if (item.film.site == "bili") 3 else 0) }
-    val preferred = remember { CommentCatalog.number(item.episode.name) }
+    val preferred = remember { CommentMatcher.episodeNumber(item) }
     val options = remember(pref) { listOf(pref.aggregate) + CommentSource.entries.map { listOf(it) } }
     val sources = options[selected.intValue]
     val bili = selected.intValue == 3
-    val original = remember {
-        item.film.name.substringAfterLast('/').substringAfterLast('\\').substringBefore('?')
-            .replace(Regex("""(?i)\.(mp4|avi|mkv|ts|mov|flv|webm)$"""),"").trim().take(80)
-    }
+    val original = remember { CommentMatcher.title(item) }
     var name by remember { mutableStateOf(original) }
     var code by remember { mutableStateOf(item.film.id.takeIf { item.film.site == "bili" }.orEmpty()) }
     val term = if (bili) code else name
@@ -83,7 +86,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             }
         }
         item {
-            Field(if (bili) "BV、av 或 ss 编号" else "搜索片名",term,limit = 80,paste = true) {
+            Field(if (bili) "BV、av 或 ss 编号" else "搜索片名",term,limit = 80) {
                 reset()
                 if (bili) code = it else name = it
             }
@@ -93,8 +96,11 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 style = typography.bodySmall,color = palette.onSurfaceVariant)
         }
         item {
+            val dandanReady = state.store.string(CommentCatalog.KEY).isNotBlank() ||
+                state.store.string(CommentCatalog.RELAY_KEY).isNotBlank() ||
+                CommentCatalog.DEFAULT_RELAY.isNotBlank()
             if (sources.isEmpty()) Text("已关闭所有聚合来源，可单独选择来源或在匹配设置里开启。")
-            else if (CommentSource.Dandan in sources && state.store.string(CommentCatalog.KEY).isBlank()) {
+            else if (CommentSource.Dandan in sources && !dandanReady) {
                 Action("设置弹弹play 凭据",Icons.Outlined.Key) {
                     state.dismissDrawer()
                     state.model.go(cn.liuguang.cinema.Screen.Caption)
@@ -185,20 +191,20 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     val store=model.store
     val revision by store.revision.collectAsState()
     val settings=remember(revision) { CommentPreference.read(store) }
-    var consent by remember { mutableStateOf(false) }
     val choices=CommentPreference.choices
     val order=settings.order.split(',')
+    val aggOrder=settings.aggregateOrder
     ChoiceRow("弹幕来源",choices.values.toList(),choices.keys.indexOf(settings.source)) {
         store.put("dm.source",choices.keys.elementAt(it))
     }
     Panel {
-        Toggle("自动匹配在线弹幕","仅对仓库点播发送片名。无痕、本地文件与投屏不自动匹配。",settings.auto) {
-            if (it) consent=true else store.put("dm.auto",false)
+        Toggle("视频播放自动载入弹幕","开启弹幕后自动按顺序匹配并载入，换集自动同步（无痕模式除外）。",settings.auto) {
+            store.put("dm.auto",it)
         }
     }
     if (settings.source==CommentPreference.AUTO) {
         Text("智能匹配顺序",style=typography.titleMedium)
-        Text("按顺序查找，跳过未配置或已停用的来源。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+        Text("当前：${CommentPreference.describe(settings.order)}（可上下调换优先级）",style=typography.bodySmall,color=palette.onSurfaceVariant)
         Panel {
             order.forEachIndexed { i, key ->
                 val label=choices.getValue(key)
@@ -220,20 +226,32 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     if (settings.source==CommentPreference.ORIGINAL) {
         Text("仅使用本集自带或手动导入的弹幕。",style=typography.bodySmall)
     } else if (playback && rematch!=null) {
-        Text("仅发送片名，不能确定年份或集号时请手动选择。",style=typography.bodySmall)
-        Action("立即匹配",Icons.Outlined.ManageSearch,true,onClick=rematch)
+        Text("调整来源或匹配顺序后自动生效，也可立即按新顺序重新匹配。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+        Action("按当前顺序重新匹配",Icons.AutoMirrored.Outlined.ManageSearch,true,onClick=rematch)
     }
-    Text("聚合弹幕源",style=typography.titleMedium)
+    Text("聚合弹幕源与顺序",style=typography.titleMedium)
+    Text("可分别开关，并上下调换各聚合源的优先顺序。",style=typography.bodySmall,color=palette.onSurfaceVariant)
     Panel {
-        for (provider in CommentPreference.providers) {
-            Toggle(provider.label,checked=provider in settings.aggregate) {
-                store.put(CommentPreference.switch(provider),it)
+        aggOrder.forEachIndexed { i, provider ->
+            val enabled = provider in settings.aggregate
+            fun moveProvider(delta: Int) {
+                val next = aggOrder.toMutableList()
+                java.util.Collections.swap(next, i, i + delta)
+                store.put(CommentPreference.AGGREGATE_ORDER_KEY, CommentPreference.encodeAggregateOrder(next))
+            }
+            Row(Modifier.fillMaxWidth().padding(start=12.dp,end=8.dp,top=2.dp,bottom=2.dp),
+                verticalAlignment=Alignment.CenterVertically,
+                horizontalArrangement=Arrangement.spacedBy(2.dp)) {
+                Text((i+1).toString(),color=if (enabled) palette.primary else palette.onSurfaceVariant,style=typography.labelLarge)
+                Text(provider.label,Modifier.weight(1f).padding(start=6.dp),
+                    color=if (enabled) palette.onSurface else palette.onSurfaceVariant,style=typography.titleMedium)
+                IconButton({ moveProvider(-1) },Modifier.focusRing(),enabled=i>0) { Icon(Icons.Outlined.KeyboardArrowUp,"上移${provider.label}") }
+                IconButton({ moveProvider(1) },Modifier.focusRing(),enabled=i<aggOrder.lastIndex) { Icon(Icons.Outlined.KeyboardArrowDown,"下移${provider.label}") }
+                Switch(enabled, { store.put(CommentPreference.switch(provider), it) })
             }
         }
     }
     if (settings.aggregate.isEmpty()) Text("聚合来源已全部关闭，智能匹配时跳过该组。",style=typography.bodySmall)
-    if (consent) Confirm("允许自动匹配弹幕？","播放仓库影片时，会将片名发送给你启用的弹幕来源。不会发送播放地址、文件路径或账号信息。可随时关闭。",
-        "允许",{ consent=false }) { consent=false; store.put("dm.auto",true) }
 }
 
 internal class CommentRequest(val key: String, val automatic: Boolean, val preferences: CommentPreference)
@@ -248,27 +266,57 @@ internal class CommentRequest(val key: String, val automatic: Boolean, val prefe
             state.cancelMatch()
             return@LaunchedEffect
         }
-        val hasAccount=state.store.string(CommentCatalog.KEY).isNotBlank()
+        val hasAccount=state.store.string(CommentCatalog.KEY).isNotBlank() ||
+            state.store.string(CommentCatalog.RELAY_KEY).isNotBlank() ||
+            CommentCatalog.DEFAULT_RELAY.isNotBlank()
         val groups=pref.groups(hasAccount)
-        val api=CommentCatalog(credentials={ state.store.string(CommentCatalog.KEY) })
+        val api=CommentCatalog(
+            credentials={ state.store.string(CommentCatalog.KEY) },
+            relay={ state.store.string(CommentCatalog.RELAY_KEY) }
+        )
         try {
             if (groups.isEmpty()) throw UserProblem(if (pref.source==CommentPreference.DANDAN)
-                "请先设置弹弹play 凭据" else "请先启用弹幕来源")
+                "请先设置弹弹play 凭据或签名中继" else "请先启用弹幕来源")
             val found=CommentMatcher.match(api,item,groups,state.commentStyle.stamp(state.pos),state.duration) {
                 if (current()) state.searchStatus="正在匹配 · $it"
             }
             ensureActive()
             if (!current()) return@LaunchedEffect
-            if (found==null) throw UserProblem("未找到确定的分集，请手动搜索")
+            if (found==null) {
+                // Desktop parity: if online matching finds no hit and the site supplied a danmaku URL, load it as fallback.
+                if (item.danmaku.web() && item.film.site != "bili") {
+                    val raw = runCatching {
+                        withContext(Dispatchers.IO) {
+                            CommentPayload.decode(Net.read(item.danmaku, limit = CommentPayload.LIMIT).bytes)
+                        }
+                    }.getOrNull().orEmpty()
+                    if (raw.isNotBlank() && current()) {
+                        val cues = withContext(Dispatchers.Default) {
+                            TimedText.comments(if (raw.trimStart().startsWith("<")) raw else RepositoryInput.normalizeJson(raw), "", "")
+                        }
+                        if (cues.isNotEmpty() && current()) {
+                            state.clearComments()
+                            state.comments = cues
+                            state.lastMatchedPref = pref
+                            state.commentStatus = "来源自带 · ${cues.size} 条"
+                            return@LaunchedEffect
+                        }
+                    }
+                }
+                state.lastMatchedPref = pref
+                throw UserProblem("未找到确定的分集，请手动搜索")
+            }
             state.clearComments()
             state.window=found.window
             state.comments=found.cues
+            state.lastMatchedPref=pref
             state.commentStatus="${found.window.match.source.label} · ${found.window.match.episode.title} · ${found.cues.size} 条"
             if (!request.automatic) state.model.alert("已匹配 ${found.window.match.source.label} 弹幕")
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
             if (current()) {
                 state.request=null
+                state.lastMatchedPref=pref
                 state.searchStatus=e.forUser()
                 if (!request.automatic) state.model.alert(state.searchStatus)
             }

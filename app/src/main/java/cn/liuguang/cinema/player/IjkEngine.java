@@ -289,10 +289,12 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
                 if (core == sender) fail("IJK " + what + "/" + extra, PlaybackException.ERROR_CODE_IO_UNSPECIFIED);
                 return true;
             });
-            String url = play.getEpisode().getUrl();
+            String url = (item.localConfiguration != null && item.localConfiguration.uri != null)
+                ? item.localConfiguration.uri.toString() : play.getEpisode().getUrl();
             String path = Uri.parse(url).getPath();
             boolean playlist = path != null && path.toLowerCase(java.util.Locale.ROOT).endsWith(".m3u8");
-            if (playlist || url.startsWith("rtsp://")) {
+            boolean liveProtocol = url.startsWith("rtsp://") || url.startsWith("rtmp://") || url.startsWith("rtmps://");
+            if (playlist || liveProtocol) {
                 if (url.startsWith("rtsp://")) mp.setOption(f,"rtsp_transport","tcp");
                 String agent = options.getAgent();
                 for (Map.Entry<String,String> row : play.getHeaders().entrySet()) {
@@ -301,7 +303,7 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
                         mp.setOption(f,"referer",row.getValue());
                 }
                 if (!agent.isEmpty()) mp.setOption(f,"user_agent",agent);
-                mp.setOption(f,"protocol_whitelist","http,https,tcp,tls,crypto,udp,rtp,rtsp,httpproxy");
+                mp.setOption(f,"protocol_whitelist","http,https,tcp,tls,crypto,udp,rtp,rtsp,rtmp,rtmps,httpproxy");
                 // Set verification even for plain HTTP: a redirect, manifest,
                 // key or media segment may independently switch to HTTPS.
                 mp.setOption(f,"tls_verify",1);

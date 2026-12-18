@@ -95,62 +95,102 @@ internal val LocalTvFocus = staticCompositionLocalOf<TvFocus?> { null }
             if(wide) Text("流光影院",color=fg,style=typography.titleLarge,fontWeight=FontWeight.Bold)
         }
         if(spacious) Spacer(Modifier.width(6.dp))
-        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusGroup(),
-            horizontalArrangement=Arrangement.spacedBy(if(spacious) 10.dp else 1.dp),verticalAlignment=Alignment.CenterVertically) {
+        Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()).focusGroup().padding(vertical = 4.dp),
+            horizontalArrangement=Arrangement.spacedBy(if(spacious) 10.dp else 4.dp),verticalAlignment=Alignment.CenterVertically) {
             for (screen in Screen.primary) {
                 val label = if (screen == Screen.Channel && layout.width < 890.dp * scale) "频道" else screen.title
                 val selected = model.root == screen
                 var over by remember { mutableStateOf(false) }
-                val fill = if(over) fg else Color.Transparent
-                val scaleTab by animateFloatAsState(if(over) 1f else .97f,tween(if(layout.reduce) 0 else 145,easing=glide),label="主导航焦点")
+                val fill = if(over) fg else if (selected) fg.copy(alpha = if (home) .12f else .08f) else Color.Transparent
+                val scaleTab by animateFloatAsState(
+                    if(over) 1.045f else 1f,
+                    if(layout.reduce) snap() else spring(dampingRatio = 0.78f, stiffness = 460f),
+                    label="主导航焦点"
+                )
                 Box(Modifier.then(if(selected) Modifier.focusRequester(focus.tab) else Modifier)
                     .tvConfirm(screen == Screen.Channel && selected,screen,{ focus.channelTools.requestFocus() },{ focus.channelMenu=true })
                     .onFocusChanged { over=it.isFocused }.focusProperties {
                         if (home && model.page.current.films.isNotEmpty() && layout.height >= 480.dp && scale <= 1.4f) down=focus.primary
                         if (model.root==Screen.Mine) down=focus.roomFirst
                         if (model.root==Screen.Channel) down=focus.channelTools
-                    }.heightIn(min=48.dp).testTag("nav-${screen.name}").semantics {
+                    }.zIndex(if (over) 2f else 0f).heightIn(min=48.dp).testTag("nav-${screen.name}").semantics {
                         this.selected = selected
                         if (label != screen.title) contentDescription = screen.title
                     }
-                    .graphicsLayer { scaleX=scaleTab; scaleY=scaleTab }.clip(glassPill).background(fill).clickable(role=Role.Tab) { model.go(screen) }
-                    .padding(horizontal=if(spacious) 18.dp else if (wide) 12.dp else 9.dp),contentAlignment=Alignment.Center) {
-                    Text(label,Modifier.then(if(label != screen.title) Modifier.clearAndSetSemantics {} else Modifier),color=if(over) { if(home) ink else palette.surface } else if(selected) fg else fg.copy(.75f),
+                    .graphicsLayer { scaleX=scaleTab; scaleY=scaleTab }
+                    .then(if (over) Modifier.border(3.dp, accent.copy(.65f), glassPill) else Modifier)
+                    .clip(glassPill).background(fill)
+                    .then(if (over) Modifier.border(1.5.dp, if (home) pearl else palette.surface, glassPill) else Modifier)
+                    .clickable(role=Role.Tab) { model.go(screen) }
+                    .padding(horizontal=if(spacious) 18.dp else if (wide) 13.dp else 10.dp),contentAlignment=Alignment.Center) {
+                    Text(label,Modifier.then(if(label != screen.title) Modifier.clearAndSetSemantics {} else Modifier),
+                        color=if(over) { if(home) ink else palette.surface } else if(selected) fg else fg.copy(.75f),
+                        fontWeight = if (over || selected) FontWeight.SemiBold else FontWeight.Normal,
                         style=if(wide) typography.titleLarge else typography.titleMedium,maxLines=1)
-                    if(selected && !over) Box(Modifier.align(Alignment.BottomCenter).width(25.dp).height(3.dp).background(accent,glassPill))
+                    if(selected && !over) Box(Modifier.align(Alignment.BottomCenter).padding(bottom = 4.dp).width(24.dp).height(3.dp).background(accent,glassPill))
                 }
             }
         }
         if (home) {
             val site = model.selected
             if (site!=null) TvSourceButton(model,site,layout.width >= 755.dp && scale <= 1.35f)
+            TvIcon(Icons.Outlined.QrCode2,"扫码推送") { model.promptTvPush = true }
             TvIcon(Icons.Outlined.Search,"搜索") { model.go(Screen.Search) }
             TvIcon(Icons.Outlined.Tune,"片源管理") { model.go(Screen.Sources) }
+        } else {
+            TvIcon(Icons.Outlined.QrCode2,"扫码推送", tint = fg, focusBg = fg, focusFg = palette.surface) { model.promptTvPush = true }
         }
         if(spacious || wide && (!home || model.selected == null) || !home && layout.width >= 720.dp) TvClock(Modifier.padding(start=8.dp),fg)
     }
 }
 
-@Composable internal fun TvIcon(icon: ImageVector, title:String, modifier: Modifier = Modifier, action:()->Unit) {
+@Composable internal fun TvIcon(
+    icon: ImageVector,
+    title: String,
+    modifier: Modifier = Modifier,
+    tint: Color = pearl,
+    focusBg: Color = pearl,
+    focusFg: Color = ink,
+    action: () -> Unit
+) {
+    val layout = LocalLayout.current
+    val accent = LocalDaylight.current.lightTrack
     var over by remember { mutableStateOf(false) }
-    Box(modifier.size(48.dp).onFocusChanged { over=it.isFocused }.clip(CircleShape)
-        .background(if(over) pearl else Color.Transparent).clickable(role=Role.Button,onClick=action),
-        contentAlignment=Alignment.Center) {
-        Icon(icon,title,Modifier.size(26.dp),tint=if(over) ink else pearl)
+    val grow by animateFloatAsState(
+        if (over) 1.09f else 1f,
+        if (layout.reduce) snap() else spring(dampingRatio = 0.78f, stiffness = 460f),
+        label = "图标焦点"
+    )
+    Box(modifier.size(48.dp).zIndex(if (over) 2f else 0f).onFocusChanged { over = it.isFocused }
+        .graphicsLayer { scaleX = grow; scaleY = grow }
+        .then(if (over) Modifier.border(3.dp, accent.copy(.75f), CircleShape) else Modifier)
+        .clip(CircleShape)
+        .background(if (over) focusBg else Color.Transparent)
+        .clickable(role = Role.Button, onClick = action),
+        contentAlignment = Alignment.Center) {
+        Icon(icon, title, Modifier.size(25.dp), tint = if (over) focusFg else tint)
     }
 }
 
 @Composable internal fun TvCommand(text:String, icon:ImageVector, modifier:Modifier=Modifier, primary:Boolean=false,
                                    action:()->Unit) {
     val day = LocalDaylight.current
+    val layout = LocalLayout.current
     var over by remember { mutableStateOf(false) }
-    val active = if(over) pearl else if(primary) day.choice else Color(0x7a303844)
+    val active = if(over) pearl else if(primary) day.choice else Color(0x88242C38)
     val foreground = if(over) ink else if(primary) day.onChoice else pearl
-    val grow by animateFloatAsState(if(over) 1.045f else 1f,tween(if(LocalLayout.current.reduce) 0 else 140,easing=glide),label="操作焦点")
-    Row(modifier.heightIn(min=48.dp).onFocusChanged { over=it.isFocused }.graphicsLayer { scaleX=grow; scaleY=grow }
-        .clip(glassPill).background(active).border(if(over) 2.dp else 1.dp,pearl.copy(if(over) .98f else .2f),glassPill)
-        .clickable(role=Role.Button,onClick=action).padding(horizontal=20.dp,vertical=9.dp),
-        horizontalArrangement=Arrangement.spacedBy(7.dp),verticalAlignment=Alignment.CenterVertically) {
+    val grow by animateFloatAsState(
+        if(over) 1.055f else 1f,
+        if(layout.reduce) snap() else spring(dampingRatio = 0.78f, stiffness = 460f),
+        label="操作焦点"
+    )
+    Row(modifier.heightIn(min=48.dp).zIndex(if (over) 2f else 0f).onFocusChanged { over=it.isFocused }
+        .graphicsLayer { scaleX=grow; scaleY=grow }
+        .then(if (over) Modifier.border(3.5.dp, day.lightTrack.copy(.82f), glassPill) else Modifier)
+        .clip(glassPill).background(active)
+        .border(if(over) 2.dp else 1.dp, if (over) pearl else pearl.copy(.24f), glassPill)
+        .clickable(role=Role.Button,onClick=action).padding(horizontal=22.dp,vertical=10.dp),
+        horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
         Icon(icon,null,Modifier.size(24.dp),tint=foreground)
         Text(text,style=typography.titleMedium,color=foreground,fontWeight=FontWeight.Bold,maxLines=1,
             overflow=TextOverflow.Ellipsis)

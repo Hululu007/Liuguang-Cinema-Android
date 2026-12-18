@@ -479,7 +479,7 @@ class Step3AlignmentTest {
         assertEquals("passport.alipan.com", calls.first().toHttpUrl().host)
         assertEquals("passport.aliyundrive.com", calls[1].toHttpUrl().host)
         val account = (session.poll() as LoginStep.Drive).account
-        assertEquals("uid-token", account.userId)
+        assertEquals("drive-1", account.userId)
         assertEquals("阿里昵称", account.name)
         assertEquals("ali-access", account.secret)
         assertEquals("ali-refresh", account.refreshToken)
@@ -502,7 +502,7 @@ class Step3AlignmentTest {
         val preferredAccount = (preferred.poll() as LoginStep.Drive).account
         assertEquals("passport.alipan.com", direct.first().toHttpUrl().host)
         assertTrue(direct.none { it.contains("passport.aliyundrive.com") })
-        assertEquals("uid-from-pds", preferredAccount.userId)
+        assertEquals("drive-default", preferredAccount.userId)
         assertEquals("阿里昵称", preferredAccount.name)
     }
 

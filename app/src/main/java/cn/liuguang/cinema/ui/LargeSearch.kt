@@ -36,19 +36,21 @@ import cn.liuguang.cinema.data.*
             Text("搜索范围",Modifier.weight(1f),style=typography.titleMedium,fontWeight=FontWeight.Bold)
             Text(sites.size.toString(),style=typography.bodyMedium,color=palette.onSurfaceVariant)
         }
-        LazyColumn(Modifier.weight(1f).focusGroup(),state,contentPadding=PaddingValues(5.dp),verticalArrangement=Arrangement.spacedBy(6.dp)) {
+        LazyColumn(Modifier.weight(1f).focusGroup(),state,contentPadding=PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(7.dp)) {
             items(sites.size+1,key={ sites.getOrNull(it-1)?.hash ?: "all" }) { index ->
                 val site = sites.getOrNull(index-1)
                 val chosen = index==selectedIndex
-                val fill = if(chosen) palette.primaryContainer else Color.Transparent
                 Row(Modifier.focusProperties(direction).then(if(chosen) Modifier.focusRequester(anchor) else Modifier)
                     .fillMaxWidth().heightIn(min=50.dp).testTag("search-site-$index")
-                    .focusRing(controlRadius).clip(controlRadius).background(fill)
+                    .focusRing(controlRadius).clip(controlRadius)
+                    .then(if (chosen) Modifier.selectedPill(controlRadius) else Modifier)
                     .semantics { selected=chosen }
                     .clickable(role=Role.RadioButton) { choose(site?.hash.orEmpty()) }.padding(10.dp),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                     if(chosen) Icon(Icons.Outlined.Check,null,Modifier.size(19.dp),tint=palette.secondary)
-                    Text(site?.name ?: "全部站点",Modifier.weight(1f),style=typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
+                    Text(site?.name ?: "全部站点",Modifier.weight(1f),style=typography.titleSmall,
+                        fontWeight=if (chosen) FontWeight.SemiBold else FontWeight.Normal,
+                        maxLines=2,overflow=TextOverflow.Ellipsis)
                 }
             }
         }

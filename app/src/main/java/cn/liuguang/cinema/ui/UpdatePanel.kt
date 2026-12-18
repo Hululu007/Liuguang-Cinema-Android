@@ -60,6 +60,7 @@ private fun amount(bytes: Long) = when {
     if (active==UpdateStage.Check) LinearProgressIndicator(Modifier.fillMaxWidth())
     if (offer==null && state.message.isNotBlank()) Text(state.message)
     if (offer!=null) Panel {
+        Column(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         val size = note?.total?.takeIf { it>0 } ?: offer.size
         Text("流光影院 ${offer.version.name}"+if (size>0) " · ${amount(size)}" else "",
             style=typography.titleMedium)
@@ -105,6 +106,7 @@ private fun amount(bytes: Long) = when {
                         primary=paused && state.direct) { updates.download(true) }
                 }
             }
+        }
         }
     }
     if (state.dnsProblem) PublicDnsPreference(model)

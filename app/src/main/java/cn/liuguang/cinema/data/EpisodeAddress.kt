@@ -3,6 +3,7 @@ package cn.liuguang.cinema.data
 import cn.liuguang.cinema.catalog.WebSniffer
 import cn.liuguang.cinema.catalog.XbpqEngine
 import cn.liuguang.cinema.catalog.requiresDirectory
+import cn.liuguang.cinema.player.MagnetStream
 import kotlinx.coroutines.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
@@ -72,10 +73,15 @@ internal object EpisodeAddress {
     private fun flag(row: JSONObject, name: String): Boolean =
         row.text(name).lowercase() !in setOf("", "0", "false", "null")
 
+    private fun isDirectStreamProtocol(url: String): Boolean =
+        url.startsWith("rtsp://", true) || url.startsWith("rtmp://", true) ||
+            url.startsWith("rtmps://", true) || MagnetStream.isMagnet(url)
+
     internal fun extract(site: Site, request: Playback, from: String, text: String): Extracted {
         val value = text.trim()
         val doc = when {
-            value.web() || value.startsWith("proxy://", true) || value.startsWith("push://", true) -> JSONObject().put("url",value)
+            value.web() || isDirectStreamProtocol(value) || value.startsWith("proxy://", true) || value.startsWith("push://", true) ->
+                JSONObject().put("url", value)
             value.startsWith("{") -> JSONObject(RepositoryInput.normalizeJson(value))
             value.startsWith("[") -> JSONObject().put("urls", JSONArray(RepositoryInput.normalizeJson(value)))
             else -> throw UserProblem("线路未返回直连媒体，可尝试其他线路")
@@ -89,7 +95,8 @@ internal object EpisodeAddress {
         fun normalize(raw: String): String? {
             val trimmed = raw.trim()
             if (trimmed.length !in 1..16384 || trimmed.any(Char::isISOControl)) return null
-            if (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true)) return trimmed
+            if (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true) || isDirectStreamProtocol(trimmed))
+                return trimmed
             val url = if (trimmed.startsWith("/") || trimmed.startsWith("./") || trimmed.startsWith("../")) absolute(from,trimmed) else trimmed
             if (!url.web() || url.length > 16384) return null
             if (restricted && !Net.isPublicEndpoint(url)) return null
@@ -113,8 +120,9 @@ internal object EpisodeAddress {
             val name = row.text("name").ifBlank { row.text("title") }.ifBlank { row.text("quality") }
             add(name, row.text("url").ifBlank { row.text("play_url") }, allowParseRow)
         }
-        fun labelOrAddress(value: String) = value.web() || value.startsWith("proxy://", true) ||
-            value.startsWith("push://", true) || value.startsWith("/") || value.startsWith("./") || value.startsWith("../")
+        fun labelOrAddress(value: String) = value.web() || isDirectStreamProtocol(value) ||
+            value.startsWith("proxy://", true) || value.startsWith("push://", true) ||
+            value.startsWith("/") || value.startsWith("./") || value.startsWith("../")
         val media = listOf("url","play_url","urls","playUrl").firstNotNullOfOrNull { key ->
             data.opt(key)?.takeUnless { it == JSONObject.NULL || it is String && it.isBlank() }
         } ?: doc.opt("url")?.takeUnless { it == JSONObject.NULL || it is String && it.isBlank() }
@@ -348,19 +356,21 @@ internal suspend fun Catalog.preparePlayback(request: Playback): Playback {
                     }
                 } else if (parsed.choices.isNotEmpty()) {
                     val first = parsed.choices.first().url
-                    if (CloudShare.parse(first) != null) {
+                    if (CloudShare.parse(first) != null || MagnetStream.isMagnet(first)) {
                         return request.copy(stream = first, resolvedIndex = request.index, publicOnly = publicOnly)
                     }
                     val finalUrl = mapProxy(first, site)
-                    if (finalUrl.web() || finalUrl.startsWith("rtsp://")) {
-                        if (!permitted(finalUrl)) throw UserProblem("此站点没有返回公开媒体地址")
+                    if (finalUrl.web() || finalUrl.startsWith("rtsp://", true) ||
+                        finalUrl.startsWith("rtmp://", true) || finalUrl.startsWith("rtmps://", true)) {
+                        if (finalUrl.web() && !permitted(finalUrl)) throw UserProblem("此站点没有返回公开媒体地址")
                         return playbackWith(request, site, first, baseHeaders, parsed.choices,
                             parsed.danmaku, parsed.subtitle, publicOnly)
                     }
                 }
             }
         }
-        if (CloudShare.parse(id) != null) {
+        if (CloudShare.parse(id) != null || MagnetStream.isMagnet(id) ||
+            id.startsWith("rtsp://", true) || id.startsWith("rtmp://", true) || id.startsWith("rtmps://", true)) {
             return request.copy(stream = id, resolvedIndex = request.index, publicOnly = publicOnly)
         }
         if (id.web()) {
@@ -381,6 +391,10 @@ internal suspend fun Catalog.preparePlayback(request: Playback): Playback {
     }
 
     if (!EpisodeAddress.needsLookup(site, id)) {
+        if (MagnetStream.isMagnet(id) || id.startsWith("rtsp://", true) ||
+            id.startsWith("rtmp://", true) || id.startsWith("rtmps://", true)) {
+            return request.copy(stream = id, resolvedIndex = request.index, headers = site.headers, publicOnly = publicOnly)
+        }
         if (id.startsWith("proxy://", true)) {
             val mapped = mapProxy(id, site)
             if (mapped.web()) return request.copy(stream = mapped, resolvedIndex = request.index, headers = site.headers, publicOnly = publicOnly)
@@ -407,8 +421,11 @@ internal suspend fun Catalog.preparePlayback(request: Playback): Playback {
         }
         if (parsed.choices.isEmpty()) throw UserProblem("线路未给出可用的网络媒体地址")
         val first = parsed.choices.first().url
+        if (CloudShare.parse(first) != null || MagnetStream.isMagnet(first)) {
+            return@withContext request.copy(stream = first, resolvedIndex = request.index, publicOnly = publicOnly)
+        }
         val finalUrl = mapProxy(first, site)
-        if (!permitted(finalUrl)) throw UserProblem("此站点没有返回公开媒体地址")
+        if (finalUrl.web() && !permitted(finalUrl)) throw UserProblem("此站点没有返回公开媒体地址")
         playbackWith(request, site, first, baseHeaders, parsed.choices, parsed.danmaku, parsed.subtitle, publicOnly)
     }
     currentCoroutineContext().ensureActive()

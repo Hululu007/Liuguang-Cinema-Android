@@ -99,11 +99,12 @@ import kotlinx.coroutines.delay
         verticalArrangement=Arrangement.spacedBy(16.dp,Alignment.CenterVertically)) {
         Text(if(live) "已导入直播源" else "你的私人影院",style=typography.displayMedium,
             fontWeight=FontWeight.Bold,color=pearl)
-        Text(if(live) "打开直播看节目，也可以另加点播片源" else "用遥控器添加仓库，或从已配对的电脑同步。",
+        Text(if(live) "打开直播看节目，也可以另加点播片源" else "用手机扫码即可秒推仓库与影片链接，也可以手动添加或连接电脑同步。",
             style=typography.titleMedium,color=pearl.copy(.88f))
-        FlowRow(horizontalArrangement=Arrangement.spacedBy(14.dp),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+        FlowRow(Modifier.padding(6.dp),horizontalArrangement=Arrangement.spacedBy(14.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
             if(live) TvCommand("前往直播",Icons.Outlined.LiveTv,primary=true) { model.go(Screen.Live) }
-            TvCommand(if(live) "添加点播" else "导入片源",Icons.Outlined.Add,primary=!live) { model.go(Screen.Sources) }
+            TvCommand("扫码推送",Icons.Outlined.QrCode2,primary=!live) { model.promptTvPush = true }
+            TvCommand(if(live) "添加点播" else "导入片源",Icons.Outlined.Add) { model.go(Screen.Sources) }
             TvCommand("连接电脑",Icons.Outlined.Computer) { model.go(Screen.Link) }
             TvCommand("本地播放",Icons.Outlined.FolderOpen) { model.go(Screen.Local) }
         }

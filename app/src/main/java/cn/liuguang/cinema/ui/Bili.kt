@@ -10,6 +10,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ArrowForward
 import androidx.compose.material.icons.automirrored.outlined.Logout
@@ -21,6 +24,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -28,6 +32,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
@@ -144,7 +149,7 @@ internal object BiliPreferences {
     }
     val light = LocalDaylight.current
     val biliAccent = Color(0xfffb7299)
-    val biliTint = if (LocalGlass.current.light) Color(0xffffeff4) else Color(0xff231420)
+    val glassLight = LocalGlass.current.light
     Column(Modifier.fillMaxSize()) {
         Head("哔哩哔哩", { model.back() }) {
             Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
@@ -163,8 +168,9 @@ internal object BiliPreferences {
             // Flagship account summary banner matching Cloud Drive redesign
             Box(
                 Modifier.fillMaxWidth().clip(largeRadius)
-                    .glass(largeRadius, Optic.Card, biliTint.copy(alpha = 0.86f))
-                    .background(Brush.horizontalGradient(listOf(biliAccent.copy(alpha = 0.14f), Color.Transparent)))
+                    .glass(largeRadius, Optic.Card)
+                    .background(Brush.horizontalGradient(listOf(
+                        biliAccent.copy(alpha = if (glassLight) 0.13f else 0.20f), Color.Transparent)))
                     .padding(horizontal = 14.dp, vertical = 12.dp)
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
@@ -253,9 +259,23 @@ internal object BiliPreferences {
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Icon(Icons.Outlined.Search, null, Modifier.size(19.dp), tint = palette.onSurfaceVariant)
-                    Box(Modifier.weight(1f)) {
-                        Field("在收藏夹中搜索视频", input, limit = 128) { input = it }
-                    }
+                    BasicTextField(
+                        value = input,
+                        onValueChange = { input = it.take(128) },
+                        modifier = Modifier.weight(1f).heightIn(min = 48.dp),
+                        textStyle = typography.bodyLarge.copy(color = palette.onSurface),
+                        singleLine = true,
+                        cursorBrush = SolidColor(palette.secondary),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search, autoCorrectEnabled = false),
+                        keyboardActions = KeyboardActions(onSearch = { term = input.trim(); reset() }),
+                        decorationBox = { inner ->
+                            Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) {
+                                if (input.isEmpty()) Text("在收藏夹中搜索视频", style = typography.bodyMedium,
+                                    color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                inner()
+                            }
+                        }
+                    )
                     if (input.isNotEmpty() || term.isNotEmpty()) {
                         Tool(Icons.Outlined.Close, "清空搜索") { input = ""; term = ""; reset() }
                     }

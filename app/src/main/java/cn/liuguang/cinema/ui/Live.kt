@@ -15,6 +15,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
@@ -162,22 +164,37 @@ import androidx.compose.ui.platform.testTag
         if (!dual && selected != null) pick = "" else { search = false; query = ""; pick = ""; jump = null }
     }
     if (!layout.rail && source == null) {
-        FollowHeader(model,Screen.Live,false)
-        LazyColumn(Modifier.fillMaxSize(),contentPadding = PaddingValues(bottom = phoneDockClearance)) {
-            item {
-                RoomCover("television","电视直播","M3U  ·  TXT  ·  XMLTV",
-                    mark = { BroadcastDate(now) },
-                    footer = { CinemaButton("订阅直播链接",Icons.Outlined.AddLink) { validation = ""; adding = true } })
-            }
-            item {
-                Column(Modifier.padding(horizontal = layout.edge),verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Section("其他导入方式")
-                    Panel {
-                        RoomEntry("导入本地列表","选择 M3U 或 TXT 文件",Icons.Outlined.FolderOpen,LocalPositive.current) { openFile() }
-                        RoomEntry("从仓库读取","导入包含直播频道的仓库",Icons.Outlined.Layers,palette.tertiary,true) { model.go(Screen.Sources) }
+        val state = rememberLazyListState()
+        val scrolled by remember(state) { derivedStateOf {
+            state.firstVisibleItemIndex > 0 || state.firstVisibleItemScrollOffset > 90
+        } }
+        val sky = LocalDaylight.current
+        val surface = sky.unifiedHeaderSurface
+        FollowHeader(model,Screen.Live,scrolled)
+        Box(Modifier.fillMaxSize()) {
+            LazyColumn(Modifier.fillMaxSize(),state,contentPadding = PaddingValues(bottom = phoneDockClearance)) {
+                item {
+                    RoomCover("television","电视直播","M3U  ·  TXT  ·  XMLTV",
+                        mark = { BroadcastDate(now) },
+                        footer = { CinemaButton("订阅直播链接",Icons.Outlined.AddLink) { validation = ""; adding = true } })
+                }
+                item {
+                    Column(Modifier.padding(horizontal = layout.edge),verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Section("其他导入方式")
+                        Panel {
+                            RoomEntry("导入本地列表","选择 M3U 或 TXT 文件",Icons.Outlined.FolderOpen,LocalPositive.current) { openFile() }
+                            RoomEntry("从仓库读取","导入包含直播频道的仓库",Icons.Outlined.Layers,palette.tertiary,true) { model.go(Screen.Sources) }
+                        }
+                        Text("频道支持收藏和快速换台。添加节目单后可查看播出进度，部分频道还支持回看。",
+                            Modifier.padding(6.dp),style = typography.bodyMedium,color = palette.onSurfaceVariant)
                     }
-                    Text("频道支持收藏和快速换台。添加节目单后可查看播出进度，部分频道还支持回看。",
-                        Modifier.padding(6.dp),style = typography.bodyMedium,color = palette.onSurfaceVariant)
+                }
+            }
+            if (scrolled) {
+                Column(Modifier.align(Alignment.TopCenter).fillMaxWidth()) {
+                    Box(Modifier.fillMaxWidth().windowInsetsTopHeight(WindowInsets.safeDrawing).background(surface))
+                    Box(Modifier.fillMaxWidth().height(10.dp).background(
+                        Brush.verticalGradient(listOf(surface.copy(alpha = .78f), Color.Transparent))))
                 }
             }
         }
@@ -192,6 +209,8 @@ import androidx.compose.ui.platform.testTag
         val clock = prior?.let { ch -> programmes(ch).firstOrNull { now in it.start until it.end } }
         val numbers = remember(list) { list.mapIndexed { i,ch -> ch.key to (i+1) }.toMap() }
         val atTop by remember(state) { derivedStateOf { state.firstVisibleItemIndex == 0 } }
+        val sky = LocalDaylight.current
+        val surface = sky.unifiedHeaderSurface
         fun scrollToGroup() = scope.launch {
             val index = if (atTop || search || compact) 0 else 1
             if (layout.reduce) state.scrollToItem(index) else state.animateScrollToItem(index)
@@ -200,7 +219,8 @@ import androidx.compose.ui.platform.testTag
         FollowHeader(model,Screen.Live,onCanvas)
         Column(Modifier.fillMaxSize()) {
             if (selected != null || search) {
-                Row(Modifier.fillMaxWidth().background(palette.background).windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+                Row(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)
+                    .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
                     .padding(horizontal = 10.dp,vertical = 4.dp),verticalAlignment = Alignment.CenterVertically) {
                     LensButton(Icons.Outlined.ChevronLeft,"返回",onCanvas=true) { if (selected != null) pick = "" else { search = false; query = "" } }
                     Text(if (selected == null) "搜索直播" else "节目单与线路",Modifier.weight(1f).padding(start = 12.dp),
@@ -209,7 +229,7 @@ import androidx.compose.ui.platform.testTag
                 }
             } else if (compact) CompactStationBar(source.name,{ manage=true },{ group="全部"; search=true },
                 { force++ },{ validation=""; adding=true })
-            else Spacer(Modifier.fillMaxWidth().background(if (onCanvas) palette.background else ink)
+            else Spacer(Modifier.fillMaxWidth().background(if (onCanvas) surface else ink)
                 .windowInsetsTopHeight(WindowInsets.safeDrawing))
             if (search && selected == null) QuickSearch(query,"频道名或节目名",
                 Modifier.padding(horizontal = layout.edge,vertical = 10.dp).fillMaxWidth().focusRequester(focus)) {
@@ -238,7 +258,7 @@ import androidx.compose.ui.platform.testTag
                     })
                 }
                 stickyHeader("groups") {
-                    Column(Modifier.fillMaxWidth().background(palette.background)) {
+                    Column(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)) {
                         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                         if (list.isNotEmpty()) Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                             CategoryStrip(groups,groups.indexOf(group),Modifier.weight(1f)) { group = groups[it]; scrollToGroup() }
@@ -263,21 +283,9 @@ import androidx.compose.ui.platform.testTag
                     val narrow = layout.width < 324.dp * scale
                     Row(Modifier.fillMaxWidth().padding(start = if(narrow) layout.edge else 16.dp,end = 6.dp),verticalAlignment = Alignment.CenterVertically) {
                         if (!search && epg.isNotEmpty()) {
-                            if (narrow) Row(Modifier.weight(1f).heightIn(min=48.dp).clip(glassPill)
-                                .background(palette.surfaceContainerHigh.copy(.70f)).padding(4.dp)) {
-                                listOf("直播中","接下来").forEachIndexed { index,label ->
-                                    val chosen = showAfter == (index==1)
-                                    val day = LocalDaylight.current
-                                    Box(Modifier.weight(1f).heightIn(min=40.dp).focusRing(glassPill)
-                                        .clip(glassPill).background(if(chosen) day.choice else androidx.compose.ui.graphics.Color.Transparent)
-                                        .selectable(selected=chosen,role=Role.Tab) { later = index==1 },
-                                        contentAlignment=Alignment.Center) {
-                                        Text(label,style=typography.labelMedium,color=if(chosen) day.onChoice else palette.onSurface)
-                                    }
-                                }
-                            } else Row(Modifier.weight(1f),horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                Tag(if(compact) "直播中" else "正在播出",!showAfter) { later = false }
-                                Tag("接下来",showAfter) { later = true }
+                            Box(Modifier.weight(1f)) {
+                                Tags(listOf(if (compact) "直播中" else "正在播出", "接下来"),
+                                    if (showAfter) 1 else 0) { later = it == 1 }
                             }
                         } else Text(if (search) "匹配 ${shown.size} 个频道" else source.name,Modifier.weight(1f),
                             style = typography.titleMedium,maxLines = 1,overflow = TextOverflow.Ellipsis)

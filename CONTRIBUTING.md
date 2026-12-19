@@ -182,6 +182,8 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 
 ## 发布正式版
 
+主分支和标签在 Linux 上复用 Gradle 依赖缓存。CI 限制为两个工作线程，Gradle 堆上限 5 GiB，Kotlin 编译在同一进程运行。打包失败时检查 `--stacktrace` 输出。单凭 `IncrementalSplitterRunnable` 的任务名不能断定原因。本机继续使用工作区已有的增量构建配置。
+
 1. 核实远端分支与标签，更新 `versionName`、`versionCode`、版本说明、原生依赖表及摘要。主分支的[构建工作流](.github/workflows/release.yml)需通过。确认新标签尚不存在后建立同名正式版草稿，保留空附件。
 2. 为已验证的提交推送新标签。标签构建会核对草稿、重新构建并校验 APK。下载当前提交的 `Android-verified-<SHA>` 归档，逐项比对 `commit.txt`、未签名 APK 与 SHA-256。签名密钥不进入 CI。
 3. 在维护者的 Windows 账户下用 PowerShell 7.4 运行下方脚本。首发创建全新身份时才传 `-Initialize`。同一应用后续升级必须保留原签名。密钥存放在用户目录的 `.android/Liuguang-Cinema-Android-release`，密码由 Windows 当前账户的 DPAPI 保护。该密文依赖原用户配置，单独复制到另一台设备不能保证可恢复。由密钥所有者另行制作、验证受保护的离线备份。

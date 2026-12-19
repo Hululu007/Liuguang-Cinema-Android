@@ -40,6 +40,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+          cache: gradle
       - name: Install platform and verify Gradle
         run: |
           set -euo pipefail
@@ -53,7 +54,12 @@ jobs:
           ./scripts/Get-SharedViewKit.ps1
           ./scripts/Get-Skulpt.ps1
       - name: Unit tests, lint and compilation
-        run: ./gradlew --no-daemon --console=plain :app:testDebugUnitTest :app:lintRelease :app:assembleDebugAndroidTest :app:assembleRelease
+        # Keep dex, lint and APK packaging within a single bounded JVM on the runner.
+        run: >-
+          ./gradlew --no-daemon --console=plain --stacktrace --max-workers=2
+          '-Dorg.gradle.jvmargs=-Xmx5120m -Dfile.encoding=UTF-8'
+          -Pkotlin.compiler.execution.strategy=in-process
+          :app:testDebugUnitTest :app:lintRelease :app:assembleDebugAndroidTest :app:assembleRelease
       - name: Check application, launchers and native libraries
         shell: pwsh
         run: |

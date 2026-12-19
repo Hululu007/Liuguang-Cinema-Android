@@ -37,8 +37,14 @@ internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<
     return if (reverse) filtered.asReversed() else filtered
 }
 
+internal fun episodeDisplayName(name: String): String {
+    val key = episodeKey(name).split(':')
+    if (key.size != 3 || key[0] != "episode") return name
+    return if (key[1] == "1") "第 ${key[2]} 集" else "第 ${key[1]} 季 · 第 ${key[2]} 集"
+}
+
 @Composable private fun EpisodeButton(title: String, current: Boolean, progress: Float,
-                                      modifier: Modifier, enabled: Boolean = true, click: () -> Unit) {
+                                      modifier: Modifier, enabled: Boolean = true, longClick: (() -> Unit)? = null, click: () -> Unit) {
     val shape = RoundedCornerShape(13.dp)
     val fill by animateColorAsState(if (current) LocalDaylight.current.choice else palette.surfaceContainerHigh.copy(.65f),
         tween(if (LocalLayout.current.reduce) 0 else 170),label = "当前分集")
@@ -46,8 +52,8 @@ internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<
         .glass(shape,Optic.Control,fill).semantics {
             selected = current
             if (progress > 0f) stateDescription = if (progress >= 1f) "已看完" else "已看 ${(progress*100).toInt()}%"
-        }.clickable(enabled = enabled,role = Role.Button,onClick = click),contentAlignment = Alignment.Center) {
-        Text(title,Modifier.padding(vertical = 10.dp,horizontal = 6.dp),maxLines = 2,overflow = TextOverflow.Ellipsis,
+        }.combinedClickable(enabled = enabled,role = Role.Button,onClick = click,onLongClick = longClick),contentAlignment = Alignment.Center) {
+        Text(title,Modifier.padding(vertical = 10.dp,horizontal = 6.dp),maxLines = Int.MAX_VALUE,overflow = TextOverflow.Clip,
             style = typography.labelMedium,fontWeight = if (current) FontWeight.Bold else FontWeight.Medium,
             color = when { !enabled -> palette.onSurfaceVariant.copy(.5f); current -> LocalDaylight.current.onChoice; else -> palette.onSurface })
         if (progress > 0f) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).padding(horizontal = 8.dp)) {
@@ -60,6 +66,8 @@ internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<
                                       selection: Set<Int>? = null, locked: Set<Int> = emptySet(),
                                       onPlay: (Int) -> Unit) {
     val line = film.lines.getOrNull(lineIndex) ?: return
+    var fullName by remember(film.identity,lineIndex) { mutableStateOf<String?>(null) }
+    fullName?.let { name -> Form("分集完整名称",{ fullName = null }) { Text(name,style = typography.bodyMedium) } }
     var reverse by rememberSaveable(film.identity) { mutableStateOf(false) }
     var search by rememberSaveable(film.identity) { mutableStateOf(false) }
     var text by rememberSaveable(film.identity) { mutableStateOf("") }
@@ -74,8 +82,8 @@ internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<
     val segments = (collection.size + groupSize - 1) / groupSize
     val active = page.coerceIn(0,(segments - 1).coerceAtLeast(0))
     val shown = remember(collection,active) { collection.drop(active * groupSize).take(groupSize) }
-    val revision by model.store.revision.collectAsState()
-    val record = remember(revision) { model.store.json("progress") }
+    val revision by model.store.libraryRevision.collectAsState()
+    val record = remember(revision) { model.store.progressIndex() }
     if (line.episodes.size == 1 && selection == null) return
     var ranges by remember { mutableStateOf(false) }
     fun segment(index: Int): String {
@@ -136,10 +144,11 @@ internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<
                 Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     row.forEach { i ->
                         val name = line.episodes[i].name
-                        val watched = remember(name,film.identity,record) { Resume.read(record.optJSONObject(film.identity + ":" + name.sha256())) }
-                        EpisodeButton(if (i in locked) "已添加" else if (standard && selection == null) (i+1).toString() else name, selection?.contains(i) ?: (i == current),
+                        val watched = remember(name,film.identity,record) { record.read(film.identity,name) }
+                        EpisodeButton(if (i in locked) "已添加" else if (standard && selection == null) (i+1).toString() else episodeDisplayName(name), selection?.contains(i) ?: (i == current),
                             if (selection != null) 0f else if (watched.finished) 1f else watched.progress,
-                            Modifier.weight(1f).semantics { contentDescription = name },i !in locked) { onPlay(i) }
+                            Modifier.weight(1f).semantics { contentDescription = name },i !in locked && (selection != null || !model.preparingPlayback || i != current),
+                            longClick = { fullName = name }) { onPlay(i) }
                     }
                     repeat(cols-row.size) { Spacer(Modifier.weight(1f)) }
                 }

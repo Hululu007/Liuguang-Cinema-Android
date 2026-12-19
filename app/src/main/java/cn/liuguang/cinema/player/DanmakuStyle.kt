@@ -6,7 +6,7 @@ import kotlin.math.roundToInt
 /** Stored separately from account credentials, matching and block lists. Offsets follow
  * the desktop convention: a positive value brings a comment forward on the media clock. */
 internal data class DanmakuStyle(
-    val size: Int = 22, val alpha: Int = 217, val speed: Float = 1f, val area: Int = 50,
+    val size: Float = 22f, val alpha: Int = 217, val speed: Float = 1f, val area: Int = 50,
     val density: Int = 1, val color: Int = 0, val outline: Boolean = true, val bold: Boolean = true,
     val scroll: Boolean = true, val top: Boolean = true, val bottom: Boolean = true,
     val colorful: Boolean = true, val advanceMs: Int = 0
@@ -33,9 +33,15 @@ internal data class DanmakuStyle(
             "dm.advance" to advanceMs
         )
 
-    fun write(store: Vault) {
-        val old = read(store).values()
-        for ((key,value) in values()) if (old[key]!=value) store.put(key,value)
+    /** A gesture edits the fields changed from its own source snapshot. It must
+     * never overwrite another control's newer values while recomposition catches up. */
+    internal fun changesFrom(previous: DanmakuStyle): Map<String,Any> {
+        val old = previous.values()
+        return values().filter { (key,value) -> old[key] != value }
+    }
+
+    fun write(store: Vault, previous: DanmakuStyle = read(store)) {
+        for ((key,value) in changesFrom(previous)) store.put(key,value)
     }
 
     /** Changing tint, opacity, outline or timing does not require measuring a new layout. */
@@ -50,7 +56,8 @@ internal data class DanmakuStyle(
             fun int(key: String, low: Int, high: Int, fallback: Int) =
                 value(key).toIntOrNull()?.takeIf { it in low..high } ?: fallback
             fun on(key: String) = value("dm."+key)!="false"
-            return DanmakuStyle(int("danmakuSize",14,36,22),int("danmakuAlpha",51,255,217),
+            return DanmakuStyle(cn.liuguang.cinema.data.TextSizes.comment(value("danmakuSize")),
+                int("danmakuAlpha",51,255,217),
                 value("dm.speed").toFloatOrNull()?.takeIf { it in speeds } ?: 1f,
                 value("dm.area").toIntOrNull()?.takeIf { it in areas } ?: 50,
                 int("dm.density",0,3,1),int("dm.color",0,3,0),on("outline"),on("bold"),

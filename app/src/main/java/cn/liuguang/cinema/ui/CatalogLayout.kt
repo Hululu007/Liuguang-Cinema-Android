@@ -25,6 +25,11 @@ internal enum class CatalogLayout(val title: String,val icon: ImageVector) {
     Wide("横版剧照",Icons.Outlined.ViewAgenda),
     List("详细列表",Icons.AutoMirrored.Outlined.ViewList);
     companion object {
+        fun default(site: Site?, tools: Boolean) = when {
+            site?.wallpaperDirectory == true -> Wide
+            tools -> List
+            else -> Poster
+        }
         fun saved(store: Vault, hash: String?, fallback: CatalogLayout = Poster) = entries.find { it.name == store.string("catalogLayout."+hash) } ?: fallback
     }
 }
@@ -51,7 +56,7 @@ internal enum class CatalogLayout(val title: String,val icon: ImageVector) {
     val short = LocalLayout.current.width < 310.dp
     Row(modifier.fillMaxWidth().heightIn(min = if(compact) 90.dp else 118.dp),verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 13.dp)) {
-        Box(Modifier.width(if (short) 55.dp else if(compact) 66.dp else 84.dp).aspectRatio(.715f).coverFlight(film).clip(radius)) {
+        Box(Modifier.width(if (short) 55.dp else if(compact) 66.dp else 84.dp).aspectRatio(.715f).clip(radius)) {
             Artwork(film,false,Modifier.fillMaxSize())
             if (progress.duration > 0 && !progress.finished) LinearProgressIndicator(
                 progress = { (progress.position.toFloat()/progress.duration).coerceIn(0f,1f) },

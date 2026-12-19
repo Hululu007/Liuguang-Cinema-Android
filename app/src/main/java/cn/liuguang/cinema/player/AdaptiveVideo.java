@@ -60,7 +60,7 @@ final class AdaptiveVideo extends AdaptiveTrackSelection {
     @Override public void updateSelectedTrack(long positionUs, long bufferedUs, long availableUs,
             List<? extends MediaChunk> queue, MediaChunkIterator[] iterators) {
         factor = margin.factor(Clock.DEFAULT.elapsedRealtime(), meter.getBitrateEstimate(),
-                (long) (bufferedUs / (1000f * speed)));
+                (long) (bufferedUs / (1000f * speed)), meter.getTimeToFirstByteEstimateUs());
         super.updateSelectedTrack(positionUs, bufferedUs, availableUs, queue, iterators);
     }
 

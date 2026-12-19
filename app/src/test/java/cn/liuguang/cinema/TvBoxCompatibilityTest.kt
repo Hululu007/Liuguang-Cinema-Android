@@ -9,6 +9,7 @@ import java.net.URL
 import java.nio.charset.Charset
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.runBlocking
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -156,6 +157,12 @@ class TvBoxCompatibilityTest {
         }
         try {
             val port = server.start()
+            val owned = SpiderProxyServer.bound("proxy://do=seg3&site=b",port,"a")
+            assertTrue(server.owns(owned.toHttpUrl(),"a"))
+            assertFalse(server.owns(owned.toHttpUrl(),"b"))
+            assertFalse(server.owns(("$owned&%73ite=b").toHttpUrl(),"a"))
+            assertFalse(server.owns(owned.replace("/proxy","/other").toHttpUrl(),"a"))
+            assertFalse(server.owns(owned.replace("127.0.0.1","localhost").toHttpUrl(),"a"))
             val mapped = SpiderProxyServer.map("proxy://do=test&url=https://origin.example/vod/index.m3u8", port)
             assertEquals("http://127.0.0.1:$port/proxy?do=test&url=https://origin.example/vod/index.m3u8", mapped)
             val connection = URL(mapped).openConnection() as HttpURLConnection
@@ -173,6 +180,14 @@ class TvBoxCompatibilityTest {
         } finally {
             server.close()
         }
+    }
+
+    @Test fun declaredPlayerFlagsAreForwardedEvenWhenEmpty() {
+        val raw = JSONObject().put("flags",JSONArray())
+        val repo = Repository("test","test",raw,emptyList(),emptyList())
+        assertEquals(0,repo.playerArguments("A","id").getJSONArray("vip").length())
+        assertEquals("A",repo.copy(flags=listOf("A")).playerArguments("A","id").getJSONArray("vip").getString(0))
+        assertTrue((null as Repository?).playerArguments("A","id").getJSONArray("vip").length() > 0)
     }
 
     @Test fun xbpqEngineCoversListDetailLinesSearchPostGbkAndPlayer() = runBlocking {
@@ -298,15 +313,132 @@ class TvBoxCompatibilityTest {
         assertEquals("https://origin.example/s.vtt", extracted.subtitle)
     }
 
+    @Test fun episodeExtractSupportsFongMiValuesAndKeepsEachQualityHeader() {
+        val site = Site("https://example.org/box.json", "test", "站点", 4, "https://origin.example/api")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        val parsed = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"result":{"data":{"url":{"values":[
+                {"n":"原画","v":"/original.m3u8","header":{"X-Quality":"original"}},
+                {"n":"高清","v":"/hd.mp4","headers":"{\"X-Quality\":\"hd\"}"},
+                {"n":"重复","v":"/original.m3u8","header":{"X-Quality":"wrong"}},
+                {"n":"非法","v":"file:///local.mp4"}],"position":1},
+                "header":{"User-Agent":"Player/1","X-Quality":"common"}}}}""")
+        assertEquals(listOf("高清", "原画"), parsed.choices.map { it.name })
+        assertEquals("https://origin.example/hd.mp4", parsed.parseUrl)
+        assertEquals("hd", parsed.choiceHeaders[parsed.parseUrl]?.get("X-Quality"))
+        assertEquals("original", parsed.choiceHeaders["https://origin.example/original.m3u8"]?.get("X-Quality"))
+        assertTrue(parsed.choiceHeaders.values.all { it["User-Agent"] == "Player/1" })
+        val result = EpisodeAddress.result(site, request, "https://origin.example/api",
+            """{"url":{"values":[{"n":"HD","v":"/hd.mp4","header":{"Cookie":"quality=hd"}}]}}""")
+        assertEquals("quality=hd", result.headers["Cookie"])
+    }
+
+    @Test fun episodeExtractSupportsQualityMapsAliasesAndRowParseIsolation() {
+        val site = Site("https://origin.example/box.json", "test", "站点", 4, "https://origin.example/api", fromPeer = true)
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        val parsed = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"data":{"urls":{"蓝光":{"playUrl":"/a.m3u8","header":{"X-Track":"a"}},
+                "高清":"/b.mp4","重复":"/b.mp4","过滤":"http://127.0.0.1/private.mp4"}}}""")
+        assertEquals(2, parsed.choices.size)
+        assertTrue(parsed.choices.any { it.name == "蓝光" && it.url == "https://origin.example/a.m3u8" })
+        assertEquals("a", parsed.choiceHeaders["https://origin.example/a.m3u8"]?.get("X-Track"))
+        val rowParse = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"urls":[{"name":"需解析","url":"/parse-page","parse":1},{"name":"直连","url":"/ok.mp4"}]}""")
+        assertEquals("直连", rowParse.choices.single().name)
+        val onlyParse = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"parse":1,"urls":[{"name":"需解析","url":"/parse-page","parse":1}]}""")
+        assertTrue(onlyParse.choices.isEmpty())
+        assertEquals("https://origin.example/parse-page", onlyParse.parseUrl)
+        val htmlTarget = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"parse":1,"url":"https://video.example/play/1.html"}""")
+        assertEquals("https://video.example/play/1.html", htmlTarget.parseUrl)
+        assertTrue(htmlTarget.parse)
+    }
+
+    @Test fun episodeExtractAppliesPlayerPrefixAndBoundsQualityCount() {
+        val site = Site("https://origin.example/box.json", "test", "站点", 4, "https://origin.example/api")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        val prefix = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            """{"parse":1,"playUrl":"https://parse.example/?url=","url":["高清","https://video.example/a"]}""")
+        assertEquals("https://parse.example/?url=https://video.example/a", prefix.parseUrl)
+        val rows = JSONArray()
+        repeat(80) { rows.put(JSONObject().put("n", "档位$it").put("v", "https://cdn.example/$it.mp4")) }
+        val bounded = EpisodeAddress.extract(site, request, "https://origin.example/api",
+            JSONObject().put("url", JSONObject().put("values", rows).put("position", -1)).toString())
+        assertEquals(32, bounded.choices.size)
+        assertEquals("档位0", bounded.choices.first().name)
+    }
+
+    @Test fun episodeResultDoesNotInheritCredentialsAcrossOrigins() {
+        val origin = "https://origin.example/api"
+        val site = Site("https://repo.example/box.json", "test", "站点", 4, origin,
+            header = JSONObject().put("Cookie", "site=secret").put("Authorization", "Bearer site")
+                .put("X-Api-Key", "site-key").put("User-Agent", "Player/1"))
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        val foreign = EpisodeAddress.result(site, request, origin,
+            """{"url":"https://foreign.example/video.mp4","header":{"Cookie":"reply=secret","Authorization":"Bearer reply","X-Api-Key":"reply-key"}}""")
+        assertEquals(mapOf("User-Agent" to "Player/1"), foreign.headers)
+        val same = EpisodeAddress.result(site, request, origin,
+            """{"url":"/video.mp4","header":{"cookie":"reply=secret"}}""")
+        assertEquals("reply=secret", same.headers.entries.single { it.key.equals("Cookie", true) }.value)
+        assertEquals("Bearer site", same.headers["Authorization"])
+        assertEquals(1, same.headers.keys.count { it.equals("Cookie", true) })
+        val mixed = EpisodeAddress.result(site, request, origin,
+            """{"url":["原画","/a.mp4","备用","https://foreign.example/b.mp4"],"header":{"Cookie":"reply=secret"}}""")
+        assertEquals(2, mixed.streams.size)
+        assertTrue(mixed.headers.keys.none { it.equals("Cookie", true) || it.equals("Authorization", true) || it.equals("X-Api-Key", true) })
+    }
+
+    @Test fun episodeResultNeverTreatsLoginPagesImagesOrMetadataLinksAsMedia() {
+        val site = Site("https://origin.example/box.json", "test", "站点", 4, "https://origin.example/api")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        for (raw in listOf(
+            """{"url":"https://origin.example/login"}""",
+            """{"url":"https://origin.example/oauth/authorize"}""",
+            """{"url":"https://origin.example/qr.png"}""",
+            """{"data":{"link":"https://origin.example/login","image":"https://origin.example/qr.png"}}""",
+            """<html><input type="password"><video src="/ad.mp4"></video></html>"""
+        )) assertThrows(UserProblem::class.java) { EpisodeAddress.result(site, request, "https://origin.example/api", raw) }
+        assertEquals("https://origin.example/stream?id=1", EpisodeAddress.result(site, request,
+            "https://origin.example/api", """{"url":"https://origin.example/stream?id=1"}""").stream)
+    }
+
+    @Test fun parserTemplatesOnlyFillTheUrlFieldAndPreserveOtherOptions() {
+        val media = "https://video.example/v?q=亮+星&n=5#part"
+        for (template in listOf("https://host.test/p?url=&tag=a%2Bb#ignore",
+            "https://host.test/p?URL=stale&tag=a%2Bb&url=bad",
+            "https://host.test/p?url={URL}&tag=a%2Bb",
+            "https://host.test/p?tag=a%2Bb&url=%7Burl%7D",
+            "https://host.test/p?tag=a%2Bb")) {
+            val parsed = requireNotNull(parserTarget(template,media)).toHttpUrl()
+            assertEquals(listOf(media),parsed.queryParameterValues("url"))
+            assertEquals("a+b",parsed.queryParameter("tag"))
+            assertEquals(setOf("url","tag"),parsed.queryParameterNames)
+            assertNull(parsed.fragment)
+        }
+        assertNull(parserTarget("https://{url}.example/p",media))
+        assertNull(parserTarget("https://host.test/p","file:///video.m3u8"))
+        assertNull(parserTarget("file:///bad",media))
+    }
+
     @Test fun webSnifferRulesAndMediaExtractionAreControlled() {
         val rules = listOf(SniffRule(hosts = listOf("example.org"), regex = listOf("player"), exclude = listOf("ads/")))
         assertTrue(WebSniffer.shouldSniff("https://example.org/player/1", rules))
         assertFalse(WebSniffer.shouldSniff("https://other.org/player/1", rules))
+        assertTrue(WebSniffer.shouldSniff("https://other.org/player/1",rules,explicit=true))
+        assertFalse(WebSniffer.shouldSniff("https://example.org/ads/player",rules,explicit=true))
+        assertFalse(WebSniffer.shouldSniff("file:///player",rules,explicit=true))
         assertFalse(WebSniffer.shouldSniff("https://example.org/ads/player", rules))
         assertTrue(WebSniffer.shouldSniff("https://example.org/player", emptyList()))
         assertEquals("https://origin.example/video/1.m3u8",
             WebSniffer.extractMedia("""<video src="/video/1.m3u8"></video>""", "https://origin.example/play/page"))
         assertTrue(WebSniffer.isMediaUrl("https://cdn.example.org/a/b.mp4?token=1"))
         assertFalse(WebSniffer.isMediaUrl("https://cdn.example.org/a/poster.jpg"))
+        for (address in listOf("https://example.org/view?url=https://cdn.example.org/v.m3u8",
+            "https://example.org/ad.html#film.mp4", "https://example.org/audio.mp4.html")) {
+            assertFalse(WebSniffer.isMediaUrl(address))
+            assertFalse(address.mediaUrl())
+        }
+        assertTrue(WebSniffer.isMediaUrl("https://cdn.example.org/a/video.mp4?cover=x.jpg"))
     }
 }

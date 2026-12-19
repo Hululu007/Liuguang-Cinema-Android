@@ -14,8 +14,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.draw.drawWithContent
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -33,26 +33,28 @@ import kotlin.math.abs
         .94f to shade.copy(alpha = .72f), 1f to shade.copy(alpha = .84f))))
 }
 
-@Composable internal fun StageEdge(modifier: Modifier = Modifier) {
-    val layout = LocalLayout.current
-    val sky = LocalDaylight.current
-    val target = sky.surfaceAt(.35f)
-    if (LocalGlass.current.light) {
-        val shape = RoundedCornerShape(topStart = 24.dp, topEnd = 24.dp)
-        Box(modifier.fillMaxWidth().height(26.dp).clip(shape)
-            .background(Brush.verticalGradient(listOf(sky.surfaceAt(.26f).copy(alpha = .94f), target)))
-            .drawWithContent {
-                drawContent()
-                val stroke = .8.dp.toPx()
-                drawLine(Color.White.copy(alpha = .80f), Offset(0f, stroke / 2f),
-                    Offset(size.width, stroke / 2f), strokeWidth = stroke)
-            })
-    } else Box(modifier.fillMaxWidth().height(if (layout.tv) 30.dp else 44.dp)
-        .background(Brush.verticalGradient(
-            0f to target.copy(alpha = 0f), .30f to target.copy(alpha = .05f),
-            .55f to target.copy(alpha = .16f), .78f to target.copy(alpha = .46f),
-            .92f to target.copy(alpha = .80f), 1f to target)))
+/** Expose the real page underneath the artwork. The same canvas (including any
+ * daylight highlight or scroll offset) remains visible to the bottom of the list. */
+internal object StageCutout : Shape {
+    override fun createOutline(size: Size, layoutDirection: LayoutDirection, density: Density): Outline {
+        val r = minOf(with(density) { 24.dp.toPx() },size.height,size.width*.5f)
+        if (r <= 0f) return Outline.Rectangle(Rect(0f,0f,size.width,size.height))
+        val w = size.width
+        val h = size.height
+        return Outline.Generic(Path().apply {
+            moveTo(0f,0f)
+            lineTo(w,0f)
+            lineTo(w,h)
+            arcTo(Rect(w-2*r,h-r,w,h+r),0f,-90f,false)
+            lineTo(r,h-r)
+            arcTo(Rect(0f,h-r,2*r,h+r),270f,-90f,false)
+            close()
+        })
+    }
 }
+
+internal fun Modifier.stageEdge(enabled: Boolean = true): Modifier =
+    if (enabled) clip(StageCutout) else this
 
 @Composable internal fun ScoreLabel(value: String, luminous: Boolean) {
     if (value.toFloatOrNull()?.let { it in .1f..10f } != true) return
@@ -65,13 +67,14 @@ import kotlin.math.abs
 }
 
 @Composable private fun PosterFeature(model: CinemaModel,film: Film, scrollPx: () -> Float) {
-    val revision by model.store.revision.collectAsState()
-    val saved = remember(revision,film.identity) { model.store.array("favorites").objects().any { it.text("identity") == film.identity } }
+    val revision by model.store.libraryRevision.collectAsState()
+    val saved = remember(revision,film.identity) { model.store.savedFilms("favorites").contains(film.identity) }
     val resume = remember(revision,film.identity) { model.store.resume(film) }
     val continuing = !resume.finished && resume.position > 0 && model.store.flag("resume",true)
+    val metadata = film.target(model.catalog.find(film.site)) == CatalogTarget.Title
     val dynamic = LocalGlass.current.dynamic
-    Box(Modifier.fillMaxSize().clipToBounds().background(ink).clickable(role = Role.Button,onClickLabel = "查看详情") { model.open(film) }) {
-        Artwork(film,true,Modifier.fillMaxSize().coverFlight(film).graphicsLayer {
+    Box(Modifier.fillMaxSize().clipToBounds().background(ink).filmAction("查看详情") { model.open(film) }) {
+        Artwork(film,true,Modifier.fillMaxSize().graphicsLayer {
             if (dynamic) {
                 translationY = scrollPx()*.24f
                 scaleX = 1f + (translationY/size.height.coerceAtLeast(1f))*.14f
@@ -93,8 +96,9 @@ import kotlin.math.abs
             Spacer(Modifier.height(1.dp))
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                CinemaButton(if (continuing) "继续观看" else "立即播放",Icons.Filled.PlayArrow,
-                    Modifier.widthIn(max = 162.dp)) { model.open(film,playNow = true) }
+                CinemaButton(if (metadata) "查看详情" else if (continuing) "继续观看" else "立即播放",
+                    if (metadata) Icons.Outlined.Info else Icons.Filled.PlayArrow,
+                    Modifier.widthIn(max = 162.dp)) { model.open(film,playNow = !metadata) }
                 LensButton(if (saved) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder,
                     if (saved) "取消收藏" else "收藏",saved) { model.store.toggleFavorite(film) }
             }
@@ -106,7 +110,7 @@ import kotlin.math.abs
     val layout = LocalLayout.current
     val state = rememberPagerState(pageCount = { films.size })
     val dynamic = LocalGlass.current.dynamic
-    Box(modifier) {
+    Box(modifier.stageEdge(!layout.tablet)) {
         HorizontalPager(state,Modifier.fillMaxSize(),key = { films[it].identity }) { index ->
             Box(Modifier.fillMaxSize().graphicsLayer {
                 if (dynamic) {
@@ -127,7 +131,6 @@ import kotlin.math.abs
                 Box(Modifier.size(width,5.dp).background(if (active) pearl else Color.White.copy(.46f),CircleShape))
             }
         }
-        if (!layout.tablet) StageEdge(Modifier.align(Alignment.BottomCenter))
     }
 }
 
@@ -143,13 +146,13 @@ import kotlin.math.abs
 }
 
 @Composable internal fun ResumeRail(model: CinemaModel, films: List<Film>) {
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.libraryRevision.collectAsState()
     Column {
-        HomeSection("继续观看","全部") { model.libraryTab = 0; model.go(Screen.Library) }
+        HomeSection("继续观看","全部") { model.go(Screen.History) }
         LazyRow(contentPadding = PaddingValues(horizontal = 16.dp),horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             items(films,key = { it.identity }) { film ->
                 val progress = remember(revision,film) { model.store.resume(film) }
-                Column(Modifier.width(180.dp).focusRing(radius,Optic.Card).clip(radius).clickable { model.open(film,playNow = true) }) {
+                Column(Modifier.width(180.dp).focusRing(radius,Optic.Card).clip(radius).filmAction("继续观看") { model.open(film,playNow = true) }) {
                     Box(Modifier.fillMaxWidth().aspectRatio(1.73f).clip(radius)) {
                         Artwork(film,true,Modifier.fillMaxSize())
                         Box(Modifier.matchParentSize().background(Brush.verticalGradient(.35f to Color.Transparent,1f to Color.Black.copy(.84f))))
@@ -171,15 +174,58 @@ import kotlin.math.abs
     }
 }
 
-@Composable internal fun CatalogPoster(model: CinemaModel, film: Film, modifier: Modifier = Modifier, layout: CatalogLayout = CatalogLayout.Poster) {
+@Composable private fun DirectoryTile(film: Film, target: CatalogTarget, row: Boolean, modifier: Modifier) {
+    val icon = if (target == CatalogTarget.Folder) Icons.Outlined.Folder else Icons.Outlined.Tune
+    @Composable fun artwork() {
+        val size = if (row) 46.dp else 52.dp
+        Box(Modifier.size(size).clip(radius).background(palette.primary.copy(alpha=.08f)),contentAlignment=Alignment.Center) {
+            if (film.directoryIcon != null || film.picture.isNotBlank() || film.wide.isNotBlank()) {
+                Artwork(film,false,Modifier.fillMaxSize())
+            } else Icon(icon,null,Modifier.size(25.dp),tint=palette.primary)
+        }
+    }
+    val base = modifier.fillMaxWidth().glass(radius,Optic.Card)
+    if (row) {
+        Row(base.heightIn(min=72.dp).padding(horizontal=13.dp,vertical=12.dp),
+            verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)) {
+            artwork()
+            Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                Text(film.name,style=typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                if (film.remark.isNotBlank() && film.remark != film.name)
+                    Text(film.remark,style=typography.bodyMedium,color=palette.onSurfaceVariant,maxLines=2,overflow=TextOverflow.Ellipsis)
+            }
+            Icon(Icons.Outlined.ChevronRight,null,tint=palette.onSurfaceVariant)
+        }
+    } else {
+        Column(base.padding(horizontal=6.dp,vertical=14.dp),horizontalAlignment=Alignment.CenterHorizontally,
+            verticalArrangement=Arrangement.spacedBy(9.dp)) {
+            artwork()
+            Text(film.name,style=typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis,
+                textAlign=androidx.compose.ui.text.style.TextAlign.Center)
+        }
+    }
+}
+
+@Composable internal fun CatalogPoster(model: CinemaModel, film: Film, modifier: Modifier = Modifier,
+                                       layout: CatalogLayout = CatalogLayout.Poster, wideRatio: Float? = null) {
+    val target = film.target(model.catalog.find(film.site))
+    if (target.tool) {
+        val tap = modifier.focusRing(radius,Optic.Card).clip(radius).filmAction(target.label) { model.open(film) }
+        if (target == CatalogTarget.Wallpaper) {
+            Column(tap) {
+                Artwork(film,true,Modifier.fillMaxWidth().aspectRatio(if (layout==CatalogLayout.Poster) .76f else 1.68f))
+                Text(film.name,Modifier.padding(top=7.dp),style=typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
+            }
+        } else DirectoryTile(film,target,layout==CatalogLayout.List,tap)
+        return
+    }
     var options by remember(film.identity) { mutableStateOf(false) }
-    val cell = modifier.focusRing(radius,Optic.Card).clip(radius).combinedClickable(
-        role = Role.Button,onClickLabel = "打开详情",onLongClickLabel = "更多操作",onLongClick = { options = true },
-        onClick = { model.open(film) })
+    val cell = modifier.focusRing(radius,Optic.Card).clip(radius)
+        .filmAction(longClick = { options = true }) { model.open(film) }
     val wide = layout == CatalogLayout.Wide
     if (layout == CatalogLayout.List) FilmSummary(model,film,cell)
     else Column(cell) {
-        Box(Modifier.fillMaxWidth().aspectRatio(if(wide) 1.68f else .694f).coverFlight(film).clip(radius)) {
+        Box(Modifier.fillMaxWidth().aspectRatio(if(wide) wideRatio ?: 1.68f else .694f).clip(radius)) {
             Artwork(film,wide,Modifier.fillMaxSize())
             if (film.score.toFloatOrNull()?.let { it in .1f..10f } == true) Box(Modifier.align(Alignment.TopStart)
                 .padding(6.dp).glass(RoundedCornerShape(7.dp),Optic.Cinema).padding(horizontal = 5.dp,vertical = 1.dp)) {
@@ -192,11 +238,14 @@ import kotlin.math.abs
             }
         }
         Text(film.name,Modifier.padding(top = 7.dp),style = typography.titleSmall, fontFamily = LocalFonts.current.family("poster"),
-            maxLines = 2,overflow = TextOverflow.Ellipsis)
+            maxLines = if (wide && wideRatio!=null) 1 else 2,overflow = TextOverflow.Ellipsis)
     }
     if (options) Form(film.name,{ options = false }) {
-        val saved = model.store.array("favorites").objects().any { it.text("identity") == film.identity }
-        Entry("播放",film.subtitle,Icons.Filled.PlayArrow) { options = false; model.open(film,playNow = true) }
+        val saved = model.store.savedFilms("favorites").contains(film.identity)
+        Entry(target.label,film.subtitle,if (target==CatalogTarget.Title) Icons.Outlined.Info else Icons.Filled.PlayArrow) {
+            options = false
+            model.open(film,playNow = target==CatalogTarget.Video)
+        }
         Entry(if (saved) "取消收藏" else "收藏","媒体库",Icons.Outlined.BookmarkBorder) { options = false; model.store.toggleFavorite(film) }
         Entry("搜索其他片源","",Icons.Outlined.Search) { options = false; model.searchFor(film.name,"") }
     }

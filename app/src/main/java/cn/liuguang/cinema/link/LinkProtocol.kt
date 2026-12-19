@@ -197,7 +197,7 @@ internal class LinkClient(
                 .put("scopes", sync?.scopes ?: 0)
                 .put("proof", proof(code ?: peer.key, hello.getString("nonce")))
                 .put("sites", JSONArray(sites.map { (hash, site) ->
-                    JSONObject().put("hash", hash).put("search", site.searchable)
+                    JSONObject().put("hash", hash).put("search", site.offersSearch)
                 }))
             if (code != null) auth.put("key", peer.key)
             io.send(auth)
@@ -244,7 +244,8 @@ internal class LinkClient(
                             ensureActive()
                             try {
                                 io.send(response.put("id", id).put("kind", "synced").put("scopes", mask))
-                                sync.delivered()
+                                ensureActive()
+                                if (!response.has("error")) sync.delivered()
                             } catch (_: Exception) { close() }
                         }
                     }

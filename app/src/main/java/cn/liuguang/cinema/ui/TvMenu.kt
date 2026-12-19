@@ -26,42 +26,79 @@ import cn.liuguang.cinema.data.*
 
 private data class Shortcut(val page: Drawer, val title: String, val icon: ImageVector)
 
-@Composable internal fun TvQuickChoices(state: Overlay, item: Playback) {
+/** Reuse the same actions on every device. The TV keeps two directional
+ * columns, touch targets reflow around the actual drawer and text size. */
+@Composable internal fun PlaybackShortcuts(state: Overlay, item: Playback) {
+    val layout = LocalLayout.current
     val buttons = buildList {
-        add(Shortcut(Drawer.Tracks, if (item.audio) "音轨" else "清晰度", Icons.Outlined.Tune))
-        if (!item.live) add(Shortcut(Drawer.Speed,"倍速",Icons.Outlined.Speed))
-        if (item.hasChoices) add(Shortcut(Drawer.Episodes,if(item.live) "频道" else "选集",Icons.AutoMirrored.Outlined.PlaylistPlay))
+        add(Shortcut(Drawer.Tracks, if (item.audio) "音轨" else "清晰度",Icons.Outlined.Tune))
+        if (!item.live && !state.engine.rollingWindow) add(Shortcut(Drawer.Speed,"倍速",Icons.Outlined.Speed))
+        if (item.hasChoices) add(Shortcut(Drawer.Episodes,if (item.live) "频道" else "选集",Icons.AutoMirrored.Outlined.PlaylistPlay))
         add(Shortcut(Drawer.Text,if (item.audio) "歌词" else "字幕弹幕",Icons.Outlined.ClosedCaption))
         if (state.canSwitch(item)) add(Shortcut(Drawer.Sources,"换源",Icons.Outlined.SwapHoriz))
         add(Shortcut(Drawer.Schedule,"定时循环",Icons.Outlined.Bedtime))
+        add(if (item.cast != null) Shortcut(Drawer.Cast,"管理投屏",Icons.Outlined.CastConnected)
+            else Shortcut(Drawer.Cast,"投屏",Icons.Outlined.Cast))
+        add(if (item.audio) Shortcut(Drawer.Video,"播放核心",Icons.Outlined.GraphicEq)
+            else Shortcut(Drawer.Video,"画面解码",Icons.Outlined.DisplaySettings))
+        add(Shortcut(Drawer.Tools,"播放工具",Icons.Outlined.Build))
+        if (layout.tv) add(Shortcut(Drawer.Info,"媒体信息",Icons.Outlined.Info))
     }
     val entry = remember { FocusRequester() }
     val page = buttons.firstOrNull { it.page == state.menuReturn }?.page ?: Drawer.Tracks
-    LaunchedEffect(page) {
-        if (state.drawer == Drawer.More) entry.requestFocus()
+    LaunchedEffect(page,layout.tv) {
+        if (layout.tv && state.drawer == Drawer.More) entry.requestFocus()
     }
-    Column(Modifier.fillMaxWidth().testTag("tv-options"), verticalArrangement=Arrangement.spacedBy(9.dp)) {
-        buttons.chunked(2).forEach { pair ->
-            Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.spacedBy(9.dp)) {
-                for (button in pair) {
-                    var active by remember { mutableStateOf(false) }
-                    val fill by animateColorAsState(if (active) palette.primary else palette.primaryContainer,
-                        tween(if(LocalLayout.current.reduce) 0 else 105),label="快捷菜单")
-                    val color = if(active) palette.onPrimary else palette.onPrimaryContainer
-                    Row(Modifier.weight(1f).heightIn(min=57.dp)
-                        .then(if (page == button.page) Modifier.focusRequester(entry) else Modifier)
-                        .onFocusChanged { active=it.isFocused }.focusRing(controlRadius,Optic.Cinema)
-                        .clip(controlRadius).background(fill)
-                        .clickable(role=Role.Button) {
-                            if (button.page == Drawer.Text) state.captions() else state.drawer=button.page
-                        }.padding(9.dp), horizontalArrangement=Arrangement.spacedBy(8.dp,Alignment.CenterHorizontally),
-                        verticalAlignment=Alignment.CenterVertically) {
-                        Icon(button.icon,null,Modifier.size(23.dp),tint=color)
-                        Text(button.title,style=typography.titleMedium,color=color,maxLines=2,overflow=TextOverflow.Ellipsis)
+    val font = LocalDensity.current.fontScale.coerceAtLeast(1f)
+    val gap = if (layout.tv) 9.dp else 6.dp
+    BoxWithConstraints(Modifier.fillMaxWidth().testTag(if (layout.tv) "tv-options" else "play-shortcuts")) {
+        val cols = when {
+            layout.tv -> 2
+            buttons.size in 7..8 && maxWidth >= (77.dp * font + gap) * 4 -> 4
+            maxWidth >= (77.dp * font + gap) * 3 -> 3
+            else -> 2
+        }
+        Column(verticalArrangement=Arrangement.spacedBy(gap)) {
+            buttons.chunked(cols).forEach { group ->
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(gap)) {
+                    group.forEach { button ->
+                        key(button.page) {
+                            MenuShortcut(button,layout.tv,Modifier.weight(1f)
+                                .then(if (layout.tv && page == button.page) Modifier.focusRequester(entry) else Modifier)) {
+                                if (state.drawer == Drawer.More) {
+                                    if (button.page == Drawer.Text) state.captions() else state.drawer = button.page
+                                }
+                            }
+                        }
                     }
+                    if (!layout.tv || group.size > 1) repeat(cols-group.size) { Spacer(Modifier.weight(1f)) }
                 }
-                if (pair.size==1) Spacer(Modifier.weight(1f))
             }
+        }
+    }
+}
+
+@Composable private fun MenuShortcut(button: Shortcut, tv: Boolean, modifier: Modifier, click: () -> Unit) {
+    var focused by remember { mutableStateOf(false) }
+    val fill by animateColorAsState(
+        if (focused) palette.primary else if (tv) palette.primaryContainer else palette.onSurface.copy(.07f),
+        tween(if (LocalLayout.current.reduce) 0 else 98),label="快捷菜单")
+    val ink = if (focused) palette.onPrimary else if (tv) palette.onPrimaryContainer else palette.onSurface
+    val target = modifier.testTag("shortcut-${button.page.name}").heightIn(min=if (tv) 57.dp else 74.dp)
+        .onFocusChanged { focused=it.isFocused }.focusRing(controlRadius,Optic.Cinema)
+        .clip(controlRadius).background(fill).clickable(role=Role.Button,onClick=click)
+        .padding(horizontal=if (tv) 9.dp else 3.dp,vertical=9.dp)
+    if (tv) {
+        Row(target,horizontalArrangement=Arrangement.spacedBy(8.dp,Alignment.CenterHorizontally),
+            verticalAlignment=Alignment.CenterVertically) {
+            Icon(button.icon,null,Modifier.size(23.dp),tint=ink)
+            Text(button.title,style=typography.titleMedium,color=ink,maxLines=2,overflow=TextOverflow.Ellipsis)
+        }
+    } else {
+        Column(target,horizontalAlignment=Alignment.CenterHorizontally,
+            verticalArrangement=Arrangement.spacedBy(6.dp,Alignment.CenterVertically)) {
+            Icon(button.icon,null,Modifier.size(23.dp),tint=if (focused) ink else palette.primary)
+            Text(button.title,style=typography.labelMedium,color=ink,maxLines=2,overflow=TextOverflow.Ellipsis)
         }
     }
 }

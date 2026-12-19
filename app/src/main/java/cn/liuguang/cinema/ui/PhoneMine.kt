@@ -30,8 +30,8 @@ import cn.liuguang.cinema.link.LinkService
 import kotlinx.coroutines.flow.drop
 
 @Composable private fun Shortcut(label: String, icon: ImageVector, modifier: Modifier, action: () -> Unit) {
-    Column(modifier.focusRing(radius,Optic.Cinema).clip(radius).clickable(role = Role.Button,onClick = action)
-        .padding(vertical = 10.dp),horizontalAlignment = Alignment.CenterHorizontally,verticalArrangement = Arrangement.spacedBy(6.dp)) {
+    Column(modifier.focusRing(radius,Optic.Cinema,stationary=true).clip(radius).menuAction(action)
+        .padding(vertical = if (LocalLayout.current.small) 6.dp else 10.dp),horizontalAlignment = Alignment.CenterHorizontally,verticalArrangement = Arrangement.spacedBy(6.dp)) {
         Icon(icon,null,Modifier.size(23.dp),tint = pearl)
         Text(label,style = typography.labelMedium,color = pearl,maxLines = 1,overflow = TextOverflow.Ellipsis)
     }
@@ -45,9 +45,9 @@ import kotlinx.coroutines.flow.drop
     onClick: () -> Unit
 ) {
     Row(
-        Modifier.heightIn(min = 34.dp).focusRing(glassPill, Optic.Cinema).clip(glassPill)
+        Modifier.heightIn(min = 34.dp).focusRing(glassPill,Optic.Cinema,stationary=true).clip(glassPill)
             .glass(glassPill, Optic.Cinema, if (active) Color(0xb0122a38) else Color(0x780c1722))
-            .clickable(role = Role.Button, onClick = onClick)
+            .menuAction(onClick)
             .padding(horizontal = 11.dp, vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -59,17 +59,35 @@ import kotlinx.coroutines.flow.drop
     }
 }
 
+private data class RoomSummary(val watched: Int, val favorites: Int, val drives: Int, val bili: Boolean, val downloads: Int)
+
 @Composable internal fun ScreeningRoom(model: CinemaModel, insetCard: Boolean = false, openSearch: () -> Unit) {
-    val revision by model.store.revision.collectAsState()
+    val store = model.store
+    val revision by store.roomRevision.collectAsState()
     val linkStatus by LinkService.status.collectAsState()
-    val counts = remember(revision) { model.store.array("history").length() to model.store.array("favorites").length() }
-    val cloudCount = remember(revision) { Account.read(model.store).count { acc -> !acc.type.server } }
-    val biliSigned = remember(revision) { BiliClient.profile(model.store) != null }
-    val downloadCount = remember(revision) { model.store.json("downloads").length() }
+    // Lists can contain thousands of rows after pairing. Parse off the first
+    // frame and keep only counts. A sign-out invalidates the previous summary.
+    val summary by key(store,revision) {
+        produceState<RoomSummary?>(null) {
+            val next = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                RoomSummary(store.savedFilms("history").size,store.savedFilms("favorites").size,
+                    Account.read(store).count { !it.type.server },BiliClient.profile(store) != null,
+                    store.json("downloads").length())
+            }
+            if (store.roomRevision.value == revision) value = next
+        }
+    }
+    val cloudCount = summary?.drives ?: 0
+    val biliSigned = summary?.bili == true
+    val downloadCount = summary?.downloads ?: 0
     val linkConnected = linkStatus.startsWith("已连接")
-    val narrow = LocalDensity.current.fontScale > 1.21f || LocalLayout.current.width < 332.dp
-    val privacy = remember(revision) { model.store.flag("private") }
-    Box(Modifier.fillMaxWidth().background(ink)) {
+    val layout = LocalLayout.current
+    val compact = !insetCard && (layout.small || layout.height < 560.dp)
+    val narrow = compact || LocalDensity.current.fontScale > 1.21f || layout.width < 332.dp
+    val privacy = remember(store,revision) { store.flag("private") }
+    val metrics = if (privacy) "无痕观看中 · 暂停记录进度与历史"
+        else summary?.let { "看过 ${it.watched} 部   ·   收藏 ${it.favorites} 部" } ?: "看过 — 部   ·   收藏 — 部"
+    Box(Modifier.fillMaxWidth().stageEdge(!insetCard).background(ink)) {
         Backdrop("screening",Modifier.matchParentSize(),Alignment.CenterEnd)
         RoomPhoto(model,Modifier.matchParentSize())
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to ink.copy(.63f),.45f to Color.Transparent,.95f to ink.copy(.38f))))
@@ -86,50 +104,60 @@ import kotlinx.coroutines.flow.drop
                 }
                 LensButton(Icons.Outlined.Search,"查找设置",action = openSearch)
             }
-            Spacer(Modifier.height(24.dp))
-            Text("我的放映室",style = typography.headlineLarge,color = pearl,fontWeight = FontWeight.Bold)
-            Spacer(Modifier.height(6.dp))
-            Text(if(privacy) "无痕观看中 · 暂停记录进度与历史" else "看过 ${counts.first} 部   ·   收藏 ${counts.second} 部",
-                color = pearl.copy(.88f),style = typography.bodyMedium)
-            Spacer(Modifier.height(14.dp))
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                StatusPill(
-                    label = if (linkConnected) "电脑已联动" else "电脑联动",
-                    icon = Icons.Outlined.Devices,
-                    active = linkConnected,
-                    dot = if (linkConnected) Color(0xff71eaba) else null
-                ) { model.go(Screen.Link) }
-                StatusPill(
-                    label = if (cloudCount > 0) "云盘 $cloudCount 个" else "连接云盘",
-                    icon = Icons.Outlined.CloudDone,
-                    active = cloudCount > 0
-                ) { model.go(Screen.Cloud) }
-                StatusPill(
-                    label = if (biliSigned) "B 站已登录" else "B 站",
-                    icon = Icons.Outlined.SmartDisplay,
-                    active = biliSigned
-                ) { model.go(Screen.Bili) }
-                if (downloadCount > 0) {
-                    StatusPill(
-                        label = "离线 $downloadCount 项",
-                        icon = Icons.Outlined.DownloadDone,
-                        active = true
-                    ) { model.go(Screen.Downloads) }
+            if (compact) {
+                // On a short display the full hero would leave all settings
+                // underneath the dock. The same account entries are below.
+                Spacer(Modifier.height(8.dp))
+                if (layout.height >= 540.dp) {
+                    Text(metrics,
+                        color = pearl.copy(.88f),style = typography.bodyMedium)
+                    Spacer(Modifier.height(8.dp))
                 }
+            } else {
+                Spacer(Modifier.height(24.dp))
+                Text("我的放映室",style = typography.headlineLarge,color = pearl,fontWeight = FontWeight.Bold)
+                Spacer(Modifier.height(6.dp))
+                Text(metrics,
+                    color = pearl.copy(.88f),style = typography.bodyMedium)
+                Spacer(Modifier.height(14.dp))
+                Row(
+                    Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StatusPill(
+                        label = if (linkConnected) "电脑已联动" else "电脑联动",
+                        icon = Icons.Outlined.Devices,
+                        active = linkConnected,
+                        dot = if (linkConnected) Color(0xff71eaba) else null
+                    ) { model.go(Screen.Link) }
+                    StatusPill(
+                        label = if (cloudCount > 0) "云盘 $cloudCount 个" else "连接云盘",
+                        icon = Icons.Outlined.CloudDone,
+                        active = cloudCount > 0
+                    ) { model.go(Screen.Cloud) }
+                    StatusPill(
+                        label = if (biliSigned) "B 站已登录" else "B 站",
+                        icon = Icons.Outlined.SmartDisplay,
+                        active = biliSigned
+                    ) { model.go(Screen.Bili) }
+                    if (downloadCount > 0) {
+                        StatusPill(
+                            label = "离线 $downloadCount 项",
+                            icon = Icons.Outlined.DownloadDone,
+                            active = true
+                        ) { model.go(Screen.Downloads) }
+                    }
+                }
+                Spacer(Modifier.height(16.dp))
             }
-            Spacer(Modifier.height(16.dp))
             Row(Modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Cinema,Color(0x970d151f))
-                .padding(vertical = 5.dp),verticalAlignment = Alignment.CenterVertically) {
-                Shortcut(if (narrow) "历史" else "观看记录",Icons.Outlined.History,Modifier.weight(1f)) { model.libraryTab = 0; model.go(Screen.Library) }
-                Shortcut(if (narrow) "收藏" else "我的收藏",Icons.Outlined.BookmarkBorder,Modifier.weight(1f)) { model.libraryTab = 1; model.go(Screen.Library) }
+                .padding(vertical = if (compact) 0.dp else 5.dp),verticalAlignment = Alignment.CenterVertically) {
+                Shortcut(if (narrow) "历史" else "观看记录",Icons.Outlined.History,Modifier.weight(1f)) { model.go(Screen.History) }
+                Shortcut(if (narrow) "收藏" else "我的收藏",Icons.Outlined.BookmarkBorder,Modifier.weight(1f)) { model.go(Screen.Favorites) }
                 Shortcut(if (narrow) "下载" else "离线下载",Icons.Outlined.Download,Modifier.weight(1f)) { model.go(Screen.Downloads) }
                 Shortcut(if (narrow) "组件" else "组件库",Icons.Outlined.Widgets,Modifier.weight(1f)) { model.go(Screen.Widgets) }
             }
         }
-        if (!insetCard) StageEdge(Modifier.align(Alignment.BottomCenter))
     }
 }
 
@@ -159,7 +187,7 @@ import kotlinx.coroutines.flow.drop
         Screen.Sources -> "片源管理"
         else -> item.page.title
     }
-    val value = when(item.page) {
+    val value = if (item.topic != null) item.note else when(item.page) {
         Screen.PlayerSettings -> model.store.string("engine","exo").uppercase() + " · " +
             when (model.store.string("decoder","hardware")) { "soft" -> "软解"; "hardware" -> "硬解"; else -> "自动" }
         Screen.Settings -> when(model.appearance) {
@@ -176,7 +204,7 @@ import kotlinx.coroutines.flow.drop
     val tint = when(index % 4) { 0 -> palette.tertiary; 1 -> palette.secondary; 2 -> LocalPositive.current
         else -> if (LocalGlass.current.light) Color(0xff644baf) else Color(0xffc7b5ff) }
     val large = LocalDensity.current.fontScale > 1.2f || LocalLayout.current.width < 360.dp || link
-    Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).focusRing().clip(radius).clickable(role = Role.Button) { model.go(item.page) }
+    Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).focusRing(stationary=true).clip(radius).menuAction { item.open(model) }
         .padding(horizontal = 12.dp,vertical = 9.dp),verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(11.dp)) {
         Box(Modifier.size(36.dp).glass(controlRadius,Optic.Control,tint.copy(.11f)),contentAlignment = Alignment.Center) {
@@ -189,18 +217,18 @@ import kotlinx.coroutines.flow.drop
 }
 
 @Composable internal fun PhoneMine(model: CinemaModel,preferences: List<Preference>) {
-    val groups = remember { listOf(
-        "观影设置" to listOf(Screen.PlayerSettings,Screen.Settings,Screen.Caption,Screen.Ai),
-        "片源与设备" to listOf(Screen.Sources,Screen.Link,Screen.Cast,Screen.SystemAdapt),
-        "我的服务" to listOf(Screen.Server,Screen.Cloud,Screen.Bili,Screen.Data,Screen.About)
-    ) }
+    val groups = remember { SettingsDirectory.groups.filterNot { it.second == SettingsDirectory.shortcuts } }
     val list = rememberLazyListState()
     val reduce = LocalLayout.current.reduce
     val scrolled by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 70 } }
     var search by rememberSaveable { mutableStateOf(false) }
     var query by rememberSaveable { mutableStateOf("") }
     LaunchedEffect(list) {
-        snapshotFlow { model.reselect }.drop(1).collect { if (reduce) list.scrollToItem(0) else list.animateScrollToItem(0) }
+        snapshotFlow { model.reselect }.drop(1).collect {
+            if (model.screen == Screen.Mine) {
+                if (reduce) list.scrollToItem(0) else list.animateScrollToItem(0)
+            }
+        }
     }
     Box(Modifier.fillMaxSize()) {
         LazyColumn(Modifier.fillMaxSize(), list,contentPadding = PaddingValues(bottom = phoneDockClearance)) {
@@ -253,10 +281,10 @@ import kotlinx.coroutines.flow.drop
     }
     if (search) CinemaSheet("查找设置",{ search = false; query = "" }) {
         Field("输入功能或设置名称",query,limit = 64) { query = it }
-        val filtered = preferences.filter { it.page.title.contains(query,true) || it.note.contains(query,true) }
+        val filtered = preferences.mapNotNull { SettingsDirectory.result(it,query) }
         LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
             items(filtered,key = { it.page.name }) { p ->
-                Entry(p.page.title,p.note,p.icon) { search = false; query = ""; model.go(p.page) }
+                Entry(p.page.title,p.note,p.icon) { search = false; query = ""; p.open(model) }
             }
             if (filtered.isEmpty()) item { Hint("没有符合条件的设置") }
         }

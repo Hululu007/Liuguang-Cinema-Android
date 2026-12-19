@@ -3,6 +3,8 @@ package cn.liuguang.cinema.catalog
 import android.content.Context
 import android.os.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.AuthorizationService
+import cn.liuguang.cinema.platform.FocusIslandNotifier
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -35,7 +37,8 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         return approvedFiles[hash] ?: File(folder,hash).takeIf { it.isFile }?.also { approvedFiles[hash] = it }
     }
 
-    fun isTrusted(site: Site) = approved(site) != null
+    internal fun trustedDigest(site: Site): String? = approved(site)?.name
+    fun isTrusted(site: Site) = trustedDigest(site) != null
     internal suspend fun stage(site: Site, bytes: ByteArray? = null, request: DirectoryRequest? = null): String = withContext(Dispatchers.IO) {
         preparations.withPermit {
             if (!site.requiresDirectory) throw UserProblem("此站点无需目录组件")
@@ -54,7 +57,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 }
             }
             ensureActive()
-            val sha = spec?.verify(data, strictChecksum = site.fromPeer) ?: data.sha256()
+            val sha = spec?.verify(data) ?: data.sha256()
             ensureActive()
             val target = File(folder, sha)
             synchronized(folder) {
@@ -106,7 +109,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         if (script != null) {
             ScriptBundle.restore(script,data)
             if (verifiedScripts.size < 24) verifiedScripts[hash] = data
-        } else DirectoryPackage.parse(site.jar).verify(data, strictChecksum = site.fromPeer)
+        } else DirectoryPackage.parse(site.jar).verify(data)
         val hasNative = if (script == null) DirectoryLibraries.hasNativeEntries(file) else false
         verifiedFiles[hash] = VerifiedStamp(file.length(), file.lastModified(), hasNative)
     }
@@ -137,14 +140,20 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
 
     /** Player, live, proxy and action operations share the same verified isolated process. */
     suspend fun call(site: Site, operation: String, value: String = "", extra: JSONObject = JSONObject(),
-                     linked: Boolean = false): String {
+                     linked: Boolean = false, payload: ((ByteArray) -> Unit)? = null): String {
         val query = JSONObject().put("op",operation).put("value",value).put("page",1)
             .put("filters",JSONObject())
         for (key in extra.keys()) query.put(key, extra.opt(key))
-        return invoke(site, query, linked)
+        check((query.optString("op") == "proxy") == (payload != null))
+        return invoke(site, query, linked,payload)
     }
 
-    private suspend fun invoke(site: Site, query: JSONObject, linked: Boolean): String {
+    // The native Binder pipe polls a file descriptor. A player or an action is
+    // commonly requested on Main, which must stay free for service and UI callbacks.
+    private suspend fun invoke(site: Site, query: JSONObject, linked: Boolean, payload: ((ByteArray) -> Unit)? = null): String =
+        withContext(Dispatchers.IO) { invokeOnWorker(site, query, linked,payload) }
+
+    private suspend fun invokeOnWorker(site: Site, query: JSONObject, linked: Boolean, payload: ((ByteArray) -> Unit)?): String {
         val stamp = sessions.revision
         val file = approved(site) ?: throw UserProblem("此目录组件尚未授权")
         val script = site.scriptSource
@@ -175,24 +184,45 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         val scope = if (linked) "peer" else if (site.fromPeer) "synced" else "local"
         query.put("key",site.key).put("api",site.api)
             .put("site",site.hash).put("ext",site.ext?.toString().orEmpty()).put("jar", file.name)
-        if (!linked && !site.fromPeer && !store.flag("private")) {
-            localCredentials()?.let { query.put("_creds", it) }
-        }
+        // A local import can activate a directory. That is not consent to copy every
+        // account into its preferences or plaintext files. Use the site's own challenge.
+        query.remove("_creds")
         checkedJar(file, site)
         // Local non-peer sources use the crash-isolated native helper process with normal
         // network and persistent per-JAR private storage. Peer/linked sources stay isolated.
         val native = !linked && !site.fromPeer
-        val key = "${if (native) "native" else scope}.${grant(site)}.${file.name}"
+        // The native directory lives in a separate process. Only the host's
+        // current preference may select a public fallback, never site JSON.
+        val dns = if (native) Net.lookup.provider else "system"
+        query.put("_directoryDns",dns)
+        val interactive = native && currentCoroutineContext()[DirectoryGesture] != null &&
+            site.needsWindow(query.optString("op"),query.optString("flag")) && DirectoryForeground.available()
+        // Never accept a capability from component data.
+        query.remove("_window")
+        val key = "${if (native) "native.$dns" else scope}.${grant(site)}.${file.name}"
         var retried = false
         while (true) {
             try {
-                val result = sessions.use(key,stamp,store.flag("private"),native = native) { remote,token ->
+                val result = sessions.use(key,stamp,store.flag("private"),native = native,interactive = interactive,api = site.api) { remote,token ->
+                    val window = if (interactive) java.util.UUID.randomUUID().toString() else ""
+                    if (interactive) query.put("_window",window)
                     val input = query.put("session",token).put("jar",file.name).toString()
                     if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
                     currentCoroutineContext().ensureActive()
-                    withTimeoutOrNull(21_000) {
-                        exchange(remote,file,input)
+                    withTimeoutOrNull(if (interactive) 185_000L else 21_000L) {
+                        exchange(remote,file,input,window,site.name, if (interactive)
+                            cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(query.optString("flag")) else null,payload,
+                            if (native && payload != null) currentCoroutineContext()[ProxyStream] else null)
                     } ?: throw UserProblem("目录响应超时，请重试或更换站点")
+                }
+                val op = query.optString("op")
+                if (interactive && result == DirectoryDetailResult.CLOSED && (op == "detail" || op == "action"))
+                    throw DirectoryDismissed()
+                if (op == "detail") {
+                    if (result == DirectoryDetailResult.EMPTY) {
+                        if (native && site.recommendationShelf) return ""
+                        throw UserProblem("站点没有返回作品详情，请重试或更换来源")
+                    }
                 }
                 if (result.startsWith("!directory/")) {
                     val body = result.substringAfter('/')
@@ -203,9 +233,12 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 }
                 return result
             } catch (e: CancellationException) {
+                if (e is DirectoryDismissed) throw e
                 currentCoroutineContext().ensureActive()
                 throw UserProblem("片源或授权已变化，请重新选择")
             } catch (e: DirectoryPipeException) {
+                if (currentCoroutineContext()[ProxyStream]?.attached == true)
+                    throw UserProblem("直播流已中断，请重试")
                 if (!retried) {
                     retried = true
                     sessions.invalidate(key)
@@ -217,6 +250,8 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 else "目录组件已中断，请更换站点或检查组件版本（$detail）"
                 throw UserProblem(message)
             } catch (e: RemoteException) {
+                if (currentCoroutineContext()[ProxyStream]?.attached == true)
+                    throw UserProblem("直播流已中断，请重试")
                 if (!retried) {
                     retried = true
                     sessions.invalidate(key)
@@ -292,12 +327,66 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         }
     }
 
-    private suspend fun exchange(remote: IDirectory, file: File, query: String): String {
+    internal class DirectoryDismissed : CancellationException("已关闭站点窗口")
+
+    private suspend fun exchange(remote: IDirectory, file: File, query: String, window: String, caption: String, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?): String {
         val job = SupervisorJob(currentCoroutineContext()[Job])
         val scope = CoroutineScope(Dispatchers.IO + job)
         val count = AtomicInteger(0)
+        val offered = java.util.concurrent.atomic.AtomicBoolean()
+        val dismissed = java.util.concurrent.atomic.AtomicBoolean()
+        val requestId = window.ifEmpty { java.util.UUID.randomUUID().toString() }
+        val deadline = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime() + 21_000L)
+        var completed = false
+        // Ownership lives in the host process. Neither account material nor a
+        // free-form notification message crosses the directory Binder interface.
+        var reminder: AuthorizationService.Watch? = null
+        var handedTo: LoginSite? = null
+        val dialogVisible = java.util.concurrent.atomic.AtomicBoolean()
+        fun clearReminder() {
+            reminder?.close()
+            reminder = null
+            handedTo = null
+        }
         try {
             val bridge = object : IReadPublic.Stub() {
+                override fun openLive(): ParcelFileDescriptor? {
+                    if (!job.isActive || relay == null || relay.attached) return null
+                    return mediaPipe(relay,remote,requestId)
+                }
+                override fun showWindow(ticket: String): Boolean =
+                    window.isNotEmpty() && ticket == window && job.isActive && offered.compareAndSet(false,true) &&
+                        DirectoryForeground.show(ticket,caption,provider,!store.flag("private")) { job.isActive && !dismissed.get() }
+                override fun windowState(ticket: String, visible: Boolean) {
+                    if (window.isNotEmpty() && window == ticket && offered.get() && job.isActive) {
+                        dialogVisible.set(visible)
+                        deadline.set(android.os.SystemClock.elapsedRealtime() + if (visible) 180_000L else 21_000L)
+                    }
+                }
+                override fun prepareClient(ticket: String,provider: Int): Boolean {
+                    val site = LoginSite.entries.getOrNull(provider) ?: return false
+                    if (window.isEmpty() || window != ticket || !offered.get() || !job.isActive ||
+                        !dialogVisible.get() || dismissed.get() || store.flag("private")) return false
+                    // Called by a worker, not the UI, while the site is still visible.
+                    return runBlocking {
+                        withTimeoutOrNull(2300) {
+                            withContext(Dispatchers.Main.immediate) {
+                                if (!job.isActive || dismissed.get() || reminder != null) return@withContext false
+                                val watch = AuthorizationService.Watch(context,site)
+                                reminder = watch
+                                handedTo = site
+                                watch.begin()
+                            }
+                        } == true
+                    }
+                }
+                override fun leaveClient(ticket: String) {
+                    if (window.isNotEmpty() && window == ticket && offered.get())
+                        scope.launch(Dispatchers.Main.immediate) { clearReminder() }
+                }
+                override fun cancelWindow(ticket: String) {
+                    if (window.isNotEmpty() && ticket == window) dismissed.set(true)
+                }
                 override fun get(address: String, headers: String): ParcelFileDescriptor? {
                     return bridgeRequest("GET", address, headers, null)
                 }
@@ -328,20 +417,79 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
             try {
                 pipe[1].use { write ->
                     ParcelFileDescriptor.open(file,ParcelFileDescriptor.MODE_READ_ONLY).use { archive ->
-                        remote.read(archive,query,write,bridge)
+                        remote.read(requestId,archive,query,write,bridge)
                     }
                 }
-                val raw = try { receivePipe(pipe[0], 8 * 1024 * 1024) }
+                val raw = try {
+                    receivePipe(pipe[0], 8 * 1024 * 1024,payload) {
+                        if (dismissed.get()) throw DirectoryDismissed()
+                        if (android.os.SystemClock.elapsedRealtime() >= deadline.get())
+                            throw UserProblem("目录响应超时，请重试或更换站点")
+                    }
+                }
                 catch (e: CancellationException) { throw e }
                 catch (e: UserProblem) { throw e }
                 catch (e: Exception) { throw DirectoryPipeException("目录组件已中断", e) }
                 if (raw.isEmpty()) throw DirectoryPipeException("目录进程未返回内容，请检查设备架构和组件版本")
+                completed = true
+                if (dismissed.get()) throw DirectoryDismissed()
                 return raw
             } finally { runCatching { pipe[0].close() } }
-        } finally { job.cancel() }
+        } finally {
+            val returning = completed && currentCoroutineContext().isActive
+            job.cancel()
+            if (!completed) runCatching { remote.cancel(requestId) }
+            if (offered.get()) withContext(NonCancellable + Dispatchers.Main.immediate) {
+                val client = handedTo
+                clearReminder()
+                if (returning && client != null && !dismissed.get() && !DirectoryForeground.available() && !store.flag("private")) {
+                    // Only the site can attest to its own account. A returned pipe or
+                    // dismissed window by itself is not a verified login.
+                    FocusIslandNotifier.showSiteResult(context,store,client,FocusIslandNotifier.SiteResult.CHECK)
+                }
+            }
+        }
     }
 
-    private suspend fun receivePipe(pipe: ParcelFileDescriptor, limit: Int): String {
+    /** Binder hands the writer to the producer. The bounded kernel pipe
+     * takes over backpressure once the short framed prefix has been checked. */
+    private fun mediaPipe(relay: ProxyStream, remote: IDirectory, requestId: String): ParcelFileDescriptor? {
+        val ends = ParcelFileDescriptor.createReliablePipe()
+        val read = ends[0]
+        val accepted = relay.attach(close = {
+            runCatching { read.close() }
+            runCatching { remote.cancel(requestId) }
+        }) { output ->
+            val poll = StructPollfd().apply { fd = read.fileDescriptor; events = OsConstants.POLLIN.toShort() }
+            ParcelFileDescriptor.AutoCloseInputStream(read).use { stream ->
+                val buffer = ByteArray(32*1024)
+                var last = android.os.SystemClock.elapsedRealtime()
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    val available = try { Os.poll(arrayOf(poll),250) }
+                    catch (e: android.system.ErrnoException) { throw IOException("Live source closed",e) }
+                    if (available == 0) {
+                        if (android.os.SystemClock.elapsedRealtime() - last > 21_000L)
+                            throw java.net.SocketTimeoutException("Live source stopped")
+                        continue
+                    }
+                    if (poll.revents.toInt() and (OsConstants.POLLIN or OsConstants.POLLHUP) == 0)
+                        throw IOException("Live source closed")
+                    val count = stream.read(buffer)
+                    if (count < 0) break
+                    output.write(buffer,0,count)
+                    last = android.os.SystemClock.elapsedRealtime()
+                }
+            }
+        }
+        if (accepted) return ends[1]
+        ends.forEach { runCatching { it.close() } }
+        return null
+    }
+
+    private suspend fun receivePipe(pipe: ParcelFileDescriptor, limit: Int, payload: ((ByteArray) -> Unit)?,
+                                    checkDeadline: () -> Unit): String {
+        val binary = if (payload != null) DirectoryProxyFrame.Reader() else null
         val poll = StructPollfd().apply { fd = pipe.fileDescriptor; events = OsConstants.POLLIN.toShort() }
         val out = ByteArrayOutputStream()
         ParcelFileDescriptor.AutoCloseInputStream(pipe).use { stream ->
@@ -349,6 +497,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
             while (true) {
                 while (true) {
                     currentCoroutineContext().ensureActive()
+                    checkDeadline()
                     if (Os.poll(arrayOf(poll), 125) == 0) continue
                     val flags = poll.revents.toInt()
                     if (flags and poll.events.toInt() != 0) break
@@ -357,35 +506,12 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 }
                 val count = stream.read(buffer)
                 if (count < 0) break
+                if (binary != null) { binary.append(buffer,count); continue }
                 if (out.size() + count > limit) throw UserProblem("目录内容过大，请切换站点")
                 out.write(buffer, 0, count)
             }
         }
-        return out.toString(Charsets.UTF_8.name())
-    }
-
-    /** Collects local user cloud/Bili credentials for reuse by local trusted spiders only. Never invoked for peer requests. */
-    private fun localCredentials(): JSONObject? {
-        val creds = JSONObject()
-        val accounts = runCatching { Account.read(store) }.getOrDefault(emptyList())
-        accounts.firstOrNull { it.type == Provider.ALI && (it.refreshToken.isNotBlank() || it.secret.isNotBlank()) }?.let {
-            val tok = it.refreshToken.ifBlank { it.secret }
-            if (tok.length <= 8192) creds.put("ali", tok)
-        }
-        accounts.firstOrNull { it.type == Provider.QUARK && it.secret.isNotBlank() }?.let {
-            if (it.secret.length <= 8192) creds.put("quark", it.secret)
-        }
-        accounts.firstOrNull { it.type == Provider.UC && it.secret.isNotBlank() }?.let {
-            if (it.secret.length <= 8192) creds.put("uc", it.secret)
-        }
-        accounts.firstOrNull { it.type == Provider.BAIDU && it.secret.isNotBlank() }?.let {
-            if (it.secret.length <= 8192) creds.put("baidu", it.secret)
-        }
-        val biliSession = runCatching { store.string("bili.session") }.getOrDefault("")
-        if (biliSession.isNotBlank() && biliSession.length <= 4096) {
-            creds.put("bili", "SESSDATA=$biliSession")
-        }
-        return creds.takeIf { it.length() > 0 }
+        return binary?.finish(requireNotNull(payload)) ?: out.toString(Charsets.UTF_8.name())
     }
 
     companion object { const val MAX_JAR = 64 * 1024 * 1024 }

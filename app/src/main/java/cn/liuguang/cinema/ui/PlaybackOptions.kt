@@ -39,21 +39,87 @@ import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.*
 import kotlinx.coroutines.*
 
+internal object QualityMenu {
+    fun choices(source: List<StreamChoice>): List<StreamChoice> =
+        source.filter { it.url.isNotBlank() }.distinctBy { it.url.trim() }
+    private val writtenFps = Regex("""(?i)\d(?:\.\d+)?\s*(?:fps|帧)""")
+    private val writtenBps = Regex("""(?i)\d\s*[kmg]?b(?:ps|/s|it/s|its/s)""")
+    private fun decimal(value: Double): String =
+        String.format(java.util.Locale.ROOT,"%.2f",value).trimEnd('0').trimEnd('.')
+
+    fun describe(choice: StreamChoice): String = buildList {
+        if (choice.height in 120..16384 && StreamMetrics.labelHeight(choice.name) != choice.height)
+            add("${choice.height}p")
+        if (choice.fps in 1f..480f && !writtenFps.containsMatchIn(choice.name))
+            add(decimal(choice.fps.toDouble()) + " fps")
+        if (choice.bps > 0 && !writtenBps.containsMatchIn(choice.name))
+            add(if (choice.bps >= 1_000_000) decimal(choice.bps/1_000_000.0) + " Mbps"
+                else decimal(choice.bps/1000.0) + " kbps")
+    }.joinToString(" · ")
+
+    class Row(val choice: StreamChoice, val title: String, val detail: String)
+
+    /** Sort only comparable video tracks. Keep the exact objects from the
+     * service so that choosing a track preserves headers and source identity. */
+    fun rows(source: List<StreamChoice>, video: Boolean): List<Row> {
+        val options = choices(source)
+        val ordered = if (video && options.size > 1 && options.all { SourceLadder.height(it) > 0 })
+            options.sortedWith(compareByDescending<StreamChoice> { SourceLadder.height(it) }
+                .thenByDescending { it.fps.takeIf(Float::isFinite) ?: 0f }.thenByDescending { it.bps })
+        else options
+        val labels = ordered.mapIndexed { index, choice ->
+            val title = choice.name.trim().ifEmpty { (if (video) "画质 " else "音质 ") + (index+1) }
+            title to describe(choice)
+        }
+        val counts = labels.groupingBy { it }.eachCount()
+        val seen = mutableMapOf<Pair<String,String>, Int>()
+        return ordered.mapIndexed { index, choice ->
+            val key = labels[index]
+            val description = if (counts.getValue(key) == 1) key.second else {
+                val number = (seen[key] ?: 0) + 1
+                seen[key] = number
+                listOf(key.second,"线路 $number").filter(String::isNotEmpty).joinToString(" · ")
+            }
+            Row(choice,key.first,description)
+        }
+    }
+    fun selected(choice: StreamChoice, active: String): Boolean =
+        active.isNotBlank() && choice.url.trim() == active.trim()
+    fun emptyMessage(ready: Boolean): String = if (ready)
+        "当前片源没有可切换的清晰度、音轨或内嵌字幕。外部字幕可在「字幕与弹幕」添加。"
+    else "正在读取媒体轨道，媒体就绪后显示可选清晰度、音轨与内嵌字幕。"
+}
+
+@Composable internal fun QualityChoice(title: String, description: String, selected: Boolean,
+                                      enabled: Boolean = true, choose: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).focusRing().clip(radius)
+        .selectable(selected = selected, enabled = enabled, role = Role.RadioButton, onClick = choose)
+        .padding(horizontal = 14.dp, vertical = 10.dp), verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        Icon(if (selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked, null,
+            tint = if (!enabled) palette.onSurfaceVariant else if (selected) palette.primary else palette.onSurfaceVariant)
+        Column(Modifier.weight(1f)) {
+            Text(title, style = typography.titleMedium, color = if (enabled) palette.onSurface else palette.onSurfaceVariant)
+            if (description.isNotBlank()) Text(description, style = typography.bodySmall, color = palette.onSurfaceVariant)
+        }
+    }
+}
+
 @Composable internal fun PlayerDrawers(model: CinemaModel, item: Playback, state: Overlay, launch: (String) -> Unit) {
     val layout = LocalLayout.current
     val wide = layout.width >= 600.dp
     val menu = state.drawer
-    var last by remember { mutableStateOf<Drawer?>(null) }
-    SideEffect { if (menu != null) last = menu }
+    var last by remember { mutableStateOf<Pair<Drawer,Int>?>(null) }
+    val panelRoute = menu?.let { it to state.drawerDepth } ?: last
+    SideEffect { if (menu != null) last = panelRoute }
     val enterMs = when { layout.reduce -> 0; layout.tv -> 128; else -> 250 }
     val exitMs = when { layout.reduce -> 0; layout.tv -> 104; else -> 155 }
     val shift = with(LocalDensity.current) { 18.dp.roundToPx() }
     // Keep the remote target legible on the first frame. Avoid compositing a
     // full-screen alpha layer over the decoder surface on large displays.
     AnimatedVisibility(menu != null,
-        enter = if (layout.tv) EnterTransition.None else fadeIn(tween(enterMs,easing = glide)),
-        exit = if (layout.tv) ExitTransition.None else fadeOut(tween(exitMs))) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(.42f)),
+        enter = EnterTransition.None,exit = ExitTransition.None) {
+        Box(Modifier.fillMaxSize().interactiveFrames().background(Color.Black.copy(.42f)),
             contentAlignment = if (wide) Alignment.CenterEnd else Alignment.BottomCenter) {
             Box(Modifier.matchParentSize().focusProperties { canFocus = false }.clickable(indication = null, interactionSource = null,
                 onClickLabel = "关闭面板", onClick = state::dismissDrawer))
@@ -73,7 +139,7 @@ import kotlinx.coroutines.*
                 if (menu != null) { rebound.stop(); settling=false; progress.floatValue=0f }
             }
             val threshold = with(LocalDensity.current) { 54.dp.toPx() }
-            val visible = menu ?: last
+            val visible = panelRoute?.first
             val offset = if (wide) Orientation.Horizontal else Orientation.Vertical
             val drag = rememberDraggableState { movement ->
                 progress.floatValue = (progress.floatValue+movement).coerceIn(0f,threshold*3f)
@@ -112,14 +178,20 @@ import kotlinx.coroutines.*
                     Column(handle, horizontalAlignment = Alignment.CenterHorizontally) {
                         if (!wide) Box(Modifier.padding(top = 9.dp,bottom = 4.dp).size(36.dp,4.dp)
                             .background(palette.onSurfaceVariant.copy(.36f),glassPill))
-                        Row(Modifier.fillMaxWidth().padding(start = if (state.fromMore || visible == Drawer.Match) 0.dp else 14.dp,end = 2.dp)
+                        Row(Modifier.fillMaxWidth().padding(start = if (state.parentDrawer != null) 0.dp else 14.dp,end = 2.dp)
                             .heightIn(min = 56.dp),verticalAlignment = Alignment.CenterVertically) {
-                            if (state.fromMore || visible == Drawer.Match) Tool(Icons.AutoMirrored.Outlined.ArrowBack,
-                                if (visible == Drawer.Match) "返回弹幕" else "返回更多选项",state::backInDrawer)
+                            if (state.parentDrawer != null) Tool(Icons.AutoMirrored.Outlined.ArrowBack,
+                                when (state.parentDrawer) {
+                                    Drawer.Text -> "返回弹幕"
+                                    Drawer.Tools -> "返回播放工具"
+                                    else -> "返回更多选项"
+                                },state::backInDrawer)
                             Text(when {
                                 visible == Drawer.More && layout.tv -> "播放菜单"
                                 visible == Drawer.Episodes && item.live -> "频道与线路"
                                 visible == Drawer.Text && item.audio -> "歌词"
+                                visible == Drawer.Video && item.audio -> "播放核心"
+                                visible == Drawer.Tracks && item.audio -> "音轨"
                                 else -> visible.title
                             }, Modifier.weight(1f),
                                 style = typography.titleLarge,fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
@@ -127,13 +199,22 @@ import kotlinx.coroutines.*
                         }
                     }
                     if (layout.tv) key(visible) { PlaybackOptions(model,item,state,visible,launch) }
-                    else AnimatedContent(visible, transitionSpec = {
-                        val direction = if (targetState==Drawer.More || initialState==Drawer.Match) -1 else 1
+                    else AnimatedContent(requireNotNull(panelRoute),contentKey = { it.first },transitionSpec = {
                         val ms = if (layout.reduce) 0 else 215
-                        (fadeIn(tween(ms*3/4,ms/5)) + slideInHorizontally(tween(ms,easing=glide)) { direction*it/9 }) togetherWith
-                            (fadeOut(tween(ms/2)) + slideOutHorizontally(tween(ms,easing=glide)) { -direction*it/14 }) using
+                        val moveBack = initialState.second > targetState.second
+                        val effect = when {
+                            layout.reduce -> EnterTransition.None togetherWith ExitTransition.None
+                            moveBack -> EnterTransition.None togetherWith slideOutHorizontally(tween(ms,easing=glide)) { it }
+                            else -> slideInHorizontally(tween(ms,easing=glide)) { it } togetherWith
+                                ExitTransition.KeepUntilTransitionsFinished
+                        }
+                        effect.apply { targetContentZIndex = targetState.second.toFloat() } using
                             SizeTransform(clip = true) { _,_ -> tween(ms,easing = glide) }
-                    }, label = "播放面板切换") { page -> PlaybackOptions(model,item,state,page,launch) }
+                    },label = "播放面板切换") { (page,_) ->
+                        Box(Modifier.fillMaxWidth().background(palette.surface.copy(alpha = 1f))) {
+                            PlaybackOptions(model,item,state,page,launch)
+                        }
+                    }
                 }
             }
         }
@@ -170,6 +251,7 @@ import kotlinx.coroutines.*
     val layout = LocalLayout.current
     val player = state.player
     val service = state.engine
+    var trackParameters by remember(player, service.quality) { mutableStateOf(player.trackSelectionParameters) }
     val scope = rememberCoroutineScope()
     val narrow = layout.width < 300.dp || LocalFold.current != null
     val focus = remember(menu) { FocusRequester() }
@@ -199,13 +281,24 @@ import kotlinx.coroutines.*
     if (menu == Drawer.Match) { MatchComments(state,item); return }
     if (layout.tv && menu == Drawer.Episodes) { TvEpisodeChoices(state,item); return }
     LaunchedEffect(menu) {
-        if (layout.tv && menu != Drawer.More && menu != Drawer.Speed && state.drawer == menu)
+        if (layout.tv && menu != Drawer.More && menu != Drawer.Speed && menu != Drawer.Video && state.drawer == menu)
             runCatching { focus.requestFocus() }
     }
+    val videoChoices = if (menu == Drawer.Tracks) remember(item.streams) {
+        QualityMenu.rows(item.streams,video=true)
+    } else emptyList()
+    val audioChoices = if (menu == Drawer.Tracks) remember(item.audioStreams) {
+        QualityMenu.rows(item.audioStreams,video=false)
+    } else emptyList()
     LazyColumn(Modifier.fillMaxWidth().testTag("playback-options").focusRequester(focus), contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         when (menu) {
             Drawer.Match -> Unit
+            Drawer.Cast -> item {
+                Column(Modifier.fillMaxWidth().testTag("cast-devices").imePadding(),verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    CastDevices(model,state::dismissDrawer)
+                }
+            }
             Drawer.Queue -> {
                 val queue = item.queue
                 if (queue != null) {
@@ -233,22 +326,41 @@ import kotlinx.coroutines.*
                 Column(Modifier.fillMaxWidth(),verticalArrangement = Arrangement.spacedBy(14.dp)) { HapticOptions(state,launch) }
             }
             Drawer.More -> {
-                if (layout.tv) item { TvQuickChoices(state,item) }
+                item("shortcuts") { PlaybackShortcuts(state,item) }
+                if (!layout.tv) item { Entry("媒体信息", item.currentLine.name, Icons.Outlined.Info) { state.drawer = Drawer.Info } }
+                item { Entry("播放设置", "自动画质、弱网与续播偏好", Icons.Outlined.Settings) { state.dismissDrawer(); model.go(Screen.PlayerSettings) } }
+            }
+            Drawer.Video -> {
                 item { PlaybackSwitches(model,state,item) }
                 if (!item.audio) item { PictureSwitches(model,state,item) }
-                if (ExternalPlayback.allowed(item)) item {
-                    Entry("外部播放器",if (item.episode.url.startsWith("content://")) "用其他应用打开此文件"
-                        else "用其他应用打开此媒体", Icons.AutoMirrored.Outlined.OpenInNew) {
-                        state.drawer = Drawer.External
+                if (!item.audio) item {
+                    Section("画面比例")
+                    Tags(ratios.map { it.first }, state.ratio) { state.ratio = it }
+                }
+                if (!layout.tv && !item.audio) item {
+                    Entry("锁定画面", "点锁形按钮或返回解锁", Icons.Outlined.Lock) { state.locked = true; state.dismissDrawer() }
+                }
+                if (!layout.tv && !item.audio && narrow) {
+                    item { Entry("画中画","在悬浮小窗中播放",Icons.Outlined.PictureInPictureAlt) { state.dismissDrawer(); state.activity.pip() } }
+                }
+                if (!layout.tv && !item.audio) item {
+                    Entry("竖屏全屏","保持竖屏，隐藏下方选集区",Icons.Outlined.StayCurrentPortrait) {
+                        state.dismissDrawer()
+                        state.expanded = true
+                        state.activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                     }
                 }
-                if (!layout.tv && !item.live) item { Entry("播放速度", "${state.speed}×", Icons.Outlined.Speed) { state.drawer = Drawer.Speed } }
-                if (!layout.tv) item { Entry("定时与循环",service.viewing.sleepLabel,Icons.Outlined.Bedtime) { state.drawer = Drawer.Schedule } }
-                if (!item.live && !item.audio) item {
+            }
+            Drawer.Tools -> {
+                if (!item.live && !state.engine.rollingWindow && !item.audio) item {
                     Entry("片头片尾",if (service.viewing.timing.own) "本片专属" else "跟随全局",Icons.Outlined.Timelapse) { state.drawer = Drawer.Timing }
                 }
-                if (!layout.tv) item { Entry(if (item.audio) "歌词" else "字幕与弹幕", if (item.audio) "导入、匹配与延迟" else "导入、匹配、延迟与屏蔽", Icons.Outlined.ClosedCaption) { state.captions() } }
-                if (!layout.tv) item { Entry(if (item.audio) "音轨" else "清晰度与音轨", if (item.audio) "选择可用音轨" else "视频、音频与内嵌字幕", Icons.Outlined.Tune) { state.drawer = Drawer.Tracks } }
+                if (item.episode.url.web() && item.cacheId.isEmpty() && !item.live && !state.engine.rollingWindow && !item.film.site.startsWith("ephemeral:")) item {
+                    Entry("下载本集", "离线文件保存在本机", Icons.Outlined.Download) {
+                        model.work { Offline.add(context,item,model.store.string("downloadHeight").toIntOrNull() ?: 0); model.alert("已加入下载管理") }
+                        state.dismissDrawer()
+                    }
+                }
                 if (item.film.site == "local" && !item.audio && !item.live && !item.discImage && item.episode.url.startsWith("content://")) item {
                     Entry("导出片段","从当前位置截取 5 至 15 秒",Icons.Outlined.ContentCut) {
                         player.pause()
@@ -260,44 +372,13 @@ import kotlinx.coroutines.*
                         state.drawer = Drawer.Haptic
                     }
                 }
-                if (!layout.tv && state.canSwitch(item)) item {
-                    Entry("换源",model.catalog.find(item.film.site)?.name.orEmpty(),Icons.Outlined.SwapHoriz) { state.drawer = Drawer.Sources }
-                }
-                if (!layout.tv && item.hasChoices)
-                    item { Entry(if(item.live) "频道与线路" else "选集与线路", item.episode.name, Icons.AutoMirrored.Outlined.PlaylistPlay) { state.drawer = Drawer.Episodes } }
-                if (!item.audio) item {
-                    Section("画面比例")
-                    Tags(ratios.map { it.first }, state.ratio) { state.ratio = it }
-                }
-                if (!layout.tv && !item.audio) item {
-                    Entry("锁定画面", "点锁形按钮或返回解锁", Icons.Outlined.Lock) { state.locked = true; state.dismissDrawer() }
-                }
-                if (!layout.tv && !item.audio && narrow) {
-                    item { Entry("画中画","在悬浮小窗中播放",Icons.Outlined.PictureInPictureAlt) { state.dismissDrawer(); state.activity.pip() } }
-                    item { Entry("投屏","选择播放设备",Icons.Outlined.Cast) { state.dismissDrawer(); model.go(Screen.Cast) } }
-                }
-                item { Entry("媒体信息", item.currentLine.name, Icons.Outlined.Info) { state.drawer = Drawer.Info } }
-                if (item.episode.url.web() && item.cacheId.isEmpty() && !item.live && !item.film.site.startsWith("ephemeral:")) item {
-                    Entry("下载本集", "离线文件保存在本机", Icons.Outlined.Download) {
-                        model.work { Offline.add(context,item,model.store.string("downloadHeight").toIntOrNull() ?: 0); model.alert("已加入下载管理") }
-                        state.dismissDrawer()
-                    }
-                }
-                if (!layout.tv && !item.audio) item {
-                    Entry("竖屏全屏","保持竖屏，隐藏下方选集区",Icons.Outlined.StayCurrentPortrait) {
-                        state.dismissDrawer()
-                        state.expanded = true
-                        state.activity.requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                if (ExternalPlayback.allowed(item)) item {
+                    Entry("外部播放器",if (item.episode.url.startsWith("content://")) "用其他应用打开此文件"
+                        else "用其他应用打开此媒体", Icons.AutoMirrored.Outlined.OpenInNew) {
+                        state.drawer = Drawer.External
                     }
                 }
                 item { Entry("打开媒体或磁力链接", "播放其他内容", Icons.Outlined.AddLink) { state.dismissDrawer(); model.promptStream = true } }
-                if (item.cast != null) item {
-                    Entry("断开电脑投屏", "将播放交还电脑", Icons.Outlined.CastConnected) {
-                        state.dismissDrawer()
-                        model.receiver.cancel()
-                    }
-                } else item { Entry("投屏", "选择目标设备", Icons.Outlined.Cast) { state.dismissDrawer(); model.go(Screen.Cast) } }
-                item { Entry("播放设置", "解码、渲染与后台播放", Icons.Outlined.Settings) { state.dismissDrawer(); model.go(Screen.PlayerSettings) } }
             }
             Drawer.Episodes -> {
                 if (!item.audio) item { VideoChoices(state,item) }
@@ -439,44 +520,102 @@ import kotlinx.coroutines.*
                 }
             }
             Drawer.Tracks -> {
-                if (item.streams.isNotEmpty()) {
+                if (item.liveTiers.isNotEmpty()) {
+                    val automatic = service.canAdaptSource && service.sourceAutomatic
+                    val current = item.liveTiers.firstOrNull { it.selected(item) }
+                    item { Section("直播画质") }
+                    if (service.canAdaptSource) item {
+                        QualityChoice("自动",if (automatic) "当前 · ${current?.name.orEmpty()}，持续卡顿时降档"
+                            else "保持当前线路，持续卡顿时降低画质",automatic) {
+                            service.automaticStream(item)
+                            state.dismissDrawer()
+                        }
+                    }
+                    items(item.liveTiers.size) { index ->
+                        val choice = item.liveTiers[index]
+                        val selected = choice.selected(item)
+                        QualityChoice(choice.name,when {
+                            selected && automatic -> "自动选中，点按锁定"
+                            selected -> "当前直播画质"
+                            else -> "切换后从直播位置播放"
+                        },selected && !automatic) {
+                            service.changeLiveTier(item,choice)
+                            state.dismissDrawer()
+                        }
+                    }
+                }
+                if (videoChoices.isNotEmpty()) {
+                    val automatic = service.canAdaptSource && service.sourceAutomatic
+                    val current = videoChoices.firstOrNull { QualityMenu.selected(it.choice,item.stream) }
                     item { Section("片源画质") }
-                    items(item.streams.size) { index ->
-                        val choice=item.streams[index]
-                        val selected=choice.url==item.stream
-                        Entry(choice.name,if(selected) "当前画质" else "从当前进度切换",
-                            if(selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked) {
-                            if(!selected) service.changeStream(item,choice)
+                    if (service.canAdaptSource) item {
+                        QualityChoice("自动", if (automatic) current?.let { "当前 · ${it.title}，按网速与缓冲调整" } ?: "按网速与缓冲调整"
+                            else "优先保留分辨率，网速恢复后逐步升档",automatic) {
+                            service.automaticStream(item)
+                            state.dismissDrawer()
+                        }
+                    }
+                    items(videoChoices.size) { index ->
+                        val option = videoChoices[index]
+                        val choice = option.choice
+                        val selected = QualityMenu.selected(choice, item.stream)
+                        val detail = option.detail
+                        val label = when {
+                            selected && automatic -> "自动选中，点按锁定"
+                            selected -> "当前画质"
+                            detail.isBlank() -> "从当前进度切换"
+                            else -> ""
+                        }
+                        QualityChoice(option.title,
+                            listOf(detail,label).filter(String::isNotBlank).joinToString(" · "),
+                            selected && !automatic, choice.url.web() && item.cast == null && !item.live && item.cacheId.isBlank()) {
+                            service.changeStream(item, choice)
                             state.dismissDrawer()
                         }
                     }
                 }
-                if (item.audioStreams.isNotEmpty()) {
+                if (audioChoices.isNotEmpty()) {
                     item { Section("片源音质") }
-                    items(item.audioStreams.size) { index ->
-                        val choice=item.audioStreams[index]
-                        val selected=choice.url==item.audioStream
-                        Entry(choice.name,if(selected) "当前音质" else "原位切换音质",
-                            if(selected) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked) {
-                            if(!selected) service.changeAudioStream(item,choice)
+                    items(audioChoices.size) { index ->
+                        val option = audioChoices[index]
+                        val choice = option.choice
+                        val selected = QualityMenu.selected(choice, item.audioStream)
+                        val label = if (selected) "当前音质" else "原位切换音质"
+                        QualityChoice(option.title, listOf(option.detail,label).filter(String::isNotBlank).joinToString(" · "),
+                            selected, choice.url.web() && item.cast == null && !item.live && item.cacheId.isBlank()) {
+                            if (!selected) service.changeAudioStream(item, choice)
                             state.dismissDrawer()
                         }
                     }
                 }
-                if (item.streams.isEmpty() && item.audioStreams.isEmpty() && service.quality.isEmpty)
-                    item { Hint("媒体就绪后可在这里选择音轨和字幕。") }
+                if (item.liveTiers.isEmpty() && videoChoices.isEmpty() && audioChoices.isEmpty() && service.quality.groups.none { it.length > 0 })
+                    item { Hint(QualityMenu.emptyMessage(player.playbackState == androidx.media3.common.Player.STATE_READY || service.ended)) }
                 listOf(C.TRACK_TYPE_VIDEO to "清晰度", C.TRACK_TYPE_AUDIO to "音轨", C.TRACK_TYPE_TEXT to "内嵌字幕").forEach { (type, name) ->
-                    val groups = service.quality.groups.filter { it.type == type }
-                    val singleVideo=type==C.TRACK_TYPE_VIDEO && groups.sumOf { it.length }==1 && item.streams.size>1
+                    val groups = service.quality.groups.filter { it.type == type && it.length > 0 }.distinctBy { it.mediaTrackGroup }
+                    val singleVideo = type == C.TRACK_TYPE_VIDEO && groups.sumOf { it.length } == 1 && (videoChoices.size > 1 || item.liveTiers.isNotEmpty())
                     if (groups.isNotEmpty() && !singleVideo) {
+                        val disabled = trackParameters.disabledTrackTypes.contains(type)
+                        val automatic = !disabled && (type != C.TRACK_TYPE_VIDEO || !trackParameters.forceHighestSupportedBitrate) &&
+                            groups.none { trackParameters.overrides.containsKey(it.mediaTrackGroup) }
                         item {
-                            Section(name, action = "自动") {
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                    .clearOverridesOfType(type).setTrackTypeDisabled(type, false).build()
+                            Section(name)
+                            val hint = when {
+                                type != C.TRACK_TYPE_VIDEO -> "由播放器选择可用$name"
+                                groups.sumOf { it.length } == 1 -> "片源仅提供一档画质"
+                                trackParameters.forceHighestSupportedBitrate -> "当前优先最高画质，点按开启自适应"
+                                else -> "根据实时网速和缓冲余量调整"
                             }
-                            if (type == C.TRACK_TYPE_TEXT) TextButton({
-                                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, true).build()
-                            }) { Text("关闭内嵌字幕") }
+                            QualityChoice("自动",hint,automatic) {
+                                trackParameters = player.trackSelectionParameters.buildUpon()
+                                    .apply { if (type == C.TRACK_TYPE_VIDEO) setForceHighestSupportedBitrate(false) }
+                                    .clearOverridesOfType(type).setTrackTypeDisabled(type, false).build()
+                                player.trackSelectionParameters = trackParameters
+                                if (type == C.TRACK_TYPE_TEXT) { state.subtitle = emptyList(); state.showText = true }
+                            }
+                            if (type == C.TRACK_TYPE_TEXT) QualityChoice("关闭内嵌字幕", "不影响外部字幕", disabled) {
+                                trackParameters = player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, true).build()
+                                player.trackSelectionParameters = trackParameters
+                            }
                         }
                         groups.forEach { group ->
                             items(group.length) { i ->
@@ -487,15 +626,19 @@ import kotlinx.coroutines.*
                                     if (fmt.channelCount > 0) "${fmt.channelCount} 声道" else null,
                                     if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else null).distinct().joinToString(" · ")
                                 val supported = group.isTrackSupported(i)
-                                Entry(title.ifBlank { "$name ${i+1}" }, if (supported) fmt.sampleMimeType.orEmpty() else "设备不支持此轨道",
-                                    if (group.isTrackSelected(i)) Icons.Outlined.CheckCircle else Icons.Outlined.RadioButtonUnchecked) {
-                                    if (supported) {
-                                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
-                                            .setTrackTypeDisabled(type, false)
-                                            .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i)).build()
-                                        if (type == C.TRACK_TYPE_TEXT) { state.subtitle = emptyList(); state.showText = true }
-                                        state.dismissDrawer()
-                                    }
+                                val selected = !disabled && !automatic &&
+                                    trackParameters.overrides[group.mediaTrackGroup]?.trackIndices?.contains(i) == true
+                                val description = if (!supported) "设备不支持此轨道" else
+                                    listOf(if (automatic && group.isTrackSelected(i)) "自动选中" else "", fmt.sampleMimeType.orEmpty())
+                                        .filter(String::isNotBlank).joinToString(" · ")
+                                QualityChoice(title.ifBlank { "$name ${i+1}" }, description, selected, supported) {
+                                    trackParameters = player.trackSelectionParameters.buildUpon()
+                                        .setTrackTypeDisabled(type, false)
+                                        .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i)).build()
+                                    if (type == C.TRACK_TYPE_VIDEO) service.lockVideoTrack(item)
+                                    player.trackSelectionParameters = trackParameters
+                                    if (type == C.TRACK_TYPE_TEXT) { state.subtitle = emptyList(); state.showText = true }
+                                    state.dismissDrawer()
                                 }
                             }
                         }

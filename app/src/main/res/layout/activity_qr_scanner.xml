@@ -11,6 +11,7 @@
         android:layout_height="match_parent" />
 
     <cn.liuguang.cinema.ui.QrScannerOverlay
+        android:id="@+id/qrMask"
         android:layout_width="match_parent"
         android:layout_height="match_parent" />
 
@@ -27,6 +28,7 @@
         android:background="@drawable/bg_qr_bottom" />
 
     <LinearLayout
+        android:id="@+id/qrControls"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical"
@@ -42,10 +44,10 @@
 
             <ImageButton
                 android:id="@+id/qrBack"
-                android:layout_width="42dp"
-                android:layout_height="42dp"
+                android:layout_width="48dp"
+                android:layout_height="48dp"
                 android:background="@drawable/bg_qr_circle"
-                android:contentDescription="返回"
+                android:contentDescription="@string/scanner_back"
                 android:padding="10dp"
                 android:src="@drawable/ic_qr_back" />
 
@@ -61,7 +63,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:fontFamily="sans-serif-medium"
-                    android:text="扫描二维码"
+                    android:text="@string/scanner_title"
                     android:textColor="#FFFFFFFF"
                     android:textSize="18sp" />
 
@@ -71,13 +73,14 @@
                     android:layout_height="wrap_content"
                     android:layout_marginTop="2dp"
                     android:maxLines="2"
-                    android:text="将二维码放入取景框内，自动识别"
+                    android:text="@string/scanner_prompt"
                     android:textColor="#B8C4D9"
                     android:textSize="12sp" />
             </LinearLayout>
         </LinearLayout>
 
         <Space
+            android:id="@+id/qrSpace"
             android:layout_width="match_parent"
             android:layout_height="0dp"
             android:layout_weight="1" />
@@ -93,7 +96,7 @@
             android:paddingEnd="12dp"
             android:textColor="#D8E8FF"
             android:textSize="12sp"
-            android:visibility="gone" />
+            android:visibility="visible" />
 
         <LinearLayout
             android:layout_width="match_parent"
@@ -105,7 +108,7 @@
             <LinearLayout
                 android:id="@+id/qrTorch"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_qr_pill"
                 android:clickable="true"
@@ -119,7 +122,7 @@
                     android:id="@+id/qrTorchIcon"
                     android:layout_width="18dp"
                     android:layout_height="18dp"
-                    android:contentDescription="手电筒"
+                    android:contentDescription="@string/scanner_flash"
                     android:src="@drawable/ic_qr_torch" />
 
                 <TextView
@@ -127,7 +130,7 @@
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
-                    android:text="手电筒"
+                    android:text="@string/scanner_flash"
                     android:textColor="#FFFFFFFF"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -139,7 +142,7 @@
             <LinearLayout
                 android:id="@+id/qrGallery"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_qr_pill"
                 android:clickable="true"
@@ -152,14 +155,14 @@
                 <ImageView
                     android:layout_width="18dp"
                     android:layout_height="18dp"
-                    android:contentDescription="相册选图"
+                    android:contentDescription="@string/scanner_album"
                     android:src="@drawable/ic_qr_gallery" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
-                    android:text="相册选图"
+                    android:text="@string/scanner_album"
                     android:textColor="#FFFFFFFF"
                     android:textSize="12sp" />
             </LinearLayout>
@@ -171,7 +174,7 @@
             <LinearLayout
                 android:id="@+id/qrManual"
                 android:layout_width="0dp"
-                android:layout_height="40dp"
+                android:layout_height="48dp"
                 android:layout_weight="1"
                 android:background="@drawable/bg_qr_pill"
                 android:clickable="true"
@@ -184,14 +187,14 @@
                 <ImageView
                     android:layout_width="18dp"
                     android:layout_height="18dp"
-                    android:contentDescription="手动输入"
+                    android:contentDescription="@string/scanner_manual"
                     android:src="@drawable/ic_qr_keyboard" />
 
                 <TextView
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
                     android:layout_marginStart="6dp"
-                    android:text="手动输入"
+                    android:text="@string/scanner_manual"
                     android:textColor="#FFFFFFFF"
                     android:textSize="12sp" />
             </LinearLayout>

@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.*
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material.icons.outlined.*
@@ -167,7 +169,7 @@ import kotlinx.coroutines.delay
             TextButton({ state.drawer = Drawer.Speed }) { Text("${state.speed}×",color = pearl) }
             button(Icons.Outlined.Bedtime,"定时暂停",timed) { state.drawer = Drawer.Schedule }
             button(Icons.Outlined.Subtitles,"歌词设置") { state.drawer = Drawer.Text }
-            button(if (state.muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+            button(if (state.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
                 if (state.muted) "取消静音" else "静音") { state.mute() }
         }
     }
@@ -209,7 +211,7 @@ import kotlinx.coroutines.delay
                 }
             }
             @Composable fun sleeve(space: Modifier) {
-                Crossfade(showLyrics,space,animationSpec = tween(if (layout.reduce) 0 else 240),label = "唱片和歌词") { text ->
+                JoinedPages(showLyrics,listOf(false,true),space,onSwipe = { if (showLyrics != it) toggle() }) { text ->
                     if (text) LyricLines(state,Modifier.fillMaxSize(),wide || small)
                     else Box(Modifier.fillMaxSize().clickable(role = Role.Button,onClickLabel = "查看歌词",onClick = { toggle() }),
                         contentAlignment = Alignment.Center) {

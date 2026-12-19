@@ -3,6 +3,9 @@ package cn.liuguang.cinema.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.*
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.Animatable
+import cn.liuguang.cinema.data.Vault
+import cn.liuguang.cinema.player.DanmakuStyle
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.ui.graphics.graphicsLayer
@@ -26,6 +29,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.*
@@ -67,11 +72,19 @@ private val playbackRows = listOf(
         "EXO 识别杜比视界、PQ 和 HLG 时使用 Surface。HDR 优先始终使用 Surface，直出能力取决于屏幕和解码器。"),
     PlayerChoice("清晰度增强","clarity",false,"EXO · 双尺度增强 SDR 细节，4K 和高帧率直出。"),
     PlayerChoice("色彩还原","restoreColor",false,"屏幕不支持时，EXO 将兼容的 HDR 画面映射为 SDR。"),
-    PlayerChoice("自适应码率","adaptive",true,"EXO 根据下载速度和缓冲余量自动调整多档 HLS、DASH 的码率。关闭后优先最高支持档。单档媒体无法生成新码率。"),
+    PlayerChoice("自适应码率","adaptive",true,"EXO 按网速和缓冲调整 HLS、DASH 及可比较的片源画质。手动选档会锁定本集，点「自动」可恢复。单档片源保持原画质。"),
     PlayerChoice("弱网优化","weak",false,"增加重新起播前的缓冲，降低自适应带宽预算，延长临时故障的重试时间。低速网络会自动保守缓冲。"),
     PlayerChoice("翻面暂停","faceDown",false,"播放视频时将手机屏幕朝下平放约一秒即可暂停。翻回时保持暂停。只在前台生效，画中画、锁定和音频模式下不启用。"),
     PlayerChoice("预存与回拖","preload",true,"使用有大小限制的播放缓存。在非计费网络上，点播接近片尾、缓冲充足时可预取下一集开头。直播、临时授权链接和带账号的请求不预取。")
 )
+
+// On first use a read can involve opening the encrypted file and Android
+// KeyStore. Run this only on a worker while the local settings menu is idle.
+internal fun cachePlayerChoices(store: Vault) {
+    playbackRows.forEach { store.string(it.key) }
+    PlaybackOptions.read(store)
+    DanmakuStyle.read(store)
+}
 
 private val quickRows = playbackRows.filter { it.key in setOf("engine","decoder","render") }
 
@@ -81,6 +94,10 @@ private val quickRows = playbackRows.filter { it.key in setOf("engine","decoder"
     val layout = LocalLayout.current
     val scale = LocalDensity.current.fontScale
     val constrained = service.videoSurface && options.rendering == "texture"
+    val engineEntry = remember { FocusRequester() }
+    LaunchedEffect(layout.tv) {
+        if (layout.tv && state.drawer == Drawer.Video) engineEntry.requestFocus()
+    }
     BoxWithConstraints(Modifier.fillMaxWidth().testTag("playback-switches")) {
         val stacked = maxWidth < 283.dp * scale
         Column(verticalArrangement = Arrangement.spacedBy(if (stacked) 10.dp else 5.dp)) {
@@ -115,10 +132,12 @@ private val quickRows = playbackRows.filter { it.key in setOf("engine","decoder"
                             }
                             Box(Modifier.weight(1f).heightIn(min=if(layout.tv) 46.dp else 48.dp)
                                 .testTag("play-${row.key}-$value")
+                                .then(if (layout.tv && row.key=="engine" && selected)
+                                    Modifier.focusRequester(engineEntry) else Modifier)
                                 .onFocusChanged { highlighted=it.isFocused }.focusRing(controlRadius)
                                 .clip(controlRadius).background(fill).semantics { this.selected=selected }
                                 .clickable(role=Role.RadioButton) {
-                                    if (service.current === item && state.drawer == Drawer.More) {
+                                    if (service.current === item && state.drawer == Drawer.Video) {
                                         if (row.key=="engine") {
                                             if (!selected) service.changeEngine(value)
                                             state.dismissDrawer()
@@ -165,7 +184,7 @@ private val pictureKeys = setOf("clarity","restoreColor")
                 else -> "当前画面保持直出"
             }
             PictureSwitch(row,checked,caption) { value ->
-                if (service.current === item && state.drawer == Drawer.More) {
+                if (service.current === item && state.drawer == Drawer.Video) {
                     service.changeVideoOption(item,row.key,value.toString())
                     model.playback = service.current
                 }
@@ -197,7 +216,6 @@ private val pictureKeys = setOf("clarity","restoreColor")
     val values = remember(revision) { playbackRows.associateWith { store.string(it.key,it.initial) } }
     val options = remember(revision) { PlaybackOptions.read(store) }
     var edit by remember { mutableStateOf<PlayerChoice?>(null) }
-    val tint = Brush.linearGradient(listOf(LocalPositive.current.copy(.21f), palette.secondary.copy(.11f), LocalPositive.current.copy(.34f)))
     fun close() {
         val service = PlaybackService.instance.value
         if (service?.current != null && (service.pendingVideo ?: service.options) != PlaybackOptions.read(store)) {
@@ -207,34 +225,28 @@ private val pictureKeys = setOf("clarity","restoreColor")
         model.back()
     }
     BackHandler(model.screen == Screen.PlayerSettings && edit == null) { close() }
-    if (!layout.rail) {
-        PhonePlayerSettings(model,options,values,{ close() }) { edit = it }
-    } else Column(Modifier.fillMaxSize().background(tint)) {
-        Head("播放设置", { close() }) {
-            Tool(Icons.Outlined.ClosedCaption,"字幕与弹幕") { model.go(Screen.Caption) }
+    SettingsPage(model,Screen.PlayerSettings,back=::close,actions={
+        Tool(Icons.Outlined.ClosedCaption,"字幕与弹幕") { model.go(Screen.Caption) }
+    }) { groups,term ->
+        if (term.isEmpty() && "common" in groups && !layout.small && !layout.tv) {
+            section("summary") { PlayerSummary(options) }
         }
-        LazyVerticalGrid(GridCells.Adaptive(350.dp), contentPadding = PaddingValues(layout.edge, 8.dp, layout.edge, 28.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp), horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
-            items(playbackRows, key = { it.key }) { row ->
-                val raw = values[row].orEmpty()
-                val value = row.labels.getOrNull(row.values.indexOf(raw)) ?: raw.ifBlank { "系统默认" }
-                val display = if (row.key == "render" && options.surface && raw != "surface") "Surface · 自动" else value
-                if (row.key in pictureKeys) {
-                    Box(Modifier.glass(controlRadius,Optic.Control)) {
-                        PictureSwitch(row,raw.toBoolean(),row.description) { store.put(row.key,it) }
+        SettingsDirectory.topics(Screen.PlayerSettings).forEach { topic ->
+            if (topic.id in groups) section("player-" + topic.id) {
+                val keys = playbackGroups.getValue(topic.id).filterNot { layout.tv && it == "faceDown" }
+                if (!(layout.tv || layout.tablet) || term.isNotEmpty()) Section(topic.title)
+                if (keys.isNotEmpty() && topic.id != "control") PlayerRows(model,options,keys,values) { edit = it }
+                when (topic.id) {
+                    "control" -> {
+                        PlaybackBehaviour(model)
+                        if (keys.isNotEmpty()) PlayerRows(model,options,keys,values) { edit = it }
                     }
-                } else Row(Modifier.fillMaxWidth().heightIn(min = if (layout.tv) 60.dp else 54.dp).focusRing(controlRadius)
-                    .clip(controlRadius).glass(controlRadius,Optic.Control,LocalGlass.current.glass.copy(.54f))
-                    .clickable(role = Role.Button) { edit = row }.padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(row.title, Modifier.weight(1f),style = typography.titleMedium)
-                    Text(display, Modifier.widthIn(max = 156.dp), style = typography.bodyLarge, color = palette.secondary, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    "sound" -> Panel { Entry("字幕与弹幕","字号、屏蔽与智能字幕",Icons.Outlined.ClosedCaption) { model.go(Screen.Caption) } }
+                    "network" -> Panel { Entry("网盘与网络","网盘加速、DNS 与局域网",Icons.Outlined.NetworkCheck) { model.openSetting(Screen.Settings,"network") } }
                 }
             }
-            item(span = { GridItemSpan(maxLineSpan) }) {
-                Hint("设置保存在本机。退出此页后，正在播放的媒体会按新设置恢复进度。")
-            }
         }
+        section("notice") { Hint("离开本页时应用更改。正在播放的影片会从原进度继续。") }
     }
     edit?.let { row ->
         Form(row.title, { edit = null }) {
@@ -266,123 +278,103 @@ private val pictureKeys = setOf("clarity","restoreColor")
     }
 }
 
-private data class PlaybackGroup(val title: String,val icon: ImageVector,val keys: List<String>)
-private val playerGroups = listOf(
-    PlaybackGroup("画面与解码",Icons.Outlined.Tune,listOf("engine","decoder","render","aspect","color","clarity","restoreColor")),
-    PlaybackGroup("字幕与声音",Icons.Outlined.ClosedCaption,listOf("subtitlePlain","danmaku","mix","backgroundMode","aac","tunnel")),
-    PlaybackGroup("线路与缓冲",Icons.Outlined.NetworkCheck,listOf("routes","adaptive","buffer","weak","preload","ua")),
-    PlaybackGroup("手势与感应",Icons.Outlined.ScreenRotation,listOf("faceDown"))
+internal val playbackGroups = linkedMapOf(
+    "common" to listOf("engine","decoder","adaptive","weak","backgroundMode"),
+    "picture" to listOf("aspect","color","restoreColor","clarity","render","tunnel"),
+    "sound" to listOf("mix","aac","subtitlePlain","danmaku"),
+    "network" to listOf("routes","buffer","preload","ua"),
+    "control" to listOf("faceDown")
 )
+/** There is just one text node per row. Build a clock and a layer only if
+ * the displayed value changes after the row has already been seen. */
+@Composable private fun Modifier.choiceChange(value: String, duration: Int): Modifier {
+    val last = remember { arrayOf(value) }
+    val shift = remember(value,duration) {
+        if (duration > 0 && last[0] != value) Animatable(1f) else null
+    }
+    SideEffect { last[0] = value }
+    if (shift == null) return this
+    var moving by remember(shift) { mutableStateOf(true) }
+    LaunchedEffect(shift) {
+        shift.animateTo(0f,tween(duration,easing=glide))
+        moving = false
+    }
+    return if (moving) graphicsLayer { translationY = size.height*.24f*shift.value } else this
+}
 
-@Composable private fun PhonePlayerSettings(model: CinemaModel, options: PlaybackOptions,
-                                           values: Map<PlayerChoice,String>, back: () -> Unit, edit: (PlayerChoice) -> Unit) {
+@Composable private fun PlayerSummary(options: PlaybackOptions) {
     val layout = LocalLayout.current
-    val list = rememberLazyListState()
     val sky = LocalDaylight.current
     val context = LocalContext.current
     val plan = remember(options.multiplier,options.weakNetwork) { BufferPlan.choose(context,options,false) }
     val narrow = layout.width < 335.dp || LocalDensity.current.fontScale > 1.32f
-    val raised by remember { derivedStateOf { list.firstVisibleItemIndex > 0 || list.firstVisibleItemScrollOffset > 28 } }
     val duration = if (layout.reduce) 0 else 210
-    val tint by animateColorAsState(if (raised) palette.surface.copy(.95f) else Color.Transparent,
-        tween(duration,easing=glide),label="设置标题栏")
-    val inset = layout.edge
-    Column(Modifier.fillMaxSize()) {
-        Row(Modifier.fillMaxWidth().background(tint).padding(horizontal=6.dp,vertical=4.dp),
-            verticalAlignment=Alignment.CenterVertically) {
-            Tool(Icons.AutoMirrored.Outlined.ArrowBack,"返回",back)
-            Text("播放设置",Modifier.weight(1f).padding(horizontal=5.dp),style=typography.headlineSmall,
-                maxLines=1,overflow=TextOverflow.Ellipsis)
-            Tool(Icons.Outlined.ClosedCaption,"字幕与弹幕") { model.go(Screen.Caption) }
+    // The scene is confined to the right of this piece of glass. All controls,
+    // text and system bars draw on the current theme, including both light modes.
+    val canvas = palette.surface
+    Box(Modifier.fillMaxWidth().clip(largeRadius).background(canvas).testTag("player-summary")) {
+        Box(Modifier.matchParentSize()) {
+            Backdrop(if (sky.summer) sky.landing else if (sky.light) "projector" else "theatre",
+                Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(.68f),Alignment.Center)
+            Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
+                0f to canvas,.34f to canvas,.63f to canvas.copy(.86f),1f to canvas.copy(.12f)))
+                .glass(largeRadius,Optic.Card,Color.Transparent))
         }
-        LazyColumn(Modifier.fillMaxSize(),list,contentPadding=PaddingValues(
-            start=inset,end=inset,top=8.dp,bottom=28.dp),verticalArrangement=Arrangement.spacedBy(18.dp)) {
-            item("summary") {
-                // The scene is confined to the right of this piece of glass. All controls,
-                // text and system bars draw on the current theme, including both light modes.
-                val canvas = palette.surface
-                Box(Modifier.fillMaxWidth().clip(largeRadius).background(canvas).testTag("player-summary")) {
-                    Box(Modifier.matchParentSize()) {
-                        Backdrop(if (sky.summer) sky.landing else if (sky.light) "projector" else "theatre",
-                            Modifier.align(Alignment.CenterEnd).fillMaxHeight().fillMaxWidth(.68f).graphicsLayer {
-                                val move = if(layout.reduce) 0f else list.firstVisibleItemScrollOffset.coerceAtMost(200) / 200f
-                                scaleX = 1.08f + .05f*move
-                                scaleY = scaleX
-                                translationY = move*size.height*.05f
-                            },Alignment.Center)
-                        Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
-                            0f to canvas,.34f to canvas,.63f to canvas.copy(.86f),1f to canvas.copy(.12f)))
-                            .glass(largeRadius,Optic.Card,Color.Transparent))
-                    }
-                    Column(Modifier.fillMaxWidth(if(narrow) .86f else .77f).padding(16.dp),
-                        verticalArrangement=Arrangement.spacedBy(6.dp)) {
-                        Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {
-                            CinemaMark(Modifier.size(24.dp),palette.secondary)
-                            Text(options.engine.uppercase(),style=typography.titleLarge)
-                            Text(when(options.decoder) {
-                                "soft" -> "软解优先"
-                                "auto" -> "自动解码"
-                                else -> "硬解优先"
-                            },color=palette.onSurface,style=typography.bodyMedium)
-                        }
-                        val caption = if (options.engine == "exo")
-                            (if(options.adaptive) "自动画质" else "优先高画质") +
-                            " · 缓冲 ${plan.min/1000}–${plan.max/1000} 秒"
-                        else (if (options.decoder == "soft") "FFmpeg" else "MediaCodec") + " · 缓冲 ${options.multiplier} 倍"
-                        AnimatedContent(caption,transitionSpec = {
-                            fadeIn(tween(duration,easing=glide)) togetherWith fadeOut(tween(duration/2))
-                        },label="播放设置概览") {
-                            Text(it,color=palette.onSurfaceVariant,style=typography.bodySmall)
-                        }
-                    }
+        Column(Modifier.fillMaxWidth(if(narrow) .86f else .77f).padding(16.dp),
+            verticalArrangement=Arrangement.spacedBy(6.dp)) {
+            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {
+                CinemaMark(Modifier.size(24.dp),palette.secondary)
+                Text(options.engine.uppercase(),style=typography.titleLarge)
+                Text(when(options.decoder) {
+                    "soft" -> "软解优先"
+                    "auto" -> "自动解码"
+                    else -> "硬解优先"
+                },color=palette.onSurface,style=typography.bodyMedium)
+            }
+            val caption = if (options.engine == "exo")
+                (if(options.adaptive) "自动画质" else "优先高画质") +
+                " · 缓冲 ${plan.min/1000}–${plan.max/1000} 秒"
+            else (if (options.decoder == "soft") "FFmpeg" else "MediaCodec") + " · 缓冲 ${options.multiplier} 倍"
+            Text(caption,Modifier.choiceChange(caption,duration),
+                color=palette.onSurfaceVariant,style=typography.bodySmall)
+        }
+    }
+}
+
+@Composable private fun PlayerRows(model: CinemaModel, options: PlaybackOptions, keys: List<String>,
+                                   values: Map<PlayerChoice,String>, edit: (PlayerChoice) -> Unit) {
+    val layout = LocalLayout.current
+    val narrow = layout.width < 335.dp || LocalDensity.current.fontScale > 1.32f
+    val duration = if (layout.reduce) 0 else 210
+    Column(Modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Card)
+        .padding(horizontal=4.dp,vertical=3.dp)) {
+        keys.forEachIndexed { i,k ->
+            val row = playbackRows.first { it.key == k }
+            val raw = values.getValue(row)
+            if (i > 0) HorizontalDivider(Modifier.padding(horizontal=12.dp),
+                color=palette.outlineVariant,thickness=.6.dp)
+            if (k in pictureKeys) {
+                PictureSwitch(row,raw.toBoolean(),row.description) { model.store.put(k,it) }
+            } else {
+                val value = when {
+                    k == "render" && options.surface && raw != "surface" -> "Surface · 自动"
+                    k == "tunnel" && options.tunnel && (options.engine != "exo" || options.decoder == "soft") -> "等待 EXO 硬解"
+                    k == "ua" -> if (raw.isBlank()) "系统默认" else "已自定义"
+                    k == "adaptive" && options.engine == "ijk" -> if (options.adaptive) "EXO 开启" else "关闭"
+                    else -> row.labels.getOrNull(row.values.indexOf(raw)) ?: "默认"
+                }
+                Row(Modifier.fillMaxWidth().testTag("choice-$k").heightIn(min=if(layout.tv) 62.dp else if(layout.small) 50.dp else 54.dp)
+                    .focusRing(radius).clip(radius).clickable(role=Role.Button) { edit(row) }
+                    .padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
+                    horizontalArrangement=Arrangement.spacedBy(7.dp)) {
+                    Text(row.title,Modifier.weight(1f),style=typography.titleMedium)
+                    Text(value,Modifier.widthIn(max=if(narrow) layout.width*.36f else 164.dp)
+                        .choiceChange(value,duration),style=typography.bodyLarge,
+                        color=if (raw=="true" || k=="engine") palette.secondary else palette.onSurfaceVariant,
+                        maxLines=2,overflow=TextOverflow.Ellipsis)
+                    Icon(Icons.Outlined.ChevronRight,null,Modifier.size(17.dp),tint=palette.onSurfaceVariant)
                 }
             }
-            playerGroups.forEach { section ->
-                item(section.title) {
-                    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                        Icon(section.icon,null,Modifier.size(19.dp),tint=palette.secondary)
-                        Text(section.title,style=typography.titleMedium,color=palette.secondary)
-                    }
-                    Spacer(Modifier.height(9.dp))
-                    Column(Modifier.fillMaxWidth().clip(largeRadius).glass(largeRadius,Optic.Card)
-                        .padding(horizontal=4.dp,vertical=3.dp)) {
-                        section.keys.forEachIndexed { i,k ->
-                            val row = playbackRows.first { it.key == k }
-                            val raw = values.getValue(row)
-                            if (i > 0) HorizontalDivider(Modifier.padding(horizontal=12.dp),
-                                color=palette.outlineVariant,thickness=.6.dp)
-                            if (k in pictureKeys) {
-                                PictureSwitch(row,raw.toBoolean(),row.description) { model.store.put(k,it) }
-                            } else {
-                                val value = when {
-                                    k == "render" && options.surface && raw != "surface" -> "Surface · 自动"
-                                    k == "tunnel" && options.tunnel && (options.engine != "exo" || options.decoder == "soft") -> "等待 EXO 硬解"
-                                    k == "ua" -> if (raw.isBlank()) "系统默认" else "已自定义"
-                                    k == "adaptive" && options.engine == "ijk" -> if (options.adaptive) "EXO 开启" else "关闭"
-                                    else -> row.labels.getOrNull(row.values.indexOf(raw)) ?: "默认"
-                                }
-                                Row(Modifier.fillMaxWidth().heightIn(min=if(layout.small) 50.dp else 54.dp)
-                                    .focusRing(radius).clip(radius).clickable(role=Role.Button) { edit(row) }
-                                    .padding(horizontal=12.dp,vertical=9.dp),verticalAlignment=Alignment.CenterVertically,
-                                    horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-                                    Text(row.title,Modifier.weight(1f),style=typography.titleMedium)
-                                    AnimatedContent(value, Modifier.widthIn(max=if(narrow) layout.width*.36f else 164.dp),
-                                        transitionSpec = {
-                                            (fadeIn(tween(duration)) + slideInVertically(tween(duration,easing=glide)) { it/4 }) togetherWith
-                                                fadeOut(tween(duration/2)) using SizeTransform(clip=false) { _,_->tween(duration,easing=glide) }
-                                        },label="选项变更") {
-                                        Text(it,style=typography.bodyLarge,color=if (raw=="true" || k=="engine") palette.secondary
-                                            else palette.onSurfaceVariant,maxLines=2,overflow=TextOverflow.Ellipsis)
-                                    }
-                                    Icon(Icons.Outlined.ChevronRight,null,Modifier.size(17.dp),tint=palette.onSurfaceVariant)
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            item { Text("更改会在离开本页时应用。正在播放的影片会从原进度继续。",
-                color=palette.onSurfaceVariant,style=typography.bodySmall) }
         }
     }
 }

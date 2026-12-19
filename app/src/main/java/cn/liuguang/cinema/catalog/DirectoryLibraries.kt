@@ -8,6 +8,11 @@ import androidx.annotation.RequiresApi
 import java.io.File
 import java.io.FileOutputStream
 import java.io.FilterOutputStream
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
+import java.security.MessageDigest
+import cn.liuguang.cinema.data.hex
+import cn.liuguang.cinema.data.sha256
 import java.io.OutputStream
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -63,17 +68,49 @@ internal object DirectoryLibraries {
         return extractFiles(files, directory)
     }
 
+    // A new version can keep every name and byte count. Native code mapped by a
+    // previous session must never be modified in place, even on API 26–28.
+    fun cacheId(files: Map<String,ByteArray>): String =
+        files.entries.sortedBy { it.key }.joinToString("\n") { it.key + ":" + it.value.sha256() }.sha256()
+
+    private fun safeNames(files: Map<String,ByteArray>) = files.isNotEmpty() &&
+        files.keys.all { anySo.matchEntire(it)?.groupValues?.get(1) == it }
+
+    private fun publish(target: File, write: (OutputStream) -> Unit) {
+        val temp = File.createTempFile("libs-", ".tmp", target.parentFile)
+        try {
+            FileOutputStream(temp).use { out ->
+                check(temp.setReadOnly())
+                write(out)
+            }
+            Files.move(temp.toPath(),target.toPath(),StandardCopyOption.ATOMIC_MOVE,StandardCopyOption.REPLACE_EXISTING)
+        } finally {
+            if (temp.exists()) temp.delete()
+        }
+    }
+
+    private fun matches(target: File, size: Long, digest: ByteArray): Boolean {
+        if (!target.isFile || target.length() != size || Files.isSymbolicLink(target.toPath())) return false
+        val hash = MessageDigest.getInstance("SHA-256")
+        target.inputStream().use { input ->
+            val buffer = ByteArray(64 * 1024)
+            while (true) {
+                val read = input.read(buffer)
+                if (read < 0) break
+                hash.update(buffer,0,read)
+            }
+        }
+        return hash.digest().contentEquals(digest)
+    }
+
     fun extractFiles(files: Map<String,ByteArray>, directory: File): File? {
-        if (files.isEmpty() || !directory.exists() && !directory.mkdirs()) return null
+        if (!safeNames(files) || !directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) return null
         return try {
             for ((name,data) in files) {
                 val target = File(directory,name)
-                if (!target.isFile || target.length() != data.size.toLong() ||
-                    !target.readBytes().contentEquals(data)) {
-                    if (target.exists()) target.setWritable(true,true)
-                    target.writeBytes(data)
-                }
-                target.setReadOnly()
+                if (!matches(target,data.size.toLong(), MessageDigest.getInstance("SHA-256").digest(data)))
+                    publish(target) { it.write(data) }
+                check(target.setReadOnly())
             }
             directory
         } catch (_: Exception) { null }
@@ -97,10 +134,13 @@ internal object DirectoryLibraries {
         runCatching { target.setWritable(false, false) }
     }
 
-    fun preload(directory: File) {
-        val files = directory.listFiles()?.filter { it.isFile && it.name.startsWith("lib") && it.name.endsWith(".so") }
-            ?: return
-        for (file in files.sortedBy { it.name }) runCatching { System.load(file.absolutePath) }
+    fun preload(directory: File, verified: Set<String>) {
+        for (name in verified.sorted()) {
+            if (loadableLib.matches("lib/$name") && '/' !in name) {
+                val file = File(directory,name)
+                if (file.isFile && file.setReadOnly()) runCatching { System.load(file.absolutePath) }
+            }
+        }
     }
 
     private class CountingStream(out: OutputStream) : FilterOutputStream(out) {
@@ -140,30 +180,25 @@ internal object DirectoryLibraries {
     }
 
     /** Creates an immutable, 16 KiB-aligned STORED ZIP for Android 10-17 InMemoryDexClassLoader. */
-    fun prepareFile(assets: Map<String,ByteArray>, directory: File, stamp: String, matched: Boolean = false): File? {
+    fun prepareFile(assets: Map<String,ByteArray>, directory: File, matched: Boolean = false): File? {
         val files = if (matched) assets else matching(assets,System.getProperty("os.arch").orEmpty(),Process.is64Bit(),loadableOnly = true)
-        if (files.isEmpty()) return null
-        if (!directory.exists() && !directory.mkdirs()) return null
-        val dest = File(directory,"libs-$stamp.zip")
-        if (dest.isFile && dest.length() > 64L) {
-            dest.setReadOnly()
-            return dest
-        }
-        val temp = File.createTempFile("libs-", ".tmp", directory)
+        if (!safeNames(files) || !directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) return null
         return try {
-            FileOutputStream(temp).use { writeAlignedZip(files, it) }
-            temp.setReadOnly()
-            if (dest.exists()) dest.delete()
-            if (!temp.renameTo(dest)) {
-                temp.delete()
-                return if (dest.isFile) dest else null
-            }
-            dest.setReadOnly()
+            // Hash the exact bytes the loader sees, including ZIP headers, padding,
+            // entry order and central directory. Do not materialize a second ZIP in RAM.
+            val ordered = files.toSortedMap()
+            val hash = MessageDigest.getInstance("SHA-256")
+            val sink = CountingStream(object : OutputStream() {
+                override fun write(b: Int) = hash.update(b.toByte())
+                override fun write(b: ByteArray, off: Int, len: Int) = hash.update(b,off,len)
+            })
+            writeAlignedZip(ordered,sink)
+            val digest = hash.digest()
+            val dest = File(directory,"libs-${digest.hex()}.zip")
+            if (!matches(dest,sink.written,digest)) publish(dest) { writeAlignedZip(ordered,it) }
+            check(dest.setReadOnly())
             dest
-        } catch (_: Exception) {
-            temp.delete()
-            null
-        }
+        } catch (_: Exception) { null }
     }
 
     @RequiresApi(30)

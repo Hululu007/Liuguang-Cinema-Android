@@ -5,7 +5,9 @@ import cn.liuguang.cinema.catalog.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.sync.withPermit
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import org.json.JSONArray
 import org.json.JSONObject
@@ -14,7 +16,7 @@ import java.util.Base64
 data class ImportResult(val entries: List<Repository>, val failed: Int, val unread: List<Int> = emptyList()) {
     /** Don't land on an inert placeholder while a usable built-in directory is available. */
     fun preferred(previous: Site?): Site? {
-        val sites = entries.asSequence().flatMap { it.sites.asSequence() }
+        val sites = entries.asSequence().flatMap { it.sites.asSequence() }.filter { it.hostTool() == SiteTool.None }
         if (previous != null) sites.firstOrNull { it.source == previous.source && it.key == previous.key }?.let { return it }
         return sites.firstOrNull { it.builtIn } ?: sites.firstOrNull { it.requiresDirectory } ?: sites.firstOrNull()
     }
@@ -24,10 +26,37 @@ data class ImportResult(val entries: List<Repository>, val failed: Int, val unre
 internal object LocalDirectoryPolicy {
     fun needsAuto(site: Site) = site.requiresDirectory && !site.fromPeer
     fun autoKey(site: Site): String {
-        val raw = site.scriptSource?.addresses?.firstOrNull() ?: site.jar
-        val spec = runCatching { DirectoryPackage.parse(raw) }.getOrNull()
-        val address = spec?.address ?: raw.substringBefore(';').trim()
-        return address + "|" + (spec?.digest ?: "")
+        // A script bundle includes its rules and language, not only its entry URL.
+        site.scriptSource?.let { return "script." + it.identity }
+        val spec = DirectoryPackage.parse(site.jar)
+        return "jar." + spec.address + "|" + spec.digest.lowercase()
+    }
+}
+
+/** Share the entire stage/approve/prune lifetime, not a stale staged filename. */
+internal class LocalDirectoryFlights(private val scope: CoroutineScope, parallel: Int = 3) {
+    private val gate = Semaphore(parallel)
+    private val running = HashMap<String, Deferred<Unit>>()
+
+    suspend fun run(key: String, prepare: suspend () -> Unit) {
+        val flight = synchronized(running) {
+            running[key] ?: scope.async(start = CoroutineStart.LAZY) {
+                gate.withPermit { prepare() }
+            }.also { work ->
+                running[key] = work
+                work.invokeOnCompletion {
+                    synchronized(running) { if (running[key] === work) running.remove(key) }
+                }
+            }
+        }
+        flight.await()
+        currentCoroutineContext().ensureActive()
+    }
+
+    fun cancel(key: String) = synchronized(running) { running.remove(key)?.cancel() }
+    fun clear() {
+        val previous = synchronized(running) { running.values.toList().also { running.clear() } }
+        previous.forEach { it.cancel() }
     }
 }
 
@@ -42,8 +71,10 @@ class Catalog(context: Context, private val store: Vault) {
     private val lock = Mutex()
     private val memo = CatalogMemo()
     private val autoScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val autoLock = Any()
-    private val autoFlights = HashMap<String, Deferred<String>>()
+    private val autoFlights = LocalDirectoryFlights(autoScope)
+    // Additive grants notify subscribers without retiring already valid lookup results.
+    @Volatile private var lookupRevision = 0L
+    internal val playbackRevision get() = lookupRevision
     val entries = MutableStateFlow<List<Repository>>(emptyList())
     val generation = MutableStateFlow(0L)
     @Volatile private var initialized = false
@@ -56,19 +87,44 @@ class Catalog(context: Context, private val store: Vault) {
             }
         }
     }
-    fun sites() = entries.value.flatMap { it.sites }
-    fun find(hash: String) = sites().firstOrNull { it.hash == hash }
+    /** Repositories and their site lists are replaced as a unit. Never publish an
+     * index built from a superseded snapshot. Duplicate hashes retain import order. */
+    private class SiteIndex(val entries: List<Repository>) {
+        val sites = entries.flatMap { it.sites }
+        val byHash = HashMap<String,Site>(sites.size)
+        val repositories = HashMap<String,Repository>(sites.size)
+        init {
+            for (repo in entries) for (site in repo.sites) {
+                byHash.putIfAbsent(site.hash,site)
+                repositories.putIfAbsent(site.hash,repo)
+            }
+        }
+    }
+    @Volatile private var cachedIndex: SiteIndex? = null
+    private val indexLock = Any()
+    private fun index(): SiteIndex {
+        val snapshot = entries.value
+        cachedIndex?.takeIf { it.entries === snapshot }?.let { return it }
+        return synchronized(indexLock) {
+            val latest = entries.value
+            cachedIndex?.takeIf { it.entries === latest } ?: SiteIndex(latest).also { cachedIndex = it }
+        }
+    }
+    fun sites(): List<Site> = index().sites
+    fun find(hash: String) = index().byHash[hash]
     fun authorized(site: Site) = site.builtIn || site.requiresDirectory && host.isTrusted(site)
     fun sharedSites(): List<Site> = sites().filter { authorized(it) && store.flag("share." + it.hash, true) }.distinctBy { it.hash }.take(4096)
     internal fun repositoryFor(site: Site): Repository? =
-        entries.value.firstOrNull { repo -> repo.sites.any { it.hash == site.hash } }
+        index().repositories[site.hash]
 
     internal suspend fun spiderCall(site: Site, operation: String, value: String = "",
-                                   extra: JSONObject = JSONObject()): String {
+                                   extra: JSONObject = JSONObject(),payload: ((ByteArray) -> Unit)? = null): String {
         if (!site.requiresDirectory) throw UserProblem("此站点没有可用的目录组件")
+        if (find(site.hash) !== site) throw UserProblem("片源已更新，请重新选择")
+        if (!host.isTrusted(site) && LocalDirectoryPolicy.needsAuto(site)) ensureLocal(site)
         if (!host.isTrusted(site)) throw UserProblem("站点组件尚未授权，请刷新仓库后重新核对")
         val stamp = generation.value
-        val answer = host.call(site, operation, value, extra, false)
+        val answer = host.call(site, operation, value, extra, false,payload)
         currentCoroutineContext().ensureActive()
         if (stamp != generation.value && (find(site.hash) !== site || !authorized(site)))
             throw UserProblem("片源或授权已变化，请重新选择站点")
@@ -78,13 +134,25 @@ class Catalog(context: Context, private val store: Vault) {
     internal suspend fun liveContent(site: Site, url: String): String =
         if (site.xbpq) XbpqEngine.liveContent(site, url) else spiderCall(site, "live", url)
 
-    internal suspend fun spiderAction(site: Site, value: String): String =
-        spiderCall(site, "action", value)
+    internal suspend fun spiderAction(site: Site, value: String): String {
+        if (site.fromPeer) throw UserProblem("请在来源设备完成站点交互")
+        if (site.type != 4) return spiderCall(site, "action", value)
+        if (find(site.hash) !== site || !authorized(site)) throw UserProblem("站点或授权已变化，请重新打开")
+        val address = CatalogAction.endpoint(site,value) ?: throw UserProblem("该操作需要本站提供同源公开地址")
+        val stamp = generation.value
+        val response = Net.read(address,limit=512*1024,publicOnly=true,timeoutSeconds=12,
+            follow=false,singleAttempt=true,allowAnyPort=true)
+        currentCoroutineContext().ensureActive()
+        if (stamp != generation.value || find(site.hash) !== site || !authorized(site))
+            throw UserProblem("站点或授权已变化，请重新打开")
+        return response.catalogText(512*1024)
+    }
 
-    internal suspend fun sniff(url: String, headers: Map<String, String>, rules: List<SniffRule>): Sniffed? =
-        WebSniffer.sniff(appContext, url, headers, rules)
+    internal suspend fun sniff(url: String,headers: Map<String,String>,rules: List<SniffRule>,
+                               explicit: Boolean, publicOnly: Boolean): Sniffed? =
+        WebSniffer.sniff(appContext,url,headers,rules,explicit=explicit,publicOnly=publicOnly)
 
-    private fun proxyReply(raw: String): ProxyReply {
+    private fun proxyReply(raw: String, payload: ByteArray?): ProxyReply {
         val doc = JSONObject(raw)
         val headerObject = doc.optJSONObject("headers") ?: JSONObject()
         val headers = linkedMapOf<String, String>()
@@ -96,14 +164,39 @@ class Catalog(context: Context, private val store: Vault) {
             }
         }
         val body = doc.optString("body")
-        val bytes = if (doc.optBoolean("base64", false)) runCatching { Base64.getDecoder().decode(body) }.getOrDefault(ByteArray(0))
+        val bytes = payload ?: if (doc.optBoolean("base64", false)) Base64.getDecoder().decode(body)
         else body.toByteArray(Charsets.UTF_8)
         return ProxyReply(doc.optInt("status", 200).coerceIn(100, 599),
             doc.optString("contentType", "application/octet-stream").takeIf { it.isNotBlank() } ?: "application/octet-stream",
             headers, bytes)
     }
 
-    private fun proxyHandler(params: Map<String, String>, requestHeaders: Map<String, String>): ProxyReply? {
+    internal suspend fun prepareManifest(item: Playback, requireAvailable: Boolean = false): Playback {
+        val server = proxyServer ?: return item
+        val url = item.episode.url
+        if (item.cacheId.isNotBlank() || !ownsPlaybackProxy(url,item.film.site) || item.manifest?.matches(url) == true) return item
+        val params = server.parseQuery(url.toHttpUrl().encodedQuery ?: return item)
+        if (params["site"] != item.film.site) return item
+        val headers = item.headers.mapKeys { it.key.lowercase() }.toMutableMap()
+        headers["user-agent"] = cn.liuguang.cinema.player.MediaNetwork.effectiveUserAgent(item.headers,store.string("ua"))
+        headers.putIfAbsent("accept","*/*")
+        val reply = withContext(Dispatchers.IO) { proxyRequest(params,headers) }
+        if (reply == null || reply.status !in 200..299 || reply.body.isEmpty()) {
+            if (requireAvailable) throw UserProblem("该画质暂时无法读取")
+            return item
+        }
+        if (reply.status != 200) return item
+        if (reply.contentType == LiveFlv.MIME && LiveFlv.valid(reply.body)) {
+            val site = find(item.film.site) ?: return item
+            if (site.fromPeer || site.bili || !site.requiresDirectory || !authorized(site) ||
+                item.film.lines.any { site.needsWindow("player",it.name) }) return item
+            return item.withLiveTiers()
+        }
+        val seed = cn.liuguang.cinema.player.PreparedManifest.detect(url,server.rewriteBody(reply,params)) ?: return item
+        return item.copy(manifest=seed)
+    }
+
+    private suspend fun proxyRequest(params: Map<String, String>, requestHeaders: Map<String, String>): ProxyReply? {
         val hash = params["site"] ?: return null
         val site = find(hash) ?: return null
         if (!authorized(site) || !site.requiresDirectory) return ProxyReply(403, "text/plain; charset=utf-8", body = "Forbidden".toByteArray())
@@ -113,15 +206,18 @@ class Catalog(context: Context, private val store: Vault) {
                 clean.putIfAbsent(name, it)
             }
         }
+        var binary: ByteArray? = null
         val result = try {
-            runBlocking(Dispatchers.IO) {
-                spiderCall(site, "proxy", clean["do"].orEmpty(),
-                    JSONObject().put("params", JSONObject(clean)))
-            }
-        } catch (_: Exception) { return ProxyReply(502, "text/plain; charset=utf-8", body = "Proxy unavailable".toByteArray()) }
-        return runCatching { proxyReply(result) }.getOrNull()
+            spiderCall(site,"proxy",clean["do"].orEmpty(),JSONObject().put("params",JSONObject(clean))) { binary=it }
+        } catch (e: CancellationException) { throw e }
+        catch (_: Exception) { return ProxyReply(502, "text/plain; charset=utf-8", body = "Proxy unavailable".toByteArray()) }
+        return runCatching { proxyReply(result,binary) }.getOrNull()
     }
 
+    internal fun ownsPlaybackProxy(url: okhttp3.HttpUrl, siteHash: String) =
+        proxyServer?.owns(url,siteHash) == true
+    internal fun ownsPlaybackProxy(url: String, siteHash: String) =
+        url.web() && runCatching { ownsPlaybackProxy(url.toHttpUrl(),siteHash) }.getOrDefault(false)
     internal fun isOwnProxy(url: okhttp3.HttpUrl): Boolean {
         val port = proxyServer?.port ?: return false
         return port > 0 && url.scheme == "http" && url.host == "127.0.0.1" && url.port == port &&
@@ -137,13 +233,12 @@ class Catalog(context: Context, private val store: Vault) {
         if (!url.startsWith("proxy://", true)) return url
         if (!site.requiresDirectory && !site.xbpq) return url
         val server = synchronized(proxyLock) {
-            proxyServer ?: SpiderProxyServer(::proxyHandler).also {
+            proxyServer ?: SpiderProxyServer(::proxyRequest).also {
                 it.start()
                 proxyServer = it
             }
         }
-        val mapped = SpiderProxyServer.map(url, server.port)
-        return mapped + (if (mapped.contains('?')) "&" else "?") + "site=" + site.hash
+        return SpiderProxyServer.bound(url,server.port,site.hash)
     }
 
     suspend fun import(origin: String, raw: String? = null, name: String = "") =
@@ -321,73 +416,90 @@ class Catalog(context: Context, private val store: Vault) {
     internal suspend fun review(site: Site, file: ByteArray? = null, request: DirectoryRequest? = null) = host.stage(site, file, request)
     internal fun pending(repos: List<Repository> = entries.value) = directoryGroups(repos, ::authorized)
 
-    /** Downloads and trusts a local component on demand, coalescing identical JAR URLs. */
-    internal suspend fun ensureLocal(site: Site): Boolean {
-        if (!site.requiresDirectory) return true
-        if (site.fromPeer) return false
-        if (authorized(site)) return true
+    /** Local imports opt in automatically; linked callers never enter this path. */
+    internal suspend fun ensureLocal(site: Site): Boolean = withContext(Dispatchers.IO) {
         if (find(site.hash) !== site) throw UserProblem("仓库已更新，请重新核对")
+        if (!site.requiresDirectory) return@withContext true
+        if (site.fromPeer) return@withContext false
+        if (authorized(site)) return@withContext true
         val key = LocalDirectoryPolicy.autoKey(site)
-        val request = DirectoryRequest(emptyList(), site, false)
-        val flight = synchronized(autoLock) {
-            autoFlights[key] ?: autoScope.async { host.stage(site, null, request) }.also { autoFlights[key] = it }
+        val revision = lookupRevision
+        autoFlights.run(key) {
+            if (find(site.hash) !== site || revision != lookupRevision) throw UserProblem("仓库已更新，请重新核对")
+            val request = DirectoryRequest(emptyList(), site, false)
+            try {
+                val hash = host.trustedDigest(site) ?: host.stage(site, null, request)
+                // Pin each local subscription independently, even when bytes are shared.
+                val targets = sites().filter { candidate ->
+                    LocalDirectoryPolicy.needsAuto(candidate) &&
+                        runCatching { LocalDirectoryPolicy.autoKey(candidate) == key }.getOrDefault(false)
+                }
+                if (find(site.hash) !== site) throw UserProblem("仓库已更新，请重新核对")
+                // An imported sibling must not silently replace an already pinned grant.
+                val pending = targets.filterNot(::authorized)
+                if (pending.isNotEmpty()) approve(pending.map { it to hash }, revision)
+            } finally {
+                request.closed = true
+                host.prune(sites(), request)
+            }
         }
-        val hash = try {
-            flight.await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            synchronized(autoLock) { if (autoFlights[key] === flight) autoFlights.remove(key) }
-            runCatching { host.prune(sites(), request) }
-            throw e
-        }
-        try {
-            approve(listOf(site to hash))
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Throwable) {
-            synchronized(autoLock) { if (autoFlights[key] === flight) autoFlights.remove(key) }
-            throw e
-        } finally {
-            runCatching { host.prune(sites(), request) }
-        }
-        return authorized(site)
+        if (find(site.hash) !== site || revision != lookupRevision) throw UserProblem("片源或授权已变化，请重新选择站点")
+        authorized(site)
     }
 
-    /** Warms local primary JARs after import so the first open is already ready. */
+    /** Three independent components at a time; failed downloads remain retryable on demand. */
     internal fun prewarmLocal(repos: List<Repository>) {
-        val groups = directoryGroups(repos) { authorized(it) }
-            .filter { LocalDirectoryPolicy.needsAuto(it.first) && !it.first.script }
-            .distinctBy { LocalDirectoryPolicy.autoKey(it.first) }
+        val groups = directoryGroups(repos, ::authorized)
+            .filter { LocalDirectoryPolicy.needsAuto(it.first) }
+            .distinctBy { runCatching { LocalDirectoryPolicy.autoKey(it.first) }.getOrDefault(it.id) }
             .take(32)
         if (groups.isEmpty()) return
         autoScope.launch {
-            for (group in groups) runCatching { ensureLocal(group.first) }
+            for (group in groups) launch {
+                try { ensureLocal(group.first) }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { /* Opening the site retries and reports the actual failure. */ }
+            }
         }
     }
 
     suspend fun trust(site: Site, digest: String) = approve(listOf(site to digest))
 
-    internal suspend fun approve(items: List<Pair<Site,String>>) = withContext(Dispatchers.IO) {
+    internal suspend fun approve(items: List<Pair<Site,String>>, expectedRevision: Long? = null) = withContext(Dispatchers.IO) {
         require(items.isNotEmpty())
         lock.withLock {
-            for ((site,hash) in items) {
+            if (expectedRevision != null && expectedRevision != lookupRevision)
+                throw UserProblem("片源或授权已变化，请重新选择站点")
+            require(items.groupBy { it.first.componentId }.values.all { group -> group.map { it.second }.distinct().size == 1 })
+            for ((site,_) in items) {
                 ensureActive()
                 if (find(site.hash) !== site) throw UserProblem("仓库已更新，请重新核对")
+            }
+            val components = items.distinctBy { it.first.componentId }
+            for ((site,hash) in components) {
+                ensureActive()
                 host.verifyStaged(site,hash)
             }
-            ensureActive()
-            for ((site,hash) in items) host.trust(site,hash)
-            invalidate()
-            for ((site,_) in items) store.flush(site.componentId)
+            val changed = synchronized(this@Catalog) {
+                ensureActive()
+                if (expectedRevision != null && expectedRevision != lookupRevision)
+                    throw UserProblem("片源或授权已变化，请重新选择站点")
+                val updates = components.filter { (site,hash) -> host.trustedDigest(site) != hash }
+                if (updates.isEmpty()) return@withLock
+                val replaced = updates.any { (site,_) -> host.trustedDigest(site) != null }
+                for ((site,hash) in updates) host.trust(site,hash)
+                if (replaced) invalidate() else generation.value++
+                updates
+            }
+            for ((site,_) in changed) store.flush(site.componentId)
         }
     }
 
     internal suspend fun discardStaging(request: DirectoryRequest? = null) = withContext(Dispatchers.IO) { lock.withLock { host.prune(sites(),request) } }
 
-    fun revoke(site: Site) {
+    @Synchronized fun revoke(site: Site) {
         val key = runCatching { LocalDirectoryPolicy.autoKey(site) }.getOrNull()
-        if (key != null) synchronized(autoLock) { autoFlights.remove(key) }
+        if (key != null) autoFlights.cancel(key)
         host.revoke(site)
         invalidate()
     }
@@ -395,24 +507,53 @@ class Catalog(context: Context, private val store: Vault) {
         store.put("share." + site.hash, enabled)
         invalidate()
     }
-    internal suspend fun publicBili(site: Site, request: Playback): Playback {
-        val id = request.currentLine.episodes[request.index].url
-        if (!site.bili || !id.matches(Regex("bili:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[0-9]{1,19}")))
+    internal suspend fun publicBili(site: Site, request: Playback, page: BiliWebPage? = null): Playback {
+        val previous = store.biliRevision.value
+        val guest = site.fromPeer || store.flag("private")
+        val session = if (guest) "" else store.string("bili.session")
+        fun checkAccount() {
+            if (store.biliRevision.value != previous || guest != (site.fromPeer || store.flag("private")))
+                throw UserProblem("哔哩哔哩账号已变化，请重试")
+        }
+        val id = if (page == null) request.currentLine.episodes[request.index].url else {
+            val result = bili.query(site,CatalogRequest("detail",page.address),guest,session)
+            checkAccount()
+            result.films.single().lines.single().episodes.single().url
+        }
+        if (page == null && !site.bili || !id.matches(Regex("bili:[1-9][0-9]{0,18}:[1-9][0-9]{0,18}:[0-9]{1,19}")))
             throw UserProblem("分集标识无效，请重新打开详情")
-        val canReuseLocal = !site.fromPeer && !store.flag("private") && store.string("bili.session").isNotBlank()
-        val result = if (canReuseLocal) {
-            try { BiliClient.resolve(store, request, personal = true) }
-            catch (e: CancellationException) { throw e }
-            catch (_: Exception) { BiliClient.resolve(store, request, personal = false) }
-        } else BiliClient.resolve(store, request, personal = false)
         currentCoroutineContext().ensureActive()
-        if (find(site.hash) !== site || !Net.isPublicWeb(result.stream) ||
-            result.audioStream.isNotBlank() && !Net.isPublicWeb(result.audioStream))
+        if (find(site.hash) !== site || !authorized(site)) throw UserProblem("片源已变化，请重试")
+        val result = BiliClient.resolve(store,request,personal=session.isNotEmpty(),episodeId=id)
+        checkAccount()
+        currentCoroutineContext().ensureActive()
+        if (find(site.hash) !== site || !authorized(site) || !BiliClient.permittedMedia(result.stream) ||
+            result.audioStream.isNotBlank() && !BiliClient.permittedMedia(result.audioStream))
             throw UserProblem("地址已失效，请重新打开详情")
         return result.copy(publicOnly=true)
     }
 
-    internal fun clearLookupCache() {
+    @Synchronized internal fun accountChanged(login: LoginSite? = null) {
+        // Retire in-flight playback and metadata before releasing the old account.
+        lookupRevision++
+        if (login == LoginSite.BILI) {
+            bili.clearSession()
+            BiliClient.clearCache()
+        } else host.clearSessions()
+        memo.invalidate()
+    }
+
+    /** Called by short-lived catalog owners once there is no longer a player. */
+    internal fun dispose() {
+        synchronized(proxyLock) {
+            proxyServer?.close()
+            proxyServer = null
+        }
+        clearLookupCache()
+    }
+    @Synchronized internal fun clearLookupCache() {
+        lookupRevision++
+        autoFlights.clear()
         host.clearSessions()
         bili.clearCache()
         BiliClient.clearCache()
@@ -422,25 +563,80 @@ class Catalog(context: Context, private val store: Vault) {
         generation.value++
         clearLookupCache()
     }
-    suspend fun query(site: Site, request: CatalogRequest, linked: Boolean = false, reload: Boolean = false): CatalogPage {
-        if (linked || store.flag("private") || !authorized(site))
-            return fetch(site,request,linked,reload)
-        val stamp = generation.value
+    private fun accountRevision(site: Site) = when {
+        site.bili -> store.biliRevision.value
+        site.requiresDirectory -> store.driveRevision.value
+        else -> 0L
+    }
+
+    /** Borrow the existing in-memory directory, never call a site while building
+     * the local keyboard index. Discard snapshots across permission/account changes. */
+    internal fun predictionPages(allowed: (String) -> Boolean): List<List<Film>> {
+        if (store.flag("private")) return emptyList()
+        val stamp = lookupRevision
+        val account = store.biliRevision.value
+        val drives = store.driveRevision.value
+        val active = sites().asSequence().filter {
+            allowed(it.hash) && authorized(it) && (it.offersSearch || it.recommendationShelf)
+        }.associate { it.hash to accountRevision(it) }
+        val pages = memo.visiblePages(stamp,active)
+        return if (lookupRevision == stamp && account == store.biliRevision.value &&
+            drives == store.driveRevision.value && !store.flag("private"))
+            pages else emptyList()
+    }
+
+    internal suspend fun detail(site: Site,film: Film,reload: Boolean = false): Film {
+        if (film.site != site.hash) throw UserProblem("来源已变化，请刷新片单")
+        if (film.localShelfTitle) {
+            currentCoroutineContext().ensureActive()
+            if (find(site.hash) !== site || !authorized(site)) throw UserProblem("来源已变化，请刷新片单")
+            return DetailIdentity.metadata(site,film.id,film) ?: throw UserProblem("请重新打开原片单")
+        }
+        val card = when {
+            !site.requiresDirectory || site.fromPeer || site.settingsDirectory -> null
+            film.folderDetailKey != null -> Film(film.site,film.id,film.name,year=film.year,area=film.area,
+                director=film.director,vodTag=film.vodTag,folderDetailKey=film.folderDetailKey)
+            film.vodTag.isNotBlank() -> null
+            site.recommendationShelf -> DetailIdentity.metadata(site,film.id,film)
+            else -> Film(film.site,film.id,film.name,year=film.year,area=film.area,director=film.director)
+        }
+        val result = lookup(site,CatalogRequest("detail",film.id),false,reload,card).films.first { it.id == film.id }
+        // Wildcard script details only provide a play identifier. Keep the
+        // matching card's real title instead of displaying the episode label.
+        return if (site.script && result.name == "正片" && film.name.isNotBlank() && result.lines.isNotEmpty())
+            result.copy(name = film.name) else result
+    }
+
+    suspend fun query(site: Site, request: CatalogRequest, linked: Boolean = false, reload: Boolean = false) =
+        lookup(site,request,linked,reload,null)
+
+    private suspend fun lookup(site: Site,request: CatalogRequest,linked: Boolean,reload: Boolean,card: Film?): CatalogPage {
+        currentCoroutineContext().ensureActive()
         if (find(site.hash) !== site) throw UserProblem("片源已更新，请重新选择")
-        val answer = memo.read(CatalogMemo.Key(site.hash,stamp,request),reload) { fetch(site,request,false,reload) }
+        if (!linked && LocalDirectoryPolicy.needsAuto(site) && !authorized(site)) ensureLocal(site)
+        if (linked || store.flag("private") || !authorized(site) ||
+            site.settingsDirectory && request.op == "detail" && currentCoroutineContext()[DirectoryGesture] != null)
+            return fetch(site,request,linked,reload,card)
+        val stamp = generation.value
+        val account = accountRevision(site)
+        val answer = memo.read(CatalogMemo.Key(site.hash,lookupRevision,request,account,card),reload) { fetch(site,request,false,reload,card) }
+        if (account != accountRevision(site)) throw UserProblem(if (site.bili) "哔哩哔哩账号已变化，请重试" else "网盘账号已变化，请重试")
         currentCoroutineContext().ensureActive()
         if (stamp != generation.value && (find(site.hash) !== site || !authorized(site)))
             throw UserProblem("片源或授权已变化，请重新选择站点")
         return answer
     }
-    private suspend fun fetch(site: Site, request: CatalogRequest, linked: Boolean, reload: Boolean): CatalogPage = withContext(Dispatchers.IO) {
+    private suspend fun fetch(site: Site, request: CatalogRequest, linked: Boolean, reload: Boolean, card: Film?): CatalogPage = withContext(Dispatchers.IO) {
         val revision = generation.value
         if (request.op == "search" && !site.searchable) throw UserProblem("本站不提供搜索")
         if (linked && !store.flag("share." + site.hash, true)) throw UserProblem("站点未授权")
         val endpoint = site.directApi
         val response = when {
             site.curated -> curated.query(site,request,reload)
-            site.bili -> bili.query(site,request,linked, if (linked || site.fromPeer || store.flag("private")) "" else store.string("bili.session"))
+            site.bili -> {
+                val guest = linked || site.fromPeer || store.flag("private")
+                bili.query(site,request,guest, if (guest) "" else store.string("bili.session"),reload)
+            }
             site.xbpq -> XbpqEngine.query(site, request, reload)
             endpoint.isNotEmpty() -> {
                 suspend fun read(address: String): CatalogPage {
@@ -464,23 +660,22 @@ class Catalog(context: Context, private val store: Vault) {
             }
             site.requiresDirectory -> {
                 if (!host.isTrusted(site)) throw UserProblem("启用仓库组件后可读取本站和共用该组件的其他站点。")
-                CatalogCodec.parse(host.read(site, request, linked), site.hash, request.page,
-                    fallbackId = if (request.op == "detail") request.value else "")
+                val raw = host.read(site, request, linked)
+                catalogPresentation(raw)?.let { presentation ->
+                    if (linked || site.fromPeer) throw UserProblem("请在来源设备完成站点交互")
+                    throw SiteCatalogInteractionException(site,presentation)
+                }
+                if (raw.isEmpty() && site.recommendationShelf && request.op == "detail") CatalogPage()
+                else CatalogCodec.directory(raw,site,request,linked)
             }
             else -> throw UserProblem("本站没有可读的原生目录，请切换站点")
         }
         ensureActive()
         if (revision != generation.value && (find(site.hash) !== site || !authorized(site) ||
                 linked && !store.flag("share." + site.hash,true))) throw UserProblem("片源或授权已变化，请重新选择站点")
-        val normalized = if (request.op == "detail" && response.films.none { it.id == request.value }) {
-            val single = response.films.singleOrNull()
-            if (single != null && (site.requiresDirectory || site.xbpq) && single.lines.isNotEmpty()) {
-                response.copy(films = listOf(single.copy(id = request.value)))
-            } else throw UserProblem("该作品已变更，请刷新片单")
-        } else response
+        val normalized = if (request.op == "detail") DetailIdentity.bind(response,request.value,card,site.takeUnless { linked }) else response
         if (!site.publicOnly && !linked) normalized else normalized.copy(films = normalized.films.map { film ->
-            film.copy(publicOnly = true, picture = film.picture.takeIf(Net::isPublicEndpoint).orEmpty(),
-                wide = film.wide.takeIf(Net::isPublicEndpoint).orEmpty(), webPage = film.webPage.takeIf(Net::isPublicEndpoint).orEmpty())
+            CoverArt.publicImages(film,linked || site.fromPeer)
         })
     }
     companion object {

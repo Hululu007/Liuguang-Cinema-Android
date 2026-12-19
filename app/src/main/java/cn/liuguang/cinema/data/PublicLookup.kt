@@ -134,7 +134,7 @@ internal class PublicLookup(private val system: Dns = Dns.SYSTEM, private val re
             else -> if (value.trim().lowercase() in setOf("0","system","")) "system" else "system"
         }
         private val labels = Regex("[a-z0-9][a-z0-9-]{0,62}")
-        private fun allowedName(host: String): Boolean {
+        internal fun allowedName(host: String): Boolean {
             if (host.length !in 3..253 || '.' !in host || host.substringAfterLast('.').none { it in 'a'..'z' } ||
                 !host.split('.').all { labels.matches(it) && !it.endsWith('-') }) return false
             return host.substringAfterLast('.') !in setOf("lan","local","localhost","internal","intranet","invalid","localdomain",
@@ -144,22 +144,31 @@ internal class PublicLookup(private val system: Dns = Dns.SYSTEM, private val re
         private fun synthetic(ip: InetAddress) = ip.address.let {
             it.size == 4 && (it[0].toInt() and 255) == 198 && (it[1].toInt() and 255) in 18..19
         }
-        private fun resolver(name: String): Dns {
+        // Bootstrap only the explicitly selected DoH service, never the media host.
+        // Keep the URL, TLS SNI and hostname verification on dns.alidns.com.
+        internal fun bootstrap(name: String, hostname: String, system: Dns): List<InetAddress> {
+            val service = services[name]?.takeIf { it.startsWith("https://") }?.toHttpUrl()
+            if (service == null || service.host != hostname) throw UnknownHostException("备用解析服务器不匹配")
+            val ips = try { system.lookup(hostname) } catch (_: UnknownHostException) { emptyList() }
+            if (ips.isNotEmpty() && ips.all(Net::publicAddress)) return ips
+            if (name == "ali" && ips.all(::synthetic)) {
+                return listOf("223.5.5.5","223.6.6.6").map(InetAddress::getByName)
+            }
+            throw UnknownHostException("备用解析服务器不可用")
+        }
+        internal fun resolver(name: String, system: Dns = Dns.SYSTEM): Dns {
             val servers = udp[name]
             if (servers != null) return udpResolver(servers)
             val url = services.getValue(name).toHttpUrl()
             val transport = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
                 .connectTimeout(2200,TimeUnit.MILLISECONDS).callTimeout(3600,TimeUnit.MILLISECONDS)
-                .followRedirects(false).followSslRedirects(false)
-                .dns(object : Dns {
-                    override fun lookup(hostname: String): List<InetAddress> {
-                        val ips = Dns.SYSTEM.lookup(hostname)
-                        if (hostname != url.host || ips.isEmpty() || !ips.all(Net::publicAddress))
-                            throw UnknownHostException("备用解析服务器不可用")
-                        return ips
-                    }
-                }).build()
-            return DnsOverHttps.Builder().client(transport).url(url).includeIPv6(false).post(true)
+                .followRedirects(false).followSslRedirects(false).build()
+            // DnsOverHttps builds a new client and replaces transport.dns with
+            // its own systemDns. Restrict the actual resolver used for bootstrap.
+            val serviceDns = object : Dns {
+                override fun lookup(hostname: String) = bootstrap(name,hostname,system)
+            }
+            return DnsOverHttps.Builder().client(transport).systemDns(serviceDns).url(url).includeIPv6(false).post(true)
                 .resolvePrivateAddresses(false).build()
         }
         private fun udpResolver(addresses: List<String>): Dns {

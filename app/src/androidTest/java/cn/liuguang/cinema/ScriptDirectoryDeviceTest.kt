@@ -67,6 +67,151 @@ class ScriptDirectoryDeviceTest {
         assertEquals("https://example.org/x",film.id)
         assertEquals("42",runScript(rule,"detail").films.single().id)
     }
+    @Test fun lineFileFromScriptReopensItsOwnWorkAfterBookmarkRestore() = runBlocking {
+        val site = Site(root,"film","剧集",3,"https://example.org/script.js")
+        val provider = """
+            function __jsEvalReturn(){ return {
+              search: key => ({list:[{vod_id:'folder',vod_name:key,vod_tag:'folder',vod_year:'2025'}]}),
+              category: id => ({list:id==='folder'?[{vod_id:'file:opaque',vod_name:'播放线路',vod_tag:'file'}]:[]}),
+              detail: id => ({list:id==='file:opaque'?[{vod_id:'canonical',vod_name:'风声',vod_year:'2025',
+                vod_play_from:'剧场',vod_play_url:'正片\x24https://example.org/film.m3u8'}]:[]})
+            }}
+        """.trimIndent()
+        suspend fun page(op: String,id: String,source: String = provider): CatalogPage {
+            val raw = ScriptSandbox.query(app,site,ScriptBundle(source,null),CatalogRequest(op,id))
+            return CatalogCodec.parse(raw,site.hash)
+        }
+        val parent = page("search","风声").films.single()
+        val file = page("category",parent.id).films.single()
+        val selected = DetailIdentity.selectFile(site,parent,file)
+        val reply = page("detail",selected.id)
+        val film = DetailIdentity.bind(reply,selected.id,selected,site).films.single()
+        assertEquals("风声",film.name)
+        assertEquals(file.id,film.id)
+        assertEquals("https://example.org/film.m3u8",film.lines.single().episodes.single().url)
+        val bookmark = requireNotNull(DetailIdentity.bookmark(JSONObject(film.bookmark().toString())))
+        val reopened = DetailIdentity.bind(page("detail",bookmark.id),bookmark.id,bookmark,site)
+        assertEquals(film,reopened.films.single())
+        val changed = page("detail",bookmark.id,provider.replace("canonical","new-work"))
+        assertTrue(runCatching { DetailIdentity.bind(changed,bookmark.id,bookmark,site) }.exceptionOrNull() is UserProblem)
+    }
+
+    @Test fun ruleFunctionsKeepScopeAndReturnFoldersAndStructuredLines() = runBlocking {
+        val script = """
+            const lead = "风";
+            var rule = {host:"https://example.org",url:"/page/fypage",
+              一级:async function() {
+                await Promise.resolve();
+                setResult([{title:lead+"景",url:"tree",vod_tag:"folder"},
+                  {title:lead+"声",url:input,vod_year:"2026",vod_area:"中国",vod_actor:"肖宇",
+                   vod_director:"张帆",type_name:"电影",vod_pic_slide:"https://example.org/wide.jpg",
+                   vod_play_list:[{from:"直连",urls:[{name:"正片",url:"https://example.org/a.mp4"}]}]}])
+              },二级:"*",lazy:async function(id) {
+                await Promise.resolve();
+                input={parse:0,url:HOST+"/live/"+id+".m3u8"};
+              }};
+        """
+        val items = runScript(script,"category").films
+        assertEquals("folder",items.first().vodTag)
+        val film = items.last()
+        assertEquals("https://example.org/page/2",film.id)
+        assertEquals("2026",film.year)
+        assertEquals("肖宇",film.actor)
+        assertEquals("张帆",film.director)
+        assertEquals("电影",film.genre)
+        assertEquals("https://example.org/a.mp4",film.lines.single().episodes.single().url)
+        val site = Site(root,"key","直播目录",3,"https://example.org/sub/rules.js")
+        val response = ScriptSandbox.call(app,site,ScriptBundle(script,null),"player","23","播放",JSONObject())
+        assertEquals("https://example.org/live/23.m3u8",JSONObject(response).text("url"))
+    }
+
+    @Test fun wildcardWithEmptyLazyUsesExplicitPageAndRequestsParsing() = runBlocking {
+        val site = Site(root,"key","直播目录",3,"https://example.org/sub/rules.js")
+        val script = ScriptBundle("""var rule={host:'https://example.org',二级:'*',lazy:''};""",null)
+        val room = "https://example.org/live/42?room=a%2Bb#part"
+        val response = ScriptSandbox.query(app,site,script,CatalogRequest("detail",room))
+        val movie = CatalogCodec.parse(response,site.hash,fallbackId=room).films.single()
+        assertEquals(room,movie.lines.single().episodes.single().url)
+        val raw = ScriptSandbox.call(app,site,script,"player",room,"播放",JSONObject())
+        assertEquals(1,JSONObject(raw).getInt("parse"))
+        assertEquals(room,JSONObject(raw).text("url"))
+        for (id in listOf("42","opaque:42","javascript:alert(1)","file:///private")) {
+            val failure = runCatching { ScriptSandbox.query(app,site,script,CatalogRequest("detail",id)) }.exceptionOrNull()
+            assertTrue(failure is UserProblem)
+        }
+    }
+
+    @Test fun wildcardCanUseADeclaredNumericDetailTemplateWithoutInventingRoomPaths() = runBlocking {
+        val site = Site(root,"key","直播目录",3,"https://example.org/rule.js")
+        suspend fun fetch(id: String, template: String): String {
+            val rule = "var rule={host:'https://example.org',二级:'*',lazy:'',detailUrl:" + JSONObject.quote(template) + "};"
+            val raw = ScriptSandbox.query(app,site,ScriptBundle(rule,null),CatalogRequest("detail",id))
+            return CatalogCodec.parse(raw,site.hash,fallbackId=id).films.single().lines.single().episodes.single().url
+        }
+        assertEquals("https://example.org/live/0042?lang=zh",fetch("0042","/live/fyid?lang=zh"))
+        for ((id,template) in listOf("42" to "/homepage", "42" to "javascript:play(fyid)",
+            "../room" to "/live/fyid", "file:///private" to "/live/fyid")) {
+            assertTrue(runCatching { fetch(id,template) }.exceptionOrNull() is UserProblem)
+        }
+    }
+
+    @Test fun filtersDefaultsAndPagingReachTheSameRuleFunction() = runBlocking {
+        val site = Site(root,"key","分类",3,"https://example.org/rule.js")
+        val bundle = ScriptBundle("""
+            var rule={host:'https://example.org',url:'/feed/fyclass?fyfilter&start=((fypage-1)*30)',
+                filter_def:{movies:{area:'east',sort:'latest'}},
+                filter_url:"area={{fl.area}}&order={{fl.sort}}&year={{fl.year or '2026'}}",
+                一级:function(){return [{title:MY_FL.area+'-'+MY_FL.sort,url:input}]}};
+        """.trimIndent(),null)
+        suspend fun list(page: Int, filters: Map<String,String>) = JSONObject(ScriptSandbox.query(app,site,
+            bundle,CatalogRequest("category","movies",page,filters))).getJSONArray("list").getJSONObject(0)
+        val defaults = list(1,emptyMap())
+        assertEquals("east-latest",defaults.getString("vod_name"))
+        assertEquals("https://example.org/feed/movies?area=east&order=latest&year=2026&start=0",defaults.getString("vod_id"))
+        val selected = list(3,mapOf("area" to "west", "year" to "2020"))
+        assertEquals("west-latest",selected.getString("vod_name"))
+        assertEquals("https://example.org/feed/movies?area=west&order=latest&year=2020&start=60",selected.getString("vod_id"))
+    }
+
+    @Test fun wildcardDetailKeepsRoomIdentityAndLazyQualityRows() = runBlocking {
+        val site = Site(root,"key","直播目录",3,"https://example.org/sub/rules.js")
+        val room = "room:42#part\$1"
+        val rule = """
+            var rule={host:"https://example.org",二级:"*",
+              lazy:"js:const part=encodeURIComponent(input); input={parse:0,url:[{name:'高清',url:'https://example.org/a.m3u8?id='+part},{name:'流畅',url:'https://example.org/b.m3u8?id='+part}]};"};
+        """
+        val response = ScriptSandbox.query(app,site,ScriptBundle(rule,null),CatalogRequest("detail",room))
+        val page = CatalogCodec.parse(response,site.hash,fallbackId=room)
+        val movie = page.films.single()
+        assertEquals(room,movie.id)
+        assertEquals(room,movie.lines.single().episodes.single().url)
+        val raw = ScriptSandbox.call(app,site,ScriptBundle(rule,null),"player",room,movie.lines.single().name,JSONObject())
+        val choices = EpisodeAddress.extract(site,Playback(movie),room,raw).choices
+        assertEquals(2,choices.size)
+        assertEquals("https://example.org/a.m3u8?id=room%3A42%23part%241",choices.first().url)
+        assertEquals("https://example.org/b.m3u8?id=room%3A42%23part%241",choices.last().url)
+    }
+
+    @Test fun lazyInputAndExplicitMessagesDoNotFallBackToTheRoomPage() = runBlocking {
+        val site = Site(root,"key","直播目录",3,"https://example.org/sub/rules.js")
+        suspend fun lazyReply(code: String): JSONObject {
+            val src = "var rule={host:'https://example.org',二级:'*',lazy:" + JSONObject.quote("js:$code") + "};"
+            return JSONObject(ScriptSandbox.call(app,site,ScriptBundle(src,null),"player",
+                "https://example.org/room/42","直播",JSONObject()))
+        }
+        val assigned = lazyReply("const host=HOST; input=host+'/live.m3u8';")
+        assertEquals("https://example.org/live.m3u8",assigned.getString("url"))
+        val vod = lazyReply("VOD = {url:HOST+'/vod.m3u8',parse:0};")
+        assertEquals("https://example.org/vod.m3u8",vod.getString("url"))
+        val denied = lazyReply("input = {type:'msg',msg:'请登录'};")
+        assertEquals("请登录",denied.getString("msg"))
+        assertFalse(denied.has("url"))
+        val unsupported = "var rule={host:'https://example.org',二级:'*'};"
+        assertTrue(runCatching {
+            ScriptSandbox.query(app,site,ScriptBundle(unsupported,null),CatalogRequest("detail","room:42"))
+        }.exceptionOrNull() is UserProblem)
+    }
+
     @Test fun pythonWithPublicSpiderContract() = runBlocking {
         val code="""
             import json, base64, hashlib, uuid, os

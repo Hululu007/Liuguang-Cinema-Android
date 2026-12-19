@@ -7,18 +7,42 @@ import android.os.Looper
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import cn.liuguang.cinema.data.Net
 import cn.liuguang.cinema.data.SniffRule
+import cn.liuguang.cinema.data.UserProblem
 import cn.liuguang.cinema.data.absolute
 import cn.liuguang.cinema.data.web
 import java.net.URI
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import kotlin.coroutines.resume
+import kotlin.coroutines.AbstractCoroutineContextElement
 
 /** Result of a bounded, isolated WebView sniff. */
 data class Sniffed(val url: String, val headers: Map<String, String> = emptyMap(), val userAgent: String = "")
+
+internal class MediaPageFailure(status: Int) : UserProblem(when (status) {
+    401,403 -> "播放页面要求验证或限制了访问（HTTP $status）"
+    404,410 -> "播放页面不存在或已失效（HTTP $status）"
+    429 -> "播放页面请求过于频繁，请稍后重试（HTTP 429）"
+    in 500..599 -> "播放页面暂时不可用，请稍后重试（HTTP $status）"
+    else -> "播放页面请求失败（HTTP $status）"
+})
+
+/** Optional per-request diagnostics. No global reader, origin, page text or headers. */
+internal class WebMediaObserver(val record: (Event,Int) -> Unit) : AbstractCoroutineContextElement(Key) {
+    companion object Key : kotlin.coroutines.CoroutineContext.Key<WebMediaObserver>
+    enum class Event { Start, Request, Blocked, Network, Document, Resource, Finished, Scan, Elements, Frames, Sources, Found, RendererGone, Failed }
+}
 
 /** Controlled 12 second headless WebView sniffer for real media URLs and headers. */
 object WebSniffer {
@@ -29,16 +53,11 @@ object WebSniffer {
         """(?i)\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|html?|php)(?:[?#]|$)""")
     private val urlPattern = Regex("""https?://[^\s"'<>\\]+""")
 
-    fun isMediaUrl(url: String): Boolean {
-        val value = url.trim()
-        if (!value.web() || staticFile.containsMatchIn(value)) return false
-        if (media.containsMatchIn(value)) return true
-        return value.contains(".m3u8", true) || value.contains(".mp4", true)
-    }
+    fun isMediaUrl(url: String): Boolean = candidate(url.trim(),emptyList(),publicOnly=false,element=false)
 
     private fun hostMatches(host: String, pattern: String): Boolean {
         val target = host.lowercase().trimEnd('.')
-        val raw = pattern.trim().lowercase().trimStart('.')
+        val raw = pattern.trim().lowercase().removePrefix("*.").trimStart('.')
         if (raw.isEmpty()) return true
         if (raw.toHttpUrlHost() && target == raw) return true
         return target == raw || target.endsWith(".$raw") || raw == "*"
@@ -46,39 +65,140 @@ object WebSniffer {
 
     private fun String.toHttpUrlHost(): Boolean = startsWith("www.") || contains('.')
 
-    private fun ruleMatches(url: String, rule: SniffRule): Boolean {
-        val host = runCatching { URI(url).host.orEmpty().lowercase() }.getOrDefault("")
-        if (rule.hosts.isNotEmpty() && rule.hosts.none { hostMatches(host, it) }) return false
-        if (rule.regex.isNotEmpty() && rule.regex.none { pattern ->
-                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(url) }.getOrDefault(false)
-            }) return false
-        if (rule.exclude.any { pattern ->
-                runCatching { Regex(pattern, RegexOption.IGNORE_CASE).containsMatchIn(url) }.getOrDefault(false)
-            }) return false
-        return true
+    private fun SniffRule.applies(host: String) = hosts.isEmpty() || hosts.any { hostMatches(host,it) }
+    private fun List<String>.matchesUrl(url: String) = any { pattern ->
+        runCatching { Regex(pattern,RegexOption.IGNORE_CASE).containsMatchIn(url) }.getOrDefault(false)
+    }
+    private fun excluded(url: String,rules: List<SniffRule>): Boolean {
+        val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+        return rules.any { it.exclude.isNotEmpty() && it.applies(host) && it.exclude.matchesUrl(url) }
     }
 
-    fun matchingRule(url: String, rules: List<SniffRule>): SniffRule? =
-        rules.firstOrNull { ruleMatches(url, it) }
-
-    fun shouldSniff(url: String, rules: List<SniffRule>): Boolean {
-        if (!url.web()) return false
-        if (rules.isEmpty()) return true
-        return matchingRule(url, rules) != null
+    fun matchingRule(url: String,rules: List<SniffRule>): SniffRule? {
+        val host = runCatching { URI(url).host.orEmpty() }.getOrDefault("")
+        return rules.firstOrNull { it.applies(host) && !it.exclude.matchesUrl(url) &&
+            (it.regex.isEmpty() || it.regex.matchesUrl(url)) }
     }
 
-    fun extractMedia(text: String, base: String = ""): String? {
-        if (text.isBlank()) return null
-        val decoded = text.replace("\\/", "/").replace("\\u002F", "/", true)
-        val explicit = Regex("""(?is)<(?:video|source)[^>]+?(?:src|data-src)\s*=\s*["']([^"']+)["']""")
-            .findAll(decoded).map { it.groupValues[1] }.firstOrNull { candidate ->
-                val resolved = resolve(base, candidate)
-                resolved.web() && !staticFile.containsMatchIn(resolved)
+    fun shouldSniff(url: String,rules: List<SniffRule>,explicit: Boolean = false): Boolean {
+        if (!url.web() || excluded(url,rules)) return false
+        return explicit || rules.isEmpty() || matchingRule(url,rules) != null
+    }
+
+    private val sourceTag = Regex("""(?i)<(?:video|audio|source)\b[^>]*>""")
+    private val sourceAttr = Regex("""(?i)\s(?:src|data-src)\s*=\s*["']([^"']+)["']""")
+    private val audioPath = Regex("""(?i)\.(?:mp3|m4a|flac|ogg|aac|opus|wav)$""")
+    private val amp = Regex("""(?i)&(?:amp|#0*38|#x0*26);""")
+
+    // A resource request can be an unrelated sound effect. Accept audio only
+    // when an actual media element identifies it as a source.
+    private fun candidate(address: String,rules: List<SniffRule>,publicOnly: Boolean,element: Boolean): Boolean {
+        if (address.length !in 8..16384 || !address.web()) return false
+        if (publicOnly && !Net.isPublicEndpoint(address)) return false
+        val path = URI(address).rawPath.orEmpty()
+        if (staticFile.containsMatchIn(path) || !(media.containsMatchIn(path) || element && audioPath.containsMatchIn(path)))
+            return false
+        return !excluded(address,rules)
+    }
+
+    fun extractMedia(text: String, base: String = "",rules: List<SniffRule> = emptyList(),
+                     publicOnly: Boolean = false): String? {
+        val decoded = text.take(524288).replace("\\/", "/").replace("\\u002F", "/", true)
+        for (tag in sourceTag.findAll(decoded).take(96)) {
+            for (attr in sourceAttr.findAll(tag.value).take(4)) {
+                val target = resolve(base,amp.replace(attr.groupValues[1],"&"))
+                if (candidate(target,rules,publicOnly,true)) return target
             }
-        if (explicit != null) return resolve(base, explicit)
-        val candidates = urlPattern.findAll(decoded).map { it.value.trimEnd(',', ';', ')', ']', '}', '"', '\'') }
-            .map { resolve(base, it) }.filter { isMediaUrl(it) }.toList()
-        return candidates.firstOrNull { it.contains(".m3u8", true) } ?: candidates.firstOrNull()
+        }
+        var first: String? = null
+        for (match in urlPattern.findAll(decoded).take(256)) {
+            val target = amp.replace(match.value.trimEnd(',', ';', ')', ']', '}', '"', '\''),"&")
+            if (!candidate(target,rules,publicOnly,false)) continue
+            if (URI(target).rawPath.orEmpty().endsWith(".m3u8",true)) return target
+            if (first==null) first=target
+        }
+        return first
+    }
+
+    // Return arrays directly. WebView already JSON-encodes the result. Avoid
+    // hand unescaping a JSON string (which corrupts quotes and query separators).
+    private const val FIND_MEDIA = """(function(){
+        var sources=[], resources=[], budget=196608;
+        function add(out, s) {
+            if (typeof s==='string' && s.length && s.length<=16384 && budget>=s.length) {
+                budget-=s.length; out.push(s);
+            }
+        }
+        var nodes=document.querySelectorAll('video,audio,source');
+        for(var i=0;i<Math.min(nodes.length,96);i++) {
+            var e=nodes[i]; add(sources,e.currentSrc); add(sources,e.src);
+            add(sources,e.getAttribute('data-src'));
+        }
+        try { performance.getEntriesByType('resource').slice(-150).forEach(function(e){add(resources,e.name)}) } catch (_) {}
+        return [sources,resources,nodes.length,document.getElementsByTagName('iframe').length];
+    })()"""
+    private const val PAGE_TEXT = """document.documentElement?document.documentElement.innerHTML.slice(0,524288):''"""
+
+    private suspend fun evaluate(view: WebView,script: String): String? = suspendCancellableCoroutine { reply ->
+        view.evaluateJavascript(script) { text -> if (reply.isActive) reply.resume(text) }
+    }
+
+    internal fun domMedia(result: String?,base: String,rules: List<SniffRule>,publicOnly: Boolean): String? {
+        return parseGroups(result)?.let { domMedia(it,base,rules,publicOnly) }
+    }
+
+    private fun parseGroups(result: String?): JSONArray? {
+        if (result==null || result.length>1_200_000 || !result.startsWith('[')) return null
+        return runCatching { JSONArray(result) }.getOrNull()
+    }
+
+    private fun domMedia(groups: JSONArray,base: String,rules: List<SniffRule>,publicOnly: Boolean): String? {
+        for (group in 0..1) {
+            val values = groups.optJSONArray(group) ?: continue
+            for (i in 0 until minOf(values.length(),if (group==0) 288 else 150)) {
+                val value = values.opt(i) as? String ?: continue
+                val target = resolve(base,value)
+                if (candidate(target,rules,publicOnly,group==0)) return target
+            }
+        }
+        return null
+    }
+
+    private suspend fun pageMedia(view: WebView,base: String,rules: List<SniffRule>,publicOnly: Boolean,
+                                  loading: Boolean,observer: WebMediaObserver?): String? {
+        // This view has no window. View.postDelayed may queue callbacks until
+        // attachment. While scripts load, inspect only the requested document's
+        // media elements, never the previous page or partial inline scripts.
+        val script = if (loading) "location.href===${org.json.JSONObject.quote(base)}?($FIND_MEDIA):null" else FIND_MEDIA
+        var playerPending = false
+        for (wait in longArrayOf(0L,700L,1500L,2000L)) {
+            if (wait==2000L && !playerPending && !loading) break
+            delay(wait)
+            val result = evaluate(view,script)
+            val found = withContext(Dispatchers.Default) {
+                val groups = parseGroups(result) ?: return@withContext null
+                val elements = groups.optInt(2)
+                val frames = groups.optInt(3)
+                playerPending = elements>0 || frames>0
+                observer?.record?.let { record ->
+                    record(WebMediaObserver.Event.Elements,elements)
+                    record(WebMediaObserver.Event.Frames,frames)
+                    record(WebMediaObserver.Event.Sources,groups.optJSONArray(0)?.length() ?: 0)
+                }
+                if (loading) groups.put(1,JSONArray())
+                domMedia(groups,base,rules,publicOnly)
+            }
+            if (found != null) return found
+            if (!loading && wait == 700L) {
+                val html = evaluate(view,PAGE_TEXT) ?: continue
+                if (!html.startsWith('"') || html.length>3_200_000) continue
+                withContext(Dispatchers.Default) {
+                    val text = runCatching { JSONArray("[$html]").getString(0) }.getOrNull()
+                    text?.let { extractMedia(it,base,rules,publicOnly) }
+                }?.let { return it }
+            }
+        }
+        return null
     }
 
     private fun resolve(base: String, value: String): String {
@@ -92,38 +212,54 @@ object WebSniffer {
 
     /** Returns null when no WebView/main looper is available (for example JVM tests). */
     suspend fun sniff(context: Context, url: String, headers: Map<String, String> = emptyMap(),
-                      rules: List<SniffRule> = emptyList(), timeoutMs: Long = DEFAULT_TIMEOUT): Sniffed? {
-        if (!shouldSniff(url, rules)) return null
+                      rules: List<SniffRule> = emptyList(), timeoutMs: Long = DEFAULT_TIMEOUT,
+                      explicit: Boolean = false,publicOnly: Boolean = false): Sniffed? {
+        if (!shouldSniff(url,rules,explicit) || publicOnly && !Net.isPublicEndpoint(url)) return null
         return try {
             withTimeoutOrNull(timeoutMs.coerceIn(500L, 20_000L)) {
-                sniffInternal(context, url, headers)
+                sniffInternal(context,url,headers,rules,publicOnly)
             }
         } catch (e: CancellationException) { throw e }
+        catch (e: MediaPageFailure) { throw e }
         catch (_: Throwable) { null }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "JavascriptInterface")
-    private suspend fun sniffInternal(context: Context, url: String, headers: Map<String, String>): Sniffed? =
+    private suspend fun sniffInternal(context: Context,url: String,headers: Map<String,String>,
+                                      rules: List<SniffRule>,publicOnly: Boolean): Sniffed? =
         suspendCancellableCoroutine { continuation ->
             val main = Handler(Looper.getMainLooper())
+            val observer = continuation.context[WebMediaObserver]
+            fun observe(event: WebMediaObserver.Event, value: Int = 1) { observer?.record?.invoke(event,value) }
+            observe(WebMediaObserver.Event.Start)
             var web: WebView? = null
-            var done = false
-            fun finish(result: Sniffed?) {
-                if (done) return
-                done = true
+            var inspection: Job? = null
+            // shouldInterceptRequest runs on a Chromium worker. Keep every
+            // WebView access on main, including settings, teardown and callbacks.
+            val done = AtomicBoolean()
+            fun dispose() {
                 main.post {
-                    runCatching {
-                        web?.stopLoading()
-                        web?.destroy()
-                    }
+                    inspection?.cancel()
+                    inspection = null
+                    val target = web ?: return@post
+                    web = null
+                    runCatching { target.stopLoading() }
+                    runCatching { target.destroy() }
                 }
-                if (continuation.isActive) continuation.resume(result)
+            }
+            fun finish(result: Sniffed?, error: MediaPageFailure? = null) {
+                if (!done.compareAndSet(false,true)) return
+                if (result != null) observe(WebMediaObserver.Event.Found)
+                dispose()
+                if (!continuation.isActive) return
+                if (error == null) continuation.resume(result)
+                else continuation.resumeWith(Result.failure(error))
             }
             continuation.invokeOnCancellation {
-                done = true
-                main.post { runCatching { web?.stopLoading(); web?.destroy() } }
+                if (done.compareAndSet(false,true)) dispose()
             }
             main.post {
+                if (done.get() || !continuation.isActive) return@post
                 try {
                     val view = WebView(context)
                     web = view
@@ -136,72 +272,72 @@ object WebSniffer {
                     settings.loadsImagesAutomatically = false
                     val userAgent = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value
                     if (!userAgent.isNullOrBlank()) settings.userAgentString = userAgent
-                    val collected = LinkedHashSet<String>()
+                    val effectiveAgent = settings.userAgentString.orEmpty()
+                    fun allowed(candidate: String) = if (publicOnly) Net.isPublicEndpoint(candidate) else candidate.web()
                     fun offer(candidate: String) {
-                        if (!isMediaUrl(candidate)) return
-                        collected += candidate
-                        finish(Sniffed(candidate, headers, settings.userAgentString.orEmpty()))
+                        if (done.get() || !isMediaUrl(candidate) || !allowed(candidate) || excluded(candidate,rules)) return
+                        finish(Sniffed(candidate, headers, effectiveAgent))
                     }
                     view.webViewClient = object : WebViewClient() {
                         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): android.webkit.WebResourceResponse? {
-                            request?.url?.toString()?.let(::offer)
+                            val candidate = request?.url?.toString() ?: return null
+                            observe(WebMediaObserver.Event.Request)
+                            if (!allowed(candidate)) {
+                                observe(WebMediaObserver.Event.Blocked)
+                                return android.webkit.WebResourceResponse("text/plain","UTF-8",null)
+                            }
+                            if (request.method == "GET" && !request.isForMainFrame) offer(candidate)
                             return null
                         }
                         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                             val next = request?.url?.toString().orEmpty()
-                            return !next.web()
+                            return !allowed(next) || excluded(next,rules)
                         }
-                        override fun onPageFinished(view: WebView?, address: String?) {
-                            if (done) return
-                            val script = "(function(){try{var out=[];" +
-                                "document.querySelectorAll('video,source').forEach(function(e){if(e.src)out.push(e.src);if(e.currentSrc)out.push(e.currentSrc)});" +
-                                "try{performance.getEntriesByType('resource').forEach(function(e){out.push(e.name)})}catch(_){}" +
-                                "return JSON.stringify(out)}catch(_){return '[]'}})()"
-                            view?.evaluateJavascript(script) { value ->
-                                runCatching {
-                                    val text = value?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: ""
-                                    val array = if (text.startsWith("[")) JSONArray(text) else JSONArray()
-                                    for (i in 0 until array.length()) {
-                                        val candidate = resolve(address.orEmpty(), array.optString(i))
-                                        if (isMediaUrl(candidate)) { offer(candidate); return@evaluateJavascript }
-                                    }
-                                }
+                        override fun onReceivedError(view: WebView, request: WebResourceRequest, error: android.webkit.WebResourceError) {
+                            if (request.isForMainFrame) observe(WebMediaObserver.Event.Network,error.errorCode)
+                            super.onReceivedError(view,request,error)
+                        }
+                        override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: android.webkit.WebResourceResponse) {
+                            observe(if (request.isForMainFrame) WebMediaObserver.Event.Document else WebMediaObserver.Event.Resource,
+                                errorResponse.statusCode)
+                            if (request.isForMainFrame && errorResponse.statusCode in 400..599)
+                                finish(null, MediaPageFailure(errorResponse.statusCode))
+                        }
+                        override fun onPageStarted(view: WebView, address: String?, favicon: android.graphics.Bitmap?) {
+                            inspect(view,address,loading=true)
+                        }
+                        override fun onPageFinished(view: WebView, address: String?) {
+                            observe(WebMediaObserver.Event.Finished)
+                            inspect(view,address,loading=false)
+                        }
+                        private fun inspect(view: WebView,address: String?,loading: Boolean) {
+                            if (done.get()) return
+                            inspection?.cancel()
+                            val base = address?.takeIf(::allowed) ?: return finish(null)
+                            inspection = CoroutineScope(continuation.context).launch(Dispatchers.Main) {
+                                if (loading) delay(700L)
+                                if (done.get()) return@launch
+                                observe(WebMediaObserver.Event.Scan)
+                                val target = try { pageMedia(view,base,rules,publicOnly,loading,observer) }
+                                    catch (e: CancellationException) { throw e }
+                                    catch (_: Exception) { observe(WebMediaObserver.Event.Failed); null }
+                                if (target!=null || !loading) finish(target?.let { Sniffed(it,headers,effectiveAgent) })
                             }
-                            view?.postDelayed({
-                                if (!done) {
-                                    view.evaluateJavascript("document.documentElement?document.documentElement.innerHTML:''") { html ->
-                                        runCatching {
-                                            val raw = html?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"")
-                                                ?.replace("\\n", "\n")?.replace("\\/", "/") ?: ""
-                                            extractMedia(raw, address.orEmpty())?.let(::offer)
-                                        }
-                                        if (!done) view.postDelayed({
-                                            if (!done) {
-                                                view.evaluateJavascript(
-                                                    "(function(){try{var es=performance.getEntriesByType('resource');return JSON.stringify(es.map(function(e){return e.name}))}catch(_){return '[]'}})()"
-                                                ) { resources ->
-                                                    runCatching {
-                                                        val raw = resources?.trim()?.removeSurrounding("\"")?.replace("\\\"", "\"") ?: "[]"
-                                                        val array = JSONArray(raw)
-                                                        for (i in 0 until array.length()) {
-                                                            val candidate = resolve(address.orEmpty(), array.optString(i))
-                                                            if (isMediaUrl(candidate)) { offer(candidate); return@evaluateJavascript }
-                                                        }
-                                                    }
-                                                    if (!done) finish(null)
-                                                }
-                                            }
-                                        }, 800)
-                                    }
-                                }
-                            }, 1400)
+                        }
+
+                        override fun onRenderProcessGone(view: WebView?, detail: android.webkit.RenderProcessGoneDetail?): Boolean {
+                            observe(WebMediaObserver.Event.RendererGone)
+                            finish(null)
+                            return true
                         }
                     }
+                    if (done.get()) return@post
                     if (headers.isEmpty()) view.loadUrl(url) else {
                         val map = headers.entries.associateTo(LinkedHashMap()) { it.key to it.value }
                         view.loadUrl(url, map)
                     }
                 } catch (_: Throwable) {
+                    observe(WebMediaObserver.Event.Failed)
                     finish(null)
                 }
             }

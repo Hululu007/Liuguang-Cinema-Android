@@ -1,10 +1,15 @@
 package cn.liuguang.cinema.data
 
 import java.util.UUID
-import java.util.Base64
 import kotlinx.coroutines.*
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
+
+/** Finite status codes only. Never include a raw challenge, account, response or exception message. */
+internal enum class AliPhase {
+    QUERY, WAITING, SCANNED, SCAN_PENDING, CONFIRMED, DECODE, SIGNED_IN, RENEW, RENEW_FALLBACK, ACCESS,
+    VERIFY, SAVE, SAVED, CANCELLED, EXPIRED, UNRECOGNIZED
+}
 
 /** One instance per code. No credentials are written by the network layer. */
 internal class LoginSession(
@@ -22,6 +27,16 @@ internal class LoginSession(
     private val biliRoot = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
     private val baidu = "https://passport.baidu.com/"
     private val bili = "https://www.bilibili.com/"
+    var onAliPhase: (AliPhase) -> Unit = {}
+    private var aliPhase: AliPhase? = null
+    private var pendingAli: AliGrant? = null
+    private var missingAliStates = 0
+    val checkingAliConfirmation get() = aliPhase == AliPhase.UNRECOGNIZED
+    private fun phase(next: AliPhase) {
+        if (next == aliPhase) return
+        aliPhase = next
+        onAliPhase(next)
+    }
     private var aliRoot = "https://passport.alipan.com/newlogin/qrcode/"
     private val aliFallback = "https://passport.aliyundrive.com/newlogin/qrcode/"
     private var quarkClientId = "386"
@@ -165,26 +180,54 @@ internal class LoginSession(
     }
 
     private suspend fun pollAli(): LoginStep {
-        val data = http.json(aliRoot+"query.do?appName=aliyun_drive&fromSite=52&_bx-v=2.2.3",loginForm(aliFields)).aliData()
-        return when (data.text("qrCodeStatus")) {
-            "NEW","INIT" -> LoginStep.Waiting
-            "SCANNED" -> LoginStep.Scanned
-            "CONFIRMED" -> {
-                val encoded = data.requireLogin("bizExt",64 * 1024)
-                val raw = try { Base64.getDecoder().decode(encoded.replace('-','+').replace('_','/')) }
-                    catch (_: IllegalArgumentException) { loginError() }
-                val session = parseLoginJson(raw.toString(Charsets.UTF_8)).optJSONObject("pds_login_result") ?: loginError()
-                val refreshToken = session.text("refreshToken").ifBlank { session.text("refresh_token") }
-                    .takeIf { it.length in 1..8192 && it.none(Char::isISOControl) } ?: loginError()
-                val userId = session.text("userId").ifBlank { session.text("user_id") }
-                    .ifBlank { session.text("defaultDriveId") }.ifBlank { session.text("default_drive_id") }
-                val nickname = session.text("nickName").ifBlank { session.text("nick_name") }
-                    .ifBlank { session.text("userName") }.ifBlank { session.text("user_name") }
-                LoginStep.Drive(AliSession.exchange(http,refreshToken,clock(),userId,nickname))
+        // The confirmation response may be one-use. Retry a transient exchange in
+        // this session without polling an already-consumed code or saving the grant.
+        val grant = pendingAli ?: run {
+            if (aliPhase == null) phase(AliPhase.QUERY)
+            val data = http.json(aliRoot+"query.do?appName=aliyun_drive&fromSite=52&_bx-v=2.2.3",loginForm(aliFields)).aliData()
+            val status = data.text("qrCodeStatus").uppercase()
+            if (status.isNotEmpty()) missingAliStates = 0
+            when (status) {
+                "NEW","INIT" -> { phase(AliPhase.WAITING); return LoginStep.Waiting }
+                "SCANNED" -> { phase(AliPhase.SCANNED); return LoginStep.Scanned }
+                "SCANED","SCAN","WAIT_CONFIRM","WAITING_CONFIRM" -> {
+                    phase(AliPhase.SCAN_PENDING)
+                    return LoginStep.Scanned
+                }
+                "CONFIRMED" -> {
+                    phase(AliPhase.CONFIRMED)
+                    val payload = data.text("bizExt")
+                    if (payload.isEmpty()) throw UserProblem("阿里云盘已确认，但没有返回授权数据，请重新授权")
+                    phase(AliPhase.DECODE)
+                    AliGrant.read(payload).also {
+                        phase(AliPhase.SIGNED_IN)
+                        pendingAli = it
+                    }
+                }
+                "CANCELED","CANCELLED","REJECTED","DENIED" -> {
+                    phase(AliPhase.CANCELLED)
+                    throw UserProblem("授权已取消，可重新授权")
+                }
+                "EXPIRED","TIMEOUT","INVALID" -> { phase(AliPhase.EXPIRED); codeExpired() }
+                "ERROR","FAIL","FAILED" -> throw UserProblem("阿里云盘授权失败，请重新授权")
+                else -> {
+                    // The desktop client keeps polling through intermediate states.
+                    // Never treat one as proof. Only CONFIRMED may lead to verification.
+                    phase(AliPhase.UNRECOGNIZED)
+                    if ((status.isEmpty() && ++missingAliStates > 3) ||
+                        (status.isNotEmpty() && !status.matches(Regex("[A-Z0-9_-]{1,48}"))))
+                        throw UserProblem("阿里云盘未返回有效的确认状态，请重新授权")
+                    return LoginStep.Waiting
+                }
             }
-            "CANCELED","CANCELLED","EXPIRED","TIMEOUT" -> codeExpired()
-            else -> loginError()
         }
+        phase(AliPhase.RENEW)
+        val account = AliSession.exchange(http,grant.refresh,clock(),grant.drive,grant.nickname) {
+            phase(AliPhase.RENEW_FALLBACK)
+        }
+        pendingAli = null
+        phase(AliPhase.ACCESS)
+        return LoginStep.Drive(account)
     }
 
     private suspend fun pollBili(): LoginStep {

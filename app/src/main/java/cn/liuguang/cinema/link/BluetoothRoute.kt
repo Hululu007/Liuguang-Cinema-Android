@@ -97,28 +97,37 @@ internal object BluetoothRoute {
                 continuation.invokeOnCancellation {
                     if (finished.compareAndSet(false, true)) runCatching { app.unregisterReceiver(receiver) }
                 }
-                try { device.fetchUuidsWithSdp() }
+                try { if (!device.fetchUuidsWithSdp()) finish(false) }
                 catch (_: SecurityException) { finish(false) }
                 catch (_: Exception) { /* Wait the bounded window for the system SDP broadcast. */ }
             }
         } ?: false
     }
 
-    private suspend fun connectOnce(channel: android.bluetooth.BluetoothSocket, timeoutMs: Long = CONNECT_TIMEOUT_MS) {
-        coroutineScope {
-            val timer = launch {
-                try {
-                    delay(timeoutMs)
-                    runCatching { channel.close() }
-                } catch (_: CancellationException) { /* Normal completion. */ }
+    // The close callback runs at cancellation time, not as a queued coroutine on the
+    // thread currently blocked in connect(). It must release the native blocking call.
+    internal suspend fun connectBlocking(connect: () -> Unit, close: () -> Unit, timeoutMs: Long = CONNECT_TIMEOUT_MS) {
+        val completed = withTimeoutOrNull(timeoutMs) {
+            coroutineScope {
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    continuation.invokeOnCancellation { runCatching(close) }
+                    launch(Dispatchers.IO) {
+                        try {
+                            connect()
+                            if (continuation.isActive) continuation.resume(Unit)
+                        } catch (ex: Exception) {
+                            if (continuation.isActive) continuation.resumeWith(Result.failure(ex))
+                        }
+                    }
+                }
             }
-            try {
-                channel.connect()
-            } finally {
-                timer.cancel()
-            }
+            true
         }
+        if (completed != true) throw IOException("蓝牙连接超时")
     }
+
+    private suspend fun connectOnce(channel: android.bluetooth.BluetoothSocket) =
+        connectBlocking({ channel.connect() }, { channel.close() })
 
     @SuppressLint("MissingPermission")
     suspend fun connect(context: Context, address: String, socket: Socket, exchange: suspend () -> Unit) =

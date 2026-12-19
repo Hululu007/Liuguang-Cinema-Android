@@ -1,28 +1,21 @@
 package cn.liuguang.cinema.ui
 
-import androidx.compose.animation.*
-import androidx.compose.animation.core.tween
-import androidx.compose.runtime.*
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
-import cn.liuguang.cinema.Screen
-import cn.liuguang.cinema.data.Film
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.onPlaced
+import androidx.compose.ui.semantics.Role
 
-/** Scope each poster to its page. A result with the same id on a different site,
- * an outgoing tab and an incoming tab can coexist during a transition. */
-internal data class CoverRoute(val page: Screen,val origin: Screen?,val transition: SharedTransitionScope,
-                               val visibility: AnimatedVisibilityScope)
-internal val LocalCoverRoute = compositionLocalOf<CoverRoute?> { null }
-
-@Composable internal fun Modifier.coverFlight(film: Film, destination: Boolean = false): Modifier {
-    val route = LocalCoverRoute.current ?: return this
-    val origin = (if (destination) route.origin else route.page) ?: return this
-    val layout = LocalLayout.current
-    if (layout.reduce || layout.rail || origin !in listOf(Screen.Home,Screen.Search,Screen.Library)) return this
-    return with(route.transition) {
-        val key = rememberSharedContentState(origin to film.identity)
-        this@coverFlight.sharedBounds(key,route.visibility,
-            boundsTransform = { _,_ -> tween(245,easing = glide) },
-            enter = fadeIn(tween(145,easing = glide)),exit = fadeOut(tween(110,easing = releaseLight)),
-            resizeMode = SharedTransitionScope.ResizeMode.RemeasureToBounds)
+/** The whole visible tile is the origin. A long press opens its menu without reserving
+ * a future transition. There is no independently animated poster over a moving page. */
+@Composable internal fun Modifier.filmAction(label: String = "打开详情", longClick: (() -> Unit)? = null,
+                                           open: () -> Unit): Modifier {
+    val navigation = LocalMenuNavigation.current
+    val source = remember { arrayOfNulls<LayoutCoordinates>(1) }
+    return onPlaced { source[0] = it }.pressFeedback().combinedClickable(role=Role.Button,onClickLabel=label,
+        onLongClickLabel=if (longClick == null) null else "更多操作",onLongClick=longClick) {
+        if (navigation == null) open() else navigation.open(source[0],open)
     }
 }

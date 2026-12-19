@@ -51,6 +51,7 @@ class ExternalPlayerDeviceTest {
             val engine=ui.runOnUiThread { checkNotNull(PlaybackService.instance.value) }
             ui.onNodeWithContentDescription("更多播放选项").assertIsDisplayed().performClick()
             ui.waitForIdle()
+            ui.onNodeWithTag("shortcut-Tools").performScrollTo().performClick()
             val external = hasText("外部播放器")
             ui.onNodeWithTag("playback-options").performScrollToNode(external)
             ui.onNode(external).assertIsDisplayed().performClick()

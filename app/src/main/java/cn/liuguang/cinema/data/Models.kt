@@ -7,6 +7,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
 import java.util.Locale
 import cn.liuguang.cinema.catalog.XbpqEngine
+import cn.liuguang.cinema.catalog.settingsDirectory
 
 fun JSONObject.text(key: String, fallback: String = ""): String =
     if (isNull(key)) fallback else optString(key, fallback).trim()
@@ -42,9 +43,13 @@ fun String.label(): String = runCatching {
     val uri = URI(this)
     uri.host ?: uri.rawAuthority?.substringBefore(':')?.takeIf { web() }
 }.getOrNull() ?: "本地文件"
-fun String.mediaUrl(): Boolean = (web() || startsWith("rtsp://", true) || startsWith("rtmp://", true) || startsWith("rtmps://", true)) && Regex(
-    """(?i)(?:^rt(?:sp|mps?)://|\.(m3u8?|mpd|ism|m4[av]|mov|webm|mkv|mp[34]|flac|ape|ogg|aac|ts|m2ts|mts|wav|opus|flv|f4v|wmv|rmvb|rm|mpg|mpeg|vob|3gp2?|ogv|asf|divx|avi|wma|alac|dsf|dff|mka|iso)(?:[?#]|$))"""
-).containsMatchIn(this)
+private val mediaPath = Regex(
+    """(?i)(?:\.(m3u8?|mpd|ism|m4[av]|mov|webm|mkv|mp[34]|flac|ape|ogg|aac|ts|m2ts|mts|wav|opus|flv|f4v|wmv|rmvb|rm|mpg|mpeg|vob|3gp2?|ogv|asf|divx|avi|wma|alac|dsf|dff|mka|iso)$)"""
+)
+fun String.mediaUrl(): Boolean {
+    if (startsWith("rtsp://",true) || startsWith("rtmp://",true) || startsWith("rtmps://",true)) return true
+    return web() && mediaPath.containsMatchIn(URI(this).rawPath.orEmpty())
+}
 fun formatTime(milliseconds: Long): String {
     val total = milliseconds.coerceAtLeast(0) / 1000
     return if (total < 3600) "%02d:%02d".format(Locale.ROOT, total / 60, total % 60)
@@ -82,8 +87,16 @@ data class Site(
     val isSpider get() = type == 3 && api.startsWith("csp_")
     val xbpq get() = type == 3 && XbpqEngine.matches(api)
     val curated by lazy { CuratedDirectory.supports(this) }
+    internal val protocol by lazy { DirectoryProtocol.classify(type,api) }
+    internal val recommendationShelf get() = protocol == DirectoryProtocol.Shelf
+    internal val wallpaperDirectory get() = !fromPeer && protocol == DirectoryProtocol.Wallpaper
+    // Some repositories default every entry to searchable, including settings and push commands.
+    // FishDrive can also search a signed-in media library.
+    internal val offersSearch get() = searchable && hostTool() == SiteTool.None &&
+        (!settingsDirectory || protocol == DirectoryProtocol.Library)
+    internal val ownRecommendations get() = recommendationShelf || settingsDirectory || type == 3 && name.contains("片单")
     val bili by lazy { BiliDirectory.supports(this) }
-    val builtIn get() = curated || bili || xbpq || directApi.isNotEmpty()
+    val builtIn get() = hostTool() != SiteTool.None || curated || bili || xbpq || directApi.isNotEmpty()
     val publicOnly get() = fromPeer || script || isSpider && directApi.isBlank() && !xbpq
     val t4 get() = type == 4 || type == 3 && api.lowercase() in setOf("csp_t4","csp_t4guard","csp_hbcms10cat","csp_cms10","csp_maccms10")
     val directApi: String by lazy {
@@ -139,6 +152,26 @@ data class Site(
         append(ext)
         append(header)
         return out.toString().sha256()
+    }
+}
+
+internal enum class SiteTool { None, Push, Cloud, Server, Files }
+
+internal fun Site.hostTool(): SiteTool {
+    if (fromPeer) return SiteTool.None
+    // Never import connection parameters into the account manager. A configured
+    // catalog owns its own library. Empty shortcuts can use existing local accounts.
+    val bare = ext == null || ext == JSONObject.NULL || ext is String && ext.isBlank() ||
+        ext is JSONObject && ext.length()==0 || ext is JSONArray && ext.length()==0
+    protocol.provider?.let {
+        if (!bare || playUrl.isNotBlank() || categories.isNotEmpty()) return SiteTool.None
+        return if (it.server) SiteTool.Server else SiteTool.Cloud
+    }
+    return when (protocol) {
+        DirectoryProtocol.Push -> SiteTool.Push
+        DirectoryProtocol.Cloud -> SiteTool.Cloud
+        DirectoryProtocol.Files -> if (bare) SiteTool.Files else SiteTool.None
+        else -> SiteTool.None
     }
 }
 
@@ -202,7 +235,7 @@ data class CatalogPage(
         // and fall back to fetching details when an entry is partial or too large.
         var remaining = 256 * 1024
         val allowLookup = site != null && EpisodeAddress.needsLookup(site, "episode")
-        val rows = films.map { film ->
+        val rows = films.filterNot { it.isCatalogAction || it.localShelfTitle }.map { film ->
             val row = film.wire(false)
             val inline = search && remaining > 0 && film.lines.size in 1..64 &&
                 film.lines.any { it.episodes.size >= 2 } && film.lines.sumOf { it.episodes.size } <= 512
@@ -262,21 +295,52 @@ private fun Film.linkedEpisodes(allowLookup: Boolean, complete: Boolean): JSONOb
 }
 
 data class Episode(val name: String, val url: String)
-data class Line(val name: String, val episodes: List<Episode>)
+data class Line(val name: String, val episodes: List<Episode>) {
+    // Build once when a user switches lines or restores progress. -1 denotes ambiguity.
+    private val positions by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val result = HashMap<String,Int>()
+        for ((index,episode) in episodes.withIndex()) {
+            val key = episodeKey(episode.name)
+            if (result.put(key,index) != null) result[key] = -1
+        }
+        result
+    }
+    internal fun uniqueEpisode(key: String) = positions[key]?.takeIf { it >= 0 }
+}
+
+internal const val LOCAL_SHELF = "local-shelf:"
 
 data class Film(
     val site: String, val id: String, val name: String, val picture: String = "", val wide: String = "",
     val remark: String = "", val year: String = "", val area: String = "", val score: String = "",
     val actor: String = "", val director: String = "", val description: String = "",
     val lines: List<Line> = emptyList(), val lyrics: String = "", val webPage: String = "", val sidecar: String = "",
-    val publicOnly: Boolean = false, val vodTag: String = ""
+    val publicOnly: Boolean = false, val vodTag: String = "", val genre: String = "",
+    // Present only after the viewer selected a file entry inside a real folder.
+    // Empty until its first detail is verified. Never accepted from a site response.
+    val folderDetailKey: String? = null,
+    val catalogAction: CatalogAction? = null, val directoryIcon: DirectoryIcon? = null,
+    val artHints: CoverArt.Hints? = null
 ) {
-    val identity by lazy(LazyThreadSafetyMode.PUBLICATION) { (site + "\u0000" + id).sha256() }
+    internal val isCatalogAction get() = catalogAction != null || vodTag.equals("action",true) ||
+        id.trimStart().startsWith("{") && id.contains("actionId")
+    internal val isCatalogFolder get() = vodTag.equals("folder",true) && !isCatalogAction
+    internal val localShelfTitle get() = id.startsWith(LOCAL_SHELF) && id.length == LOCAL_SHELF.length+64
+    val identity by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        val prefix = when {
+            isCatalogFolder -> "folder\u0000"
+            isCatalogAction -> "action\u0000"
+            else -> ""
+        }
+        (site + "\u0000" + prefix + id).sha256()
+    }
+    internal val work by lazy(LazyThreadSafetyMode.PUBLICATION) { WorkMatch(this) }
     val subtitle get() = listOf(year, area, remark).filter(String::isNotBlank).distinct().joinToString(" · ")
     fun wire(detail: Boolean): JSONObject {
-        val out = JSONObject().put("vod_id", id).put("vod_name", name).put("vod_pic", picture)
-            .put("vod_pic_slide", wide).put("vod_remarks", remark).put("vod_year", year).put("vod_area", area)
+        val out = JSONObject().put("vod_id", id).put("vod_name", name).put("vod_pic", CoverArt.wireUrl(picture))
+            .put("vod_pic_slide", CoverArt.wireUrl(wide)).put("vod_remarks", remark).put("vod_year", year).put("vod_area", area)
             .put("vod_score", score).put("vod_actor", actor).put("vod_director", director).put("vod_content", description)
+        if (genre.isNotBlank()) out.put("type_name",genre)
         if (detail) linkedEpisodes(allowLookup = false, complete = false)?.let {
             out.put("vod_play_from", it.getString("vod_play_from")).put("vod_play_url", it.getString("vod_play_url"))
         }
@@ -285,27 +349,41 @@ data class Film(
     // History stores an identity, never a temporary stream address or an HTTP header.
     fun bookmark() = wire(false).put("site", site).put("web", webPage).also {
         if (publicOnly) it.put("publicOnly",true)
+        folderDetailKey?.takeIf { key -> key.length == 64 }?.let { key -> it.put("folderDetailKey",key) }
         if (site == "local") it.put("sidecar", sidecar).put("vod_lyrics", lyrics)
     }
 }
 
-fun Film.sameWorkAs(other: Film): Boolean = name.isNotBlank() && name.trim().equals(other.name.trim(),true) &&
-    (year.isBlank() || other.year.isBlank() || year.trim() == other.year.trim())
+private val editionLabel = Regex("""[\[【（(](?:4K|8K|HD|BD|UHD|FHD|1080P|720P|高清|超清|蓝光|完整版)[\]】）)]$""", RegexOption.IGNORE_CASE)
+private val titleSeparator = Regex("""[\s\p{P}\p{S}]""")
+private val directorSeparator = Regex("""[,，;/、；|]+""")
+private val nameSpace = Regex("""\s+""")
+internal fun workTitle(name: String): String = java.text.Normalizer.normalize(name, java.text.Normalizer.Form.NFKC)
+    .trim().replace(editionLabel, "").lowercase(Locale.ROOT).replace(titleSeparator, "")
 
-/** Only an unambiguous match may inherit progress after a source change. */
-fun matchEpisode(film: Film, preferredLine: String, episode: String): Pair<Int,Int>? {
-    if (episode.isBlank()) return null
-    val candidates = film.lines.indices.sortedByDescending { film.lines[it].name == preferredLine }
-    for (i in candidates) {
-        val entries = film.lines[i].episodes
-        val index = entries.indices.singleOrNull { entries[it].name == episode }
-        if (index != null) return i to index
-    }
-    return null
+/** Shared by search groups, source switching and detail validation. Missing
+ * metadata is an unknown, never proof that two conflicting releases match. */
+internal class WorkMatch(film: Film) {
+    val title = workTitle(film.name)
+    val year = film.year.trim().takeIf { it.length == 4 && it.all { digit -> digit in '0'..'9' } }.orEmpty()
+    val region = film.area.trim().replace("中国大陆", "大陆").replace("中国香港", "香港").replace("中国台湾", "台湾")
+    val directors = if (film.director.isBlank()) emptySet() else film.director.split(directorSeparator)
+        .map { it.trim().lowercase(Locale.ROOT).replace(nameSpace," ") }.filter(String::isNotEmpty).toSet()
+
+    fun matches(other: WorkMatch) = title.isNotEmpty() && title == other.title &&
+        (year.isEmpty() || other.year.isEmpty() || year == other.year) &&
+        (region.isEmpty() || other.region.isEmpty() || region == other.region) &&
+        (directors.isEmpty() || other.directors.isEmpty() || directors.any { it in other.directors })
 }
 
+fun Film.sameWorkAs(other: Film): Boolean = work.matches(other.work)
+
+
 data class Resume(val line: String = "", val episode: String = "", val position: Long = 0L, val duration: Long = 0L) {
-    val finished get() = duration > 0L && duration - position <= minOf(15_000L, duration / 20)
+    val finished get() = position > 0L && duration > 0L && position >= maxOf((duration - 3000L).toDouble(), duration * .95)
+    val resumePosition get() = position.coerceAtLeast(0L).let {
+        if (duration > 0L && it >= duration) duration - minOf(1000L, duration / 2) else it
+    }
     val progress get() = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
     fun json() = JSONObject().put("line", line).put("episode", episode).put("position", position).put("duration", duration)
     companion object {
@@ -331,7 +409,7 @@ class Broadcast(val stations: List<Channel>, val source: String, val guide: Map<
         return rows.firstOrNull { now in it.start until it.end }
     }
 }
-data class StreamChoice(val name:String,val url:String)
+data class StreamChoice(val name: String, val url: String, val bps: Long = 0, val height: Int = 0, val fps: Float = 0f)
 
 data class Playback(
     val film: Film, val line: Int = 0, val index: Int = 0, val start: Long = 0, val live: Boolean = false,
@@ -342,7 +420,12 @@ data class Playback(
     val queue: MusicQueue? = null,
     val publicOnly: Boolean = false, val cast: CastStart? = null,
     val streams: List<StreamChoice> = emptyList(),
-    val audioStream: String = "", val audioStreams: List<StreamChoice> = emptyList()
+    val audioStream: String = "", val audioStreams: List<StreamChoice> = emptyList(),
+    val streamHeaders: Map<String, Map<String, String>> = emptyMap(),
+    val manifest: cn.liuguang.cinema.player.PreparedManifest? = null,
+    /** Failed lines are scoped to this one automatic playback attempt. */
+    internal val unavailableLines: Set<Int> = emptySet(),
+    internal val liveTiers: List<LiveTier> = emptyList()
 ) {
     val stations get() = broadcast?.stations.orEmpty()
     val broadcastSource get() = broadcast?.source.orEmpty()
@@ -353,7 +436,10 @@ data class Playback(
                 (episode.url.web() || film.site=="local"))
     fun selectEpisode(line: Int, index: Int, start: Long = 0L) =
         copy(line = line, index = index, start = start, subtitle = "", danmaku = "", stream = "", resolvedIndex = -1,
-            cacheId = "", cachedTracks = emptyList(), streams = emptyList(), audioStream = "", audioStreams = emptyList())
+            live = live && liveTiers.isEmpty(), liveTiers = emptyList(),
+            headers = if (liveTiers.isEmpty()) headers else emptyMap(),
+            cacheId = "", cachedTracks = emptyList(), streams = emptyList(), audioStream = "", audioStreams = emptyList(), streamHeaders = emptyMap(), manifest = null,
+            unavailableLines = emptySet())
     val currentLine get() = film.lines[line]
     val episode get() = currentLine.episodes[index].let { if (index == resolvedIndex && stream.isNotEmpty()) it.copy(url = stream) else it }
     val title get() = if (episode.name.isBlank() || episode.name == film.name) film.name else "${film.name} · ${episode.name}"
@@ -371,4 +457,4 @@ fun Throwable.forUser(): String = when (this) {
     is org.json.JSONException -> "返回内容格式不正确，请核对来源"
     else -> "这次没有读取成功，请重试或更换来源"
 }
-class UserProblem(message: String) : Exception(message)
+open class UserProblem(message: String) : Exception(message)

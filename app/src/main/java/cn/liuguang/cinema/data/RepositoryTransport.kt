@@ -1,5 +1,6 @@
 package cn.liuguang.cinema.data
 
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.EOFException
 import java.io.IOException
 import java.net.SocketException
@@ -23,6 +24,14 @@ internal object RepositoryTransport {
     suspend fun fetch(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23) =
         Net.read(address,headers,publicOnly=publicOnly,timeoutSeconds=timeoutSeconds,allowAnyPort=true)
 
+    /** Only a DNS failure on an explicitly typed public server may switch the
+     * existing retry to the configured public client. LAN imports keep their route. */
+    internal fun usePublicRetry(address: String, cause: Throwable?, provider: String): Boolean {
+        if (cause !is UnknownHostException || PublicLookup.canonical(provider) == "system") return false
+        val target = address.toHttpUrlOrNull() ?: return false
+        return Net.publicEndpoint(target) && PublicLookup.allowedName(target.host.trimEnd('.'))
+    }
+
     /** Retry a directly entered GET once within its remaining budget. Never retry a
      * status response, a TLS or parsing error, a child URL, a peer request or a refresh. */
     suspend fun fetchImport(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23): WebResult {
@@ -41,7 +50,7 @@ internal object RepositoryTransport {
             if (remaining < 1500L) throw failure
             withTimeoutOrNull(minOf(8000L,remaining)) {
                 delay(360)
-                fetch(address,false,minOf(timeoutSeconds,8L))
+                fetch(address,usePublicRetry(address,cause,Net.lookup.provider),minOf(timeoutSeconds,8L))
             } ?: throw failure
         }
     }

@@ -1,24 +1,42 @@
 package cn.liuguang.cinema.data
 
-/** The list may merge choices visually, but an ID, provider and playback history
- * always belong to one result. A missing year or two cuts on one site is ambiguous. */
 data class SearchGroup(val film: Film,val choices: List<Film>)
 
 fun groupSearch(results: List<Film>): List<SearchGroup> {
-    val buckets = linkedMapOf<Pair<String,String>,MutableList<Film>>()
+    val unique = results.distinctBy(Film::identity)
     val byId = HashMap<String,List<Film>>()
-    for (film in results) {
-        val title = film.name.trim()
-        val year = film.year.trim()
-        if (title.isBlank() || year.length != 4 || year.any { !it.isDigit() }) continue
-        buckets.getOrPut(title.lowercase() to year) { mutableListOf() }.add(film)
+    for ((title, batch) in unique.filterNot { it.isCatalogAction || it.isCatalogFolder }.groupBy { it.work.title }) {
+        if (title.isEmpty() || batch.size < 2) continue
+        val byYear = batch.groupBy { it.work.year }
+        // Only include missing years when they cannot join different remakes.
+        if (byYear.keys.count(String::isNotEmpty) <= 1) {
+            if (canGroup(batch)) batch.forEach { byId[it.identity] = batch }
+        } else for ((year, group) in byYear) {
+            if (year.isNotEmpty() && canGroup(group)) group.forEach { byId[it.identity] = group }
+        }
     }
-    for (batch in buckets.values) {
-        if (batch.size < 2 || batch.distinctBy { it.site }.size != batch.size) continue
-        batch.forEach { byId[it.identity] = batch }
-    }
-    return results.mapNotNull { film ->
+    return unique.mapNotNull { film ->
         val choices = byId[film.identity] ?: listOf(film)
         if (choices.first() === film) SearchGroup(film,choices) else null
     }
+}
+
+private fun canGroup(group: List<Film>): Boolean {
+    if (group.size < 2) return false
+    val sites = HashSet<String>()
+    var region = ""
+    var common: Set<String>? = null
+    for (film in group) {
+        if (!sites.add(film.site)) return false // keep alternate cuts visible
+        val work = film.work
+        if (work.region.isNotEmpty()) {
+            if (region.isNotEmpty() && region != work.region) return false
+            region = work.region
+        }
+        if (work.directors.isNotEmpty()) {
+            common = common?.intersect(work.directors) ?: work.directors
+            if (common.isEmpty()) return false
+        }
+    }
+    return true
 }

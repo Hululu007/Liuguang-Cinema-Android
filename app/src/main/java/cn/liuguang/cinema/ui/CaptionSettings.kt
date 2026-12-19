@@ -23,15 +23,32 @@ internal val SUBTITLE_TARGETS = listOf(
 
 @Composable fun CaptionSettings(model: CinemaModel, screen: Screen) {
     if (screen == Screen.Ai) { Intelligence(model); return }
-    FormPage(model, screen.title) {
-        Section("弹幕")
-        Panel { SavedToggle(model, "danmaku", "默认显示弹幕", "播放中也可用 D 键切换", true) }
-        DanmakuControls(model)
-        Section("在线账号")
-        CommentAccount(model)
-        Section("字幕")
-        SavedChoice(model, "subSize", "外部字幕字号", listOf("14","16","19","22","26","30"), initial = "19")
-        Panel { Entry("智能字幕", "实时转写、生成字幕、翻译与导出", Icons.Outlined.Translate) { model.go(Screen.Ai) } }
+    SettingsPage(model,screen) { groups,_ ->
+        if ("comments" in groups) {
+            section("visible") {
+                Section("弹幕")
+                Panel { SavedToggle(model, "danmaku", "默认显示弹幕", "播放中也可用 D 键切换", true) }
+            }
+            section("style") { DanmakuControls(model) }
+        }
+        if ("account" in groups) section("account") {
+            Section("在线账号")
+            CommentAccount(model)
+        }
+        if ("subtitles" in groups) section("captions") {
+            Section("字幕")
+            val revision by model.store.revision.collectAsState()
+            val size = remember(revision) { TextSizes.subtitle(model.store.string("subSize")) }
+            Panel {
+                Box(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=8.dp)) {
+                    SettingRail("外部字幕字号",size,TextSizes.subtitles,1f,"subtitle-size",
+                        display={ railNumber(it)+" sp" },preview={ CaptionSample(it) }) {
+                        model.store.put("subSize",it)
+                    }
+                }
+            }
+            Panel { Entry("智能字幕", "实时转写、生成字幕、翻译与导出", Icons.Outlined.Translate) { model.go(Screen.Ai) } }
+        }
     }
 }
 
@@ -170,59 +187,70 @@ internal val SUBTITLE_TARGETS = listOf(
             status = "已保存 SRT 字幕"
         }
     }
-    FormPage(model, Screen.Ai.title) {
-        Section("阿里云百炼", action = "管理密钥") { launchBrowser(context, model,"https://bailian.console.aliyun.com/?apiKey=1#/api-key") }
-        Text("使用个人 API Key，密钥只在本机加密保存。请核对计费区域和用量。")
-        SavedChoice(model, "ai.international", "服务区域", listOf("中国内地","国际"), listOf("false","true"))
-        Field(if (saved) "密钥已保存 · 可输入新密钥" else "API Key", key, secret = true, limit = 512) { key = it }
-        Buttons {
-            Action("加密保存", Icons.Outlined.Lock, true, key.isNotBlank() && busy == null) {
-                val config = SpeechConfig.from(store).copy(key = key.trim())
-                if (runCatching { config.validate() }.isFailure) status = "请核对密钥格式"
-                else { store.put("ai.key", config.key); key = ""; saved = true; status = "已在本机保存密钥" }
-            }
-            Action("验证连接", enabled = saved && busy == null) { run {
-                status = "验证临时存储授权"
-                SubtitleCloud.policy(SpeechConfig.from(store))
-                status = "密钥可用于申请临时存储"
-            } }
-            if (saved) Action("清除密钥", enabled = busy == null) {
-                PlaybackService.instance.value?.captions?.stop()
-                store.put("ai.key", null); saved = false; key = ""; status = "已清除密钥"
-            }
-        }
-        SavedChoice(model, "ai.asr","语音识别",listOf("Qwen3 ASR","Paraformer V2"),listOf("qwen3-asr-flash-filetrans","paraformer-v2"))
-        SavedChoice(model, "ai.source","音频语言",listOf("自动","中文","英文","日文","韩文"),listOf("auto","zh","en","ja","ko"))
-        SavedChoice(model, "ai.mt","翻译模型",listOf("Qwen MT Flash","Qwen MT Plus"),listOf("qwen-mt-flash","qwen-mt-plus"))
-        SavedChoice(model, "ai.target","翻译目标",SUBTITLE_TARGETS.map { it.first },
-            SUBTITLE_TARGETS.map { it.second }, "Chinese")
-        Panel {
-            SavedToggle(model, "ai.dual","双语字幕","保留翻译前的原文",true)
-            SavedToggle(model, "ai.liveMt","实时字幕翻译","完整句子才提交翻译，产生额外费用")
-        }
-        Section("生成与导出")
-        Text("本地媒体只提取 AAC 或 MP3 音轨。在线视频可在播放器的「字幕与弹幕」中按集开启实时字幕。", style = typography.bodySmall)
-        Buttons {
-            Action("转写音视频", Icons.Outlined.Audiotrack, true, saved && busy == null) { runCatching { selectMedia.launch(arrayOf("audio/*","video/*")) }.onFailure { model.alert("找不到文件选择器") } }
-            Action("翻译字幕", Icons.Outlined.Translate, enabled = saved && busy == null) { runCatching { selectText.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
-        }
-        if (busy != null) {
-            LinearProgressIndicator(Modifier.fillMaxWidth())
-            Action("停止等待") { busy?.cancel(); busy = null; status = "本机已停止等待。已提交的云端任务仍可能计费。" }
-        }
-        if (status.isNotEmpty()) Text(status, color = palette.secondary)
-        if (result.isNotEmpty()) {
-            Text(result.take(240), maxLines = 8, style = typography.bodySmall)
+    SettingsPage(model,Screen.Ai) { groups,_ ->
+        if ("setup" in groups) section("setup") {
+            Section("阿里云百炼", action = "管理密钥") { launchBrowser(context, model,"https://bailian.console.aliyun.com/?apiKey=1#/api-key") }
+            Text("使用个人 API Key，密钥只在本机加密保存。请核对计费区域和用量。")
+            SavedChoice(model, "ai.international", "服务区域", listOf("中国内地","国际"), listOf("false","true"))
+            Field(if (saved) "密钥已保存 · 可输入新密钥" else "API Key", key, secret = true, limit = 512) { key = it }
             Buttons {
-                Action("保存 SRT", Icons.Outlined.SaveAlt, true, busy == null) { save.launch("流光字幕.srt") }
-                if (current != null) Action("用于当前影片", enabled = busy == null) {
-                    store.put("subtitle." + current.historyKey, result)
-                    model.back()
+                Action("加密保存", Icons.Outlined.Lock, true, key.isNotBlank() && busy == null) {
+                    val config = SpeechConfig.from(store).copy(key = key.trim())
+                    if (runCatching { config.validate() }.isFailure) status = "请核对密钥格式"
+                    else { store.put("ai.key", config.key); key = ""; saved = true; status = "已在本机保存密钥" }
+                }
+                Action("验证连接", enabled = saved && busy == null) { run {
+                    status = "验证临时存储授权"
+                    SubtitleCloud.policy(SpeechConfig.from(store))
+                    status = "密钥可用于申请临时存储"
+                } }
+                if (saved) Action("清除密钥", enabled = busy == null) {
+                    PlaybackService.instance.value?.captions?.stop()
+                    store.put("ai.key", null); saved = false; key = ""; status = "已清除密钥"
                 }
             }
         }
-        if (current != null && store.string("subtitle." + current.historyKey).isNotEmpty()) {
-            Action("移除本集智能字幕") { store.put("subtitle." + current.historyKey, null); model.alert("已移除本集字幕") }
+        if ("language" in groups) section("language") {
+            SavedChoice(model, "ai.asr","语音识别",listOf("Qwen3 ASR","Paraformer V2"),listOf("qwen3-asr-flash-filetrans","paraformer-v2"))
+            SavedChoice(model, "ai.source","音频语言",listOf("自动","中文","英文","日文","韩文"),listOf("auto","zh","en","ja","ko"))
+            SavedChoice(model, "ai.mt","翻译模型",listOf("Qwen MT Flash","Qwen MT Plus"),listOf("qwen-mt-flash","qwen-mt-plus"))
+            SavedChoice(model, "ai.target","翻译目标",SUBTITLE_TARGETS.map { it.first },
+                SUBTITLE_TARGETS.map { it.second }, "Chinese")
+            Panel {
+                SavedToggle(model, "ai.dual","双语字幕","保留翻译前的原文",true)
+                SavedToggle(model, "ai.liveMt","实时字幕翻译","完整句子才提交翻译，产生额外费用")
+            }
+        }
+        if ("export" in groups) section("export") {
+            Section("生成与导出")
+            Text("本地媒体只提取 AAC 或 MP3 音轨。在线视频可在播放器的「字幕与弹幕」中按集开启实时字幕。", style = typography.bodySmall)
+            if (!saved) Hint("先在「服务」保存密钥，再提交转写或翻译。")
+            Buttons {
+                Action("转写音视频", Icons.Outlined.Audiotrack, true, saved && busy == null) { runCatching { selectMedia.launch(arrayOf("audio/*","video/*")) }.onFailure { model.alert("找不到文件选择器") } }
+                Action("翻译字幕", Icons.Outlined.Translate, enabled = saved && busy == null) { runCatching { selectText.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
+            }
+        }
+        if (busy != null || status.isNotEmpty() || result.isNotEmpty()) section("progress") {
+            if (busy != null) {
+                LinearProgressIndicator(Modifier.fillMaxWidth())
+                Action("停止等待") { busy?.cancel(); busy = null; status = "本机已停止等待。已提交的云端任务仍可能计费。" }
+            }
+            if (status.isNotEmpty()) Text(status, color = palette.secondary)
+            if (result.isNotEmpty()) {
+                Text(result.take(240), maxLines = 8, style = typography.bodySmall)
+                Buttons {
+                    Action("保存 SRT", Icons.Outlined.SaveAlt, true, busy == null) { save.launch("流光字幕.srt") }
+                    if (current != null) Action("用于当前影片", enabled = busy == null) {
+                        store.put("subtitle." + current.historyKey, result)
+                        model.back()
+                    }
+                }
+            }
+        }
+        if ("export" in groups) section("current") {
+            if (current != null && store.string("subtitle." + current.historyKey).isNotEmpty()) {
+                Action("移除本集智能字幕") { store.put("subtitle." + current.historyKey, null); model.alert("已移除本集字幕") }
+            }
         }
     }
     if (confirm.isNotBlank()) Confirm("$confirm？", if (confirm.startsWith("翻译")) "字幕文字将发给百炼，可能产生翻译费用。" else

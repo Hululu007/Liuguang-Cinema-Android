@@ -90,11 +90,11 @@ internal class CuratedDirectory(private val get: suspend (String) -> String = { 
     }
 
     companion object {
-        private val aliases = setOf("doudouguard","doudou","douban","douban2","doubanguard","doubanamns",
-            "doubancat","newdoubanguard","piandan","piandanguard")
-        fun supports(site: Site) = site.type == 3 && site.api.lowercase(Locale.ROOT).let {
-            it.startsWith("csp_") && it.substring(4) in aliases
-        }
+        // A declared JAR or extension owns its catalogue and refresh semantics. In
+        // particular, Piandan/Doudou/Guard are not aliases for Douban's public lists.
+        private val aliases = setOf("csp_douban","csp_douban2")
+        fun supports(site: Site) = site.type == 3 && site.api.lowercase(Locale.ROOT) in aliases &&
+            site.jar.isBlank() && (site.ext == null || site.ext == JSONObject.NULL || site.ext is String && site.ext.isBlank())
         private const val root = "https://movie.douban.com/j/"
         private const val size = 24
         private val digits = Regex("[1-9][0-9]{0,11}")

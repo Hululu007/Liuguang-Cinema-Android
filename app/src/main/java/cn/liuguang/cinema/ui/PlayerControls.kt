@@ -9,6 +9,9 @@ import androidx.compose.material.icons.filled.Pause
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
+import androidx.compose.material.icons.automirrored.outlined.SpeakerNotes
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
@@ -62,7 +65,7 @@ private fun Modifier.onPointerEvent(type: PointerEventType, callback: AwaitPoint
         state.model.alert(ratios[state.ratio].first)
         state.touch()
     }
-    RemoteControl(if(state.muted) "恢复声音" else "静音",if(state.muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp) { state.mute() }
+    RemoteControl(if(state.muted) "恢复声音" else "静音",if(state.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp) { state.mute() }
 }
 
 @Composable internal fun BoxScope.PlayerControls(state: Overlay, item: Playback, activity: MainActivity, focus: FocusRequester,
@@ -100,14 +103,18 @@ private fun Modifier.onPointerEvent(type: PointerEventType, callback: AwaitPoint
         if (channels || service.canAdvance(1)) Tool(Icons.Outlined.SkipNext, if (channels) "下一频道" else if (item.audio) "下一首" else "下一集") { state.tune(item,1) }
     }
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().glass(largeRadius,Optic.Cinema).padding(horizontal = 5.dp).then(over)) {
+        val rtl = androidx.compose.ui.platform.LocalLayoutDirection.current == androidx.compose.ui.unit.LayoutDirection.Rtl
         if (!item.live && state.duration > 0) Row(Modifier.fillMaxWidth().padding(horizontal = 9.dp),
             verticalAlignment = Alignment.CenterVertically) {
             Text(formatTime(time), color = Color.White, style = typography.labelMedium, fontFamily = LocalFonts.current.family("time"))
-            TimeRail(state, Modifier.weight(1f).padding(horizontal = 8.dp).focusRing()
+            TimeRail(state, Modifier.weight(1f).padding(horizontal = 8.dp)
                 .onPointerEvent(PointerEventType.Move) { event ->
                     val cursor = event.changes.firstOrNull()
-                    if (cursor?.type == PointerType.Mouse && !cursor.pressed && size.width > 0)
-                        state.hover = ((cursor.position.x / size.width).coerceIn(0f, 1f) * state.duration).toLong()
+                    if (cursor?.type == PointerType.Mouse && !cursor.pressed && size.width > 0) {
+                        val slot = railThumbSlot.toPx()
+                        val fraction = ((cursor.position.x-slot/2)/(size.width-slot).coerceAtLeast(1f)).coerceIn(0f,1f)
+                        state.hover = ((if (rtl) 1f-fraction else fraction) * state.duration).toLong()
+                    }
                 }.onPointerEvent(PointerEventType.Exit) { state.hover = null })
             Text(formatTime(state.duration), color = Color.White, style = typography.labelMedium, fontFamily = LocalFonts.current.family("time"))
         }
@@ -120,7 +127,7 @@ private fun Modifier.onPointerEvent(type: PointerEventType, callback: AwaitPoint
             if (item.film.lines.size > 1 || media.size > 1 || item.stations.size > 1) TextButton({ state.drawer = Drawer.Episodes }, Modifier.focusRing()) {
                 Text(if (item.live) "频道" else "选集", color = Color.White)
             }
-            Tool(if (state.showComments && state.comments.isNotEmpty()) Icons.Outlined.SpeakerNotes else Icons.Outlined.ClosedCaption,
+            Tool(if (state.showComments && state.comments.isNotEmpty()) Icons.AutoMirrored.Outlined.SpeakerNotes else Icons.Outlined.ClosedCaption,
                 "字幕与弹幕") { state.captions() }
             Tool(Icons.Outlined.Tune, "清晰度与音轨") { state.drawer = Drawer.Tracks }
             if (!item.audio) Tool(Icons.Outlined.AspectRatio, "画面比例") {
@@ -134,7 +141,7 @@ private fun Modifier.onPointerEvent(type: PointerEventType, callback: AwaitPoint
                     else ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
                 state.touch()
             }
-            Tool(if (state.muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp, if (state.muted) "恢复声音" else "静音") {
+            Tool(if (state.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp, if (state.muted) "恢复声音" else "静音") {
                 state.mute()
             }
         }

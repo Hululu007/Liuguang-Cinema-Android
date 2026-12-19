@@ -4,8 +4,54 @@
 
 - `app/src/main/java/cn/liuguang/cinema` 下的 `CinemaModel` 管理导航、请求和片单。窗口布局、键位和焦点在 `ui`，播放会话、缓冲与预取在 `player`。
 - `data` 负责目录、记录、网盘和网络访问。受信任的目录组件在 `catalog` 的隔离进程运行。跨端配对、站点代读和同步在 `link`。播放、搜索或切换仓库前先取消过期任务，旧会话不能覆盖新选择。
+- 以目录返回的能力判断按钮和文件夹。独立 `action` 优先于 `cate` 对象和普通作品，不能用片名或共用的占位编号去重。仅在用户点击时分发。类型 3 回到原站点组件，类型 4 只访问当前接口的同源公网地址，禁止重定向、账户头和自动重发。不要把操作内容、配置或授权数据传给配对设备。
+- `CatalogCommandsTest` 覆盖同名作品、重复占位编号、无编号动作、非法指令和同源限制。隔离游客包上的 `WebMediaDeviceTest` 只连接模拟器内部的回环服务。使用 `DirectoryInventoryDeviceTest#scenarios` 的 `-e cardShapes 1` 选项可复查目录字段分布，只查询首页和分类，不触发详情、播放器和动作。只记录封闭的字段名、类型和数量。音乐、有声书及广播按音频缓冲、持续推进、停顿和跳时复验，不要求视频帧。
 - `app/src/main/assets/tokens.json` 与[电脑端设计文档](https://github.com/binchen6/Liuguang-Cinema/tree/main/docs/项目经验/专题/多端设计)一起维护。布局要分别验证点播空仓、仅直播、已导入点播三种状态。只用示例仓库和自己获准使用的测试媒体。
 - 不要提交账号、接口密钥、测试数据、下载文件和签名材料。排查时先去掉 URL 参数、请求头、配对信息、用户路径和媒体标题。
+
+## 复用工具与测试数据
+
+使用同一套已安装的 JDK、Android SDK、Gradle 用户目录和 FFmpeg。提交中不包含这些工具。优先运行增量任务，依赖齐全时可加 `--offline`。不要把 `clean`、创建虚拟机或下载系统镜像放进常规测试步骤。固定手机、小屏、平板和电视布局测试配置，启动只读实例，单次测试数据用完即清。电视布局不能替代真机遥控器与解码验收。
+
+用 PowerShell 7.2 及以上版本生成合成样片。目录 `qa-private/fixtures` 跨版本复用。生成器会检查脚本、编码器、参数、输出文件及分片的 SHA-256，变化后重建对应样片。可以用 `-Force` 主动重做。定制目录请加 `-OutputDirectory`。关掉一次性服务、移除本轮端口映射并清理临时报告，保留共享素材和正式归档。
+
+## 动效、连续调节与系统深浅色
+
+手机根标签统一经过 `JoinedPages`，`PageStrip` 处理拖动、松手、取消和中途改向。层级页用 `pageTravel` 控制上层，系统返回进度使用同一时钟。扫码相机独立 Activity 只共享图标，按 [SharedViewKit](https://gitee.com/itgsa_sharedviewkit/SharedViewDemo) 能力与坐标元数据决定是否接入。更新构件时同步检查下载脚本与 Gradle 内的摘要、许可、最小系统版本和无协议时的系统回退。
+
+`CinemaSlider` 集中定义轨道、拇指、缓冲、键盘和读屏行为。新场景在 `RailUse` 添加规格，保持触点、命中区和滚动位置不变。设置页优先使用 `SettingRail`，加减步长只影响按钮。界面字号拖动限于样张预览。跟随系统的两套选择、字号的小数范围及旧值兼容由 `Appearance` 和 `TextSizes` 管理，修改时一并检查本地重置、备份和恢复。
+
+隔离游客包用 `-PisolatedQa=inventory` 构建，`-PisolatedQa=true` 的回归包可能已有真实账号。只读模拟器可使用 `AppearanceDeviceTest` 的 `-e appearanceQA 1` 和 `NavigationRenderTest` 的 `-e renderQA 1`。设备帧间隔使用 `NavigationDeviceTest` 的 `-e motionQA 1`，按需加 `-e timing 1` 查看首帧分段。用 `-e localTargets 1 -e shortMotion 1` 仅采集本机点击目标，单独测外部触摸，避免把界面自动化等待算入帧时间。测量用 `-PmeasureMotion=true` 关闭游客包调试标志。分别记录运行时编译状态、刷新率、首次和重复操作。帧提交时长包含流水线等待，不能直接取倒数当作实际显示帧率。
+
+电视候选使用 `TvCatalogPredictionsTest` 和 `TitlePronunciationsTest` 检查满片单、未授权站点、片库词与同名来源。用 `LocalProxyEndpointTest` 验证同类公开地址、端口与代理回调、编码地址和越界拒绝。用 `BiliWebPageTest` 检查官方分集、分 P 和错误地址。真机目录回归可用 `-e official 1 -e item 3` 从第四张起找最多十个条目，命中官方页才测试首集。将 `-e diagnose 1` 和 `-e decode 1` 分成两次运行，前者可能再次查询组件，后者必须使用正常播放链路。
+
+### 封面与进度
+
+- 仅在 inventory 游客包用 `-e coverQA 1` 跑 `CoverFlowDeviceTest` 与 `PosterGridDeviceTest`。前者在回环 HTTP 服务检查首图、内存复用、同图并发、取消、跨端口重定向。后者用实际 `Artwork` 校验网格翻页前后中心像素。遇见 `foreground-request` 且系统拦截后台启动，可显式启动该游客包内的 `androidx.activity.ComponentActivity`。截图同步开销计入网格耗时，不能和网络耗时直接比较。
+- 观看记录与收藏变化时仅使本机相应索引失效。用 `MediaIndexTest` 覆盖并发清空、同集别名歧义、不同设备存储隔离以及大列表复用。切源、授权和取消后检查旧结果不能覆盖新界面。
+- 七仓按组件类型和用途分层抽取。分别记录首页、刷新、分类、搜索、详情、分集、出画和音频推进，区分不提供此功能、未抽到、上游错误和应用缺陷。同类问题保留样本与原始结果，修复或环境改变后再针对性复验。保持站点原顺序和动作。
+
+## 网盘分片与电视推送
+
+用 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.TvPushServerTest` 验证实际回环 HTTP。分片样本使用固定随机种子，避免对齐偏移时文件头和目标分片恰好相同。覆盖错误的 200、206、分片截断与超长、版本变化、探测失败、前缀已发送后的回退、乱序完成、缓冲区复用，以及读端离开后取消阻塞请求和释放额度的时机。
+
+当上游忽略非零 Range 并以未声明长度的 200 返回整文件时，只有验证强 ETag 一致后才沿用探测长度。从文件开头顺序跳到目标偏移，只返回请求区间。小范围读完再发头，末尾校验截断或超长。重复版本头或相互矛盾的 Content-Type 不能作为拼接依据。电视端接收成功后的导入由当前应用会话处理，避免关闭扫码页时丢失已接受的任务。
+
+在已授权的空白回归设备安装 `-PisolatedQa=true` 的 debug 与 androidTest 包后，用 `adb -s $serial shell am instrument -w -e localTransfer 1 -e class cn.liuguang.cinema.LocalTransferDeviceTest cn.liuguang.cinema.qa.debug.test/androidx.test.runner.AndroidJUnitRunner` 验证 WebView 文件上传、Media3 定位与 Android 上的播放模板解析。两个服务仅监听回环。测试不需要真实仓库、网盘登录和相册。
+
+`TvPushPayload` 统一生成网页和接收端限制。文件、文本按原内容的 UTF-8 计量。单个 JSON 请求允许最坏情况下每字节六字符转义，另留 4096 字节给字段名、会话与文件名。服务端必须验证令牌、完整体长、UTF-8 和解码后的大小，再进入导入回调。解码并发上限为四个连接，同时处理的请求体合计不超过一个最大封装的字节数。超过并发额度会提示稍后重试。退出推送页时撤销原令牌和未完成的上传，已接收的播放请求可发完回执。
+
+## 账号与游客分开复验
+
+手机上的回归包已有登录数据时，用 `-PisolatedQa=inventory` 分别构建 `:app:assembleDebug :app:assembleDebugAndroidTest`，安装前核对包名为 `cn.liuguang.cinema.inventoryqa.debug` 及其测试包。不要卸载或清空已有的账号包。两种变体共用构建输出路径，切换后重新检查 APK 元数据。原生目录和模拟器复验使用无账号、未配对的数据目录。
+
+仅在机主明确授权后，原 `-PisolatedQa=true` 的回归包可运行 `DriveReuseDeviceTest#officialDirectoryWithExistingSession` 并传 `-e verifyLocalDrives 1`，按需用 `-e drive QUARK` 等限定服务。只用本机已选账号读取官方个人目录。测试输出不得包含链接、口令、文件名、Cookie 或账号标识。个人目录、分享文件命中和解码输出必须分别统计。离线运行 `CloudEpisodeTest`、`ShareBrowserTest`、`PlayerEnvelopeTest` 和 `AdaptiveQualityTest` 检查协议与选档。
+
+## 目录回调与连续直播
+
+运行 `node qa/test-directory-search.mjs` 可在离线环境核对实际脚本桥接的表单、JSON、显式请求头、签名地址、数字直播房间的取号表达式和搜索结果。需要使用项目已有的 Node.js。另跑 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.LocalProxyEndpointTest --tests cn.liuguang.cinema.SpiderProxyServerTest --tests cn.liuguang.cinema.ProxyFrameTest --tests cn.liuguang.cinema.ProxyStreamTest --tests cn.liuguang.cinema.DetailIdentityTest`。
+
+普通分片必须核对预告长度，单片不超过 16 MiB。组件的本地地址只可作为当前站点的回调指令。直播需用完整 FLV 头确认，不能只信 MIME。检查播放器提前退出、切换来源、撤销授权、上游中断和下一次请求。专用空白设备的 `DirectoryInventoryDeviceTest#scenarios` 配合 `-e decode 1 -e line 0 -e sampleMs 68500` 可将单个样本延长至 68.5 秒，跨过普通目录响应超时和套接字空闲检查。只在已授权且不计流量的网络上使用，记录视频帧、音频缓冲和实际推进时间。
 
 ## 在本地验证
 
@@ -13,7 +59,7 @@
 
 ```powershell
 pwsh -File qa/make-media.ps1 -FFmpeg (Get-Command ffmpeg).Source
-node qa/fixture-server.mjs qa-private/media
+node qa/fixture-server.mjs qa-private/fixtures/media
 ```
 
 另开一个终端运行 `node qa/catalog-server.mjs`。两个进程只监听本机回环的 41791、41792 端口。模拟器通过 `10.0.2.2` 读取。用完后关闭两个服务，合成样片可重新生成。
@@ -39,13 +85,19 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `ExternalMediaDeviceTest` | 无参数 | 核对外部授权视频的显示名称，媒体不存在时使用通用标题。API 29 以上还验证慢查询、取消和媒体库临时条目回收 |
 | `DiscDeviceTest` | `-e disc 1` | EXO、IJK 播放本地文档与 HTTP 分段镜像，跨区段定位。本地临时文档用例需要 API 29 及以上 |
 | `PlayerDeviceTest` | `-e media 1` | 解码、切换、定位、倍速、断网、离线和关闭。长稳态和姿态输入另有独立开关 |
+| `SettingsFlowDeviceTest` | `-e settingsMode Small`，另测 `Phone`、`Tablet`、`Tv`，`-e enlarge 1` 使用 125% 字号 | 各自固定模拟器的空白 QA 包。检查 24 个分组、逐行文字边界、跨页定位、左栏与内容的焦点往返。仅测试游客可加 `-e screens 1` |
+| `PlayerDeviceTest#unmarkedLiveWindowAndVodResume` | `-e media 1` | 本地滚动 HLS 的最早分片返回 410，验证无直播标记、点播续播、过期进度再进直播 |
 | `VideoMenuDeviceTest` | `-e videoMenu 1` | 播放菜单按钮、暂停意图、实际渲染视图和测试色条 |
-| `TelevisionDeviceTest` | `-e systemTv 1` | 每次用 `类名#方法名` 从空配置验证一条遥控路径 |
+| `TelevisionDeviceTest` | `-e systemTv 1` 验证自动识别。宽屏 AOSP 隔离游客包可用 `-e tvMode 1` | 从空配置按方法验证。后者由设置进入 TV 布局，只在专用模拟器识别并关闭系统首次全屏教学。检查 1080p 浅色与 720p 深色大字。九键确认、混输、歧义、演职员预览、菜单范围、结果回焦均须检查发起请求次数。标题与选源提示逐行核对末字和可见边界 |
 | `PictureDeviceTest` | `-e picture 1` | 合成片、显示能力与路径判断、开关切换及输出帧，需先准备下文中的文件 |
 | `ExternalPlayerDeviceTest` | `-e picture 1` | Android 10 及以上由独立测试 APK 接收视频，检查内容授权、起播位置及返回暂停状态 |
 | `PlayerSettingsDeviceTest` | `-e videoMenu 1` | 在空白调试配置中检查默认值、弹层选择与关闭 |
 | `SettingSummaryDeviceTest` | 无额外参数 | 检查「我的」页长仓库计数、版本与联动状态。限制实际栏宽，验证换行、最后一个字符和相邻控件边界。另在系统大字号下浏览到页尾 |
-| `VaultDeviceTest` | 无网络，调试包 | 在真实 Android Keystore 读回 8 KiB 到 2 MiB 的多段记录，检查长度、篡改、截断与错用记录名 |
+| `VaultDeviceTest` | 无网络，调试包 | 在真实 Android Keystore 读回 8 KiB 到 2 MiB 的多段记录，检查长度、篡改、截断与错用记录名；分集保留最近 30 条、旧集名归一化续播与无痕不写入 |
+| `LinkedDeviceTest` | 单独运行 `nativeDirectoryLibrary`、`sameKeyDoesNotExposeAnotherDirectorySession`、`directorySessionBoundaries`、`parsesBluetoothOnlyAndDualRouteInvitationsOnAndroid` | 测试目录原生库、同名键隔离、取消重进及蓝牙和双通道邀请，不写出邀请文本 |
+| `LinkedDeviceTest#synchronizationVisitsAllLocalBookmarksAcrossSessionRecreation` | 仅空白调试配置 | 每次发送后重建会话，检查 1,000 条记录不回绕，中断前后游标、空应答与最终余量 |
+| `DirectoryInventoryDeviceTest#inspect` | `-e inspectSources 1`，可加 `-e tools 1` | 只读七仓清单与特殊站点协议，不加载组件 |
+| `DirectoryInventoryDeviceTest#scenarios` | `-e scenarios 1 -e maxSites 16`，可加 `-e siteFilter 玩偶` | 专用模拟器中自动启用、首页、刷新、分类、搜索、详情与播放地址解析；加 `-e decode 1` 才验证真实解码。另加 `-e recover 1` 验证同集空地址和 404、410、超时后的有限换线，原线路失败及换线结果分别留档。`-e dns ali` 仅在本次进程使用选定解析，退出恢复。`-e wallpaper 1 -e window 1` 单站验证预览、保存及重读，缺图也算失败 |
 | `PlatformDeviceTest` | 无参数 | 核对澎湃OS / 原生 Android 识别、焦点与实时通知构建、桌面双小部件刷新及已安装官方网盘/B 站客户端的签名与深链解析 |
 | `HomeDeviceTest#immersiveCatalogSurfaces` | `-e catalog 1 -e header 1 -e palette all` | 手机上分别启用手势、三键、挖孔屏。四主题逐个验证海报、吸顶、回滚三态的图标、触控安全区和分类接缝，保存到调试包的 `files/header` |
 | `RepositoryAddressDeviceTest` | `-e configTest 1 -e batch 1` | 专用模拟器依次验证批量导入、单独导入、刷新与加密存储重读。仅请求本人允许测试的配置 |
@@ -53,11 +105,17 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 
 Android 8 的大记录回归使用系统 Keystore。密文继续使用 v1 的 12 字节随机 IV、原记录名作为附加认证数据和整条记录的 16 字节认证标签。用 16 KiB 输入分段，结束时验证长度。解密成功前不暴露任何片段。升级测试使用上一版正式签名 APK 和非空数据，不得卸载、清数据或换密钥。
 
-仓库回归要分清用户直接输入的地址、集合发现的子地址与电脑同步地址。后两类在首次读取、加密存储重读、手动或定时刷新、备用地址和重定向时都保留公网限制。用 `RepositoryRefreshTest` 检查旧记录兼容及本机测试服务器的请求次数。导入和刷新不执行仓库组件。不要把真实仓库、访问凭据或测试输出放进提交。
+仓库回归要分清用户直接输入的地址、集合发现的子地址与电脑同步地址。后两类在首次读取、加密存储重读、手动或定时刷新、备用地址和重定向时都保留公网限制。用 `RepositoryRefreshTest` 检查旧记录兼容及本机测试服务器的请求次数。配置读取与刷新不执行仓库组件；本机导入完成后应用可后台预热并自动启用组件，首次目录请求按需补齐。声明摘要和固定 SHA-256 必须通过，电脑同步来源仍需单独授权。不要把真实仓库、访问凭据或测试输出放进提交。
 
-联动回归要在无痕关闭、未配对的空白调试配置中运行。可先运行 `VideoMenuDeviceTest`，保留同一配置再运行 `LinkedDeviceTest#windowsService`（由电脑端 `scripts/test-site-link-android.ps1` 提供临时邀请）。播放和遥控用例通过 `PlaybackTestSettings` 保存并恢复临时参数，包括无痕开关。联动测试会先确认本地已记录 41.412 秒。若前一用例遗留无痕，联动测试应直接报错，不得代替用户关闭隐私保护。
+电视搜索用例依赖本地目录与媒体样例。分别运行 `TelevisionDeviceTest#searchWithNineKeys`、`#immediateImeInitialsAndMixedSpelling`、`#confirmInputAndSearch`、`#menuScopeAndAmbiguousInitials`、`#fourthLetterAndEditing`、`#remoteHistoryAfterScroll` 和 `#searchUsingRemote`。核对请求次数、系统输入法、返回、跨站复用和首个结果焦点。用 `DT` 验证真实片单的预测海报可直达详情，返回后焦点停在原卡片，上键回到候选词。确认前两个站点都不应接到搜索，确认后各有一次。另用 `HomeDeviceTest#automaticRoutesRecoverMissingUrlAtTheMatchingEpisodeOnly`（`-e catalog 1 -e media 1`）核对手动、自动、进度、清晰度和出帧。用 `PlayerEnvelopeTest`、`RouteRecoveryTest`、`TitlePronunciationsTest`、`TvKeypadTest`、`CatalogMemoTest`、`DirectoryProtocolTest`、`OpeningShelfTest` 检查发音、分类、账号和缓存边界。
 
-提交前还要检查实际应用的导航、滚动、键盘输入、返回、横竖屏切换和系统权限拒绝。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 数据线（ADB 反向隧道）、HDR、振动、网盘登录等场景要有相应的设备或测试账号。
+目录兼容检查用 `DirectoryCompatibilityTest` 和 `PublicLookupTest`。同时检查首页主列表、补充推荐和分类。只有状态提示的结果不能作为影片，仍然有效的分类和筛选要保留。对同名等长的原生库换版及同长度 ZIP 损坏分别复测。网络检查应实际构建加密 DNS 客户端，核对独立目录进程、对端隔离进程和默认系统解析的边界。
+
+拼音索引在 `app/src/main/resources/cinema/mandarin.tsv`，来源和许可见 [第三方组件](THIRD_PARTY.md)。只在维护数据时运行 `./scripts/New-MandarinIndex.ps1`，脚本复用已校验的本地 Unihan 压缩包。普通构建无需下载或重复生成。发布前核验 APK 中的表和许可。
+
+联动回归要在无痕关闭、未配对的空白调试配置中运行。可先运行 `VideoMenuDeviceTest`，保留同一配置再运行 `LinkedDeviceTest#windowsService`（由电脑端 `scripts/test-site-link-android.ps1` 提供临时邀请）。播放和遥控用例通过 `PlaybackTestSettings` 保存并恢复临时参数，包括无痕开关。联动测试会先确认本地已记录 41.412 秒。若前一用例遗留无痕，联动测试应直接报错，不得代替用户关闭隐私保护。电脑脚本的 `-BulkSync` 仅接受新建的隔离游客数据，初始 580 条电脑收藏和 1,020 条安卓收藏，两端均要核对实际条数和重连。虚拟蓝牙使用两台固定只读模拟器，`Test-AndroidRadio.ps1` 仅确认测试机之间的系统配对。实体设备需人工确认。
+
+提交与正式发布前以正常入口人工检查实际应用的导航、全部菜单与设置分区、滚动、键盘输入、返回、横竖屏、深浅主题、小屏及大字；测试用例只作辅助，不作为人工验收的替代。预测返回分别检查取消和完成；标准 Material 规格不等同于 OEM Activity 转场。系统权限拒绝与真实设备授权需另行核对。单元测试、模拟器解码、真实设备显示和用户听感要分开记录。实物蓝牙、USB 数据线（ADB 反向隧道）、HDR、振动、网盘登录等场景要有相应的设备或测试账号。系统适配页人工分开检查真实能力、五类静态示例与通知演示，核对未知下载总量、暂停、完成、联动等待和授权失败。静态示例或模拟器通知不能证明 HyperOS/ARM 真机支持；Media3 原生媒体通知不作为自定义岛替换。
 
 ## 画质回归
 
@@ -70,7 +128,10 @@ $encoder = (Get-Command ffmpeg).Source
 ./qa/make-picture-media.ps1 -FFmpeg $encoder -Calibration
 $target = '/sdcard/Android/data/cn.liuguang.cinema.debug/files/picture'
 adb -s $serial shell mkdir -p $target
-adb -s $serial push qa-private/picture/. "$target/"
+Get-ChildItem qa-private/fixtures/picture/*.mp4 | ForEach-Object {
+    adb -s $serial push --sync $_.FullName "$target/"
+    if ($LASTEXITCODE) { throw "无法传输 $($_.Name)" }
+}
 $runner = 'cn.liuguang.cinema.debug.test/androidx.test.runner.AndroidJUnitRunner'
 $case = 'cn.liuguang.cinema.PictureDeviceTest'
 adb -s $serial shell am instrument -w -r -e picture 1 -e decoder soft -e calibrate 1 -e class "$case#referenceSwatches" $runner
@@ -80,7 +141,7 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 - 无 HDR 输出的设备上，用 PixelCopy 比较 BT.709 参考片与 PQ、HLG 还原后的 8 个灰阶和 8 个彩色块。校准默认 AV1，可指定 `-e chartCodec VP9` 或 `-e chartCodec 8`。后者只核对 8 位传递函数。播放中切换用 `#hdr10` 与 `#hybridLogGamma`，默认 HEVC Main10。用其他解码器时明确加 `-e signalCodec AV1`、`VP9` 或 `8`，单独记下解码器、实测路径、输出帧与误差。
 - `#ijkMotion` 用含连续 B 帧的 60 fps 测试片检查 IJK。加 `-e decoder hardware` 或 `-e decoder soft` 分别测量，需要用 4K 样本时加 `-e ijkUhd 1`。两张 PixelCopy 取样需有变化。开启 `-e requireSmooth 1` 时，14 次 IJK 帧率读数的中位数需达到 57 fps 且无再缓冲。记录实际内核和解码器。IJK 的瞬时帧率不能替代 EXO 的累计丢帧计数。
 - `#sdrEnhancement` 在同一暂停帧比较像素。4K60 用例取约 7 秒窗口，严格判据为每秒输出至少 57 帧、丢帧率不超过 3%、无再缓冲。记录解码器与实测结果，包括未通过的窗口。模拟器的图案和能力判断均不能证明真机长播、杜比视界或 HDR 屏幕实际输出。真机应分原生屏、外接 HDR 屏和 SDR 屏实测，切换时检查音画与灰阶。
-- 配置验证输入应仅通过管道写到调试包的 `cache/qa-configs.txt`，每行一个已获准测试的地址，至多 12 个。仅在专用 SDK 模拟器上用 `run-as`，不得把地址放入命令参数、仓库或报告。用例消费后删除输入，使用临时加密存储，不加载目录组件。逐站搜索与解码要另外验证。
+- 配置验证输入应仅通过管道写到调试包的 `cache/qa-configs.txt`，每行一个已获准测试的地址，至多 12 个。默认仅在专用 SDK 模拟器上用 `run-as`。经用户授权可用独立无账号 `cn.liuguang.cinema.qa.debug` 加 `-e physicalQa 1` 在真机复验。组件回放还校验原仓来源和 `-e componentSha` 摘要。测试后清除临时配置和组件。不得把地址放入命令参数、仓库或报告。用例消费后删除输入，使用临时加密存储，不加载目录组件。逐站搜索与解码要另外验证。
 
 ## 断网后回到点播
 
@@ -106,17 +167,9 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 5. 上传经过签名验证的 APK、原生组件源码包及每个文件的 SHA-256。重新下载草稿附件，确认文件大小和摘要。核对签名证书，在手机与电视测试启动和媒体播放。验证完成后才能公开，复查标签、下载链接和应用内更新检查。失败时保留草稿与日志，不覆盖已推送的标签。
 
 ```powershell
-./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.2 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.2.apk
-./scripts/Test-ReleaseApk.ps1 -Tag v3.0.2 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.2.apk `
-    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.1.apk `
+./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.4 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.4.apk
+./scripts/Test-ReleaseApk.ps1 -Tag v3.0.4 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.4.apk `
+    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.3.apk `
     -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
-./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.2-native-sources.zip
+./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.4-native-sources.zip
 ```
-
-## 网盘分片与电视推送
-
-用 `./gradlew.bat --offline :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.TvPushServerTest` 验证回环 HTTP。分片测试使用固定种子的非周期数据，覆盖忽略非零偏移的 200、无效的 206、分片截断与超长、版本变化、回退、缓冲区复用和取消。并行窗口共用 16 MiB 分片预算，待任务实际退出后归还。
-
-`TvPushPayload` 统一网页和接收端限制。原文件按 UTF-8 字节数计量，上限为 524288 字节。允许最坏情况下每字节转义成六个字符，另留 4096 字节给字段名、令牌和文件名。验证令牌、请求体长度、编码与解码后的大小后才交付。并发接收至多四个请求，正在解码的封装合计不超过一个最大请求体。
-
-当上游忽略非零 Range 并以未声明长度的 200 返回整文件时，只有验证强 ETag 一致后才沿用探测长度。从文件开头顺序跳到目标偏移，只返回请求区间。小范围读完再发头，末尾校验截断或超长。重复版本头或相互矛盾的 Content-Type 不能作为拼接依据。电视端接收成功后的导入由当前应用会话处理，避免关闭扫码页时丢失已接受的任务。

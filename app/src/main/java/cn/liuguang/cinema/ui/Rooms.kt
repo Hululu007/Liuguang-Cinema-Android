@@ -35,10 +35,11 @@ import java.time.format.DateTimeFormatter
 }
 
 @Composable internal fun RoomCover(asset: String, title: String, summary: String, compact: Boolean = false,
-    mark: @Composable RowScope.() -> Unit = { RoomBrand() }, tools: @Composable RowScope.() -> Unit = {}, footer: (@Composable () -> Unit)? = null) {
+    mark: @Composable RowScope.(PageLayer?) -> Unit = { RoomBrand() }, tools: @Composable RowScope.() -> Unit = {}, footer: (@Composable () -> Unit)? = null) {
     val landscape = LocalLayout.current.height < 540.dp || LocalLayout.current.small && !compact
-    Box(Modifier.fillMaxWidth().background(ink)) {
-        Backdrop(asset,Modifier.matchParentSize(),Alignment.CenterEnd)
+    Box(Modifier.fillMaxWidth().stageEdge().background(ink)) {
+        val backdrop = rememberPageLayer(asset == "television")
+        Backdrop(asset,Modifier.matchParentSize().pageLayer(backdrop),Alignment.CenterEnd)
         Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
             0f to ink.copy(.86f), .38f to ink.copy(.65f), .80f to ink.copy(.08f),1f to Color.Transparent)))
         Box(Modifier.matchParentSize().background(Brush.verticalGradient(listOf(ink.copy(.48f),Color.Transparent,ink.copy(.55f)))))
@@ -46,7 +47,7 @@ import java.time.format.DateTimeFormatter
             .padding(start = 19.dp,end = 12.dp,top = 4.dp,bottom = if (landscape) 24.dp else 36.dp)) {
             Row(Modifier.fillMaxWidth().heightIn(min = 48.dp),verticalAlignment = Alignment.CenterVertically) {
                 Row(Modifier.weight(1f),verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),content = mark)
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) { mark(backdrop) }
                 tools()
             }
             if (!landscape) Spacer(Modifier.height(if (compact) 9.dp else 36.dp))
@@ -59,13 +60,12 @@ import java.time.format.DateTimeFormatter
                 footer()
             }
         }
-        StageEdge(Modifier.align(Alignment.BottomCenter))
     }
 }
 
 @Composable internal fun RoomEntry(title: String, text: String, icon: ImageVector, accent: Color,
                                    last: Boolean = false, action: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 70.dp).focusRing().clip(radius).clickable(role = Role.Button, onClick = action)
+    Row(Modifier.fillMaxWidth().heightIn(min = 70.dp).focusRing().clip(radius).menuAction(action)
         .padding(horizontal = 12.dp,vertical = 11.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.size(40.dp).glass(radius,Optic.Control,accent.copy(.12f)), contentAlignment = Alignment.Center) {
@@ -81,16 +81,31 @@ import java.time.format.DateTimeFormatter
     if (!last) HorizontalDivider(Modifier.padding(start = 64.dp,end = 12.dp),color = palette.outlineVariant.copy(.6f))
 }
 
-@Composable internal fun BroadcastDate(now: Long) {
+@Composable internal fun BroadcastDate(now: Long, backdrop: PageLayer?) {
     val scale = LocalDensity.current.fontScale
-    val space = (LocalLayout.current.width.value - 202) / scale
+    val space = (LocalLayout.current.width.value - 220) / scale
     val pattern = when { space < 104 -> "M/d"; space < 168 -> "M/d E"; else -> "M 月 d 日  E" }
     val clock = remember(pattern) { DateTimeFormatter.ofPattern(pattern,java.util.Locale.CHINESE).withZone(ZoneId.systemDefault()) }
-    Box(Modifier.size(14.dp).background(signal.copy(.26f),CircleShape),contentAlignment = Alignment.Center) {
-        Box(Modifier.size(7.dp).background(signal,CircleShape))
+    Box(Modifier.clip(glassPill)) {
+        if (backdrop != null) GlassSample(backdrop,10.dp)
+        Row(Modifier.glass(glassPill,Optic.Cinema,ink.copy(if (backdrop != null) .61f else .83f))
+            .padding(horizontal=11.dp,vertical=6.dp),horizontalArrangement=Arrangement.spacedBy(7.dp),
+            verticalAlignment=Alignment.CenterVertically) {
+            Box(Modifier.size(14.dp).background(signal.copy(.26f),CircleShape),contentAlignment = Alignment.Center) {
+                Box(Modifier.size(7.dp).background(signal,CircleShape))
+            }
+            Text(clock.format(Instant.ofEpochMilli(now)),style = typography.labelLarge,fontWeight=FontWeight.SemiBold,
+                maxLines = 1,overflow = TextOverflow.Ellipsis,color = Color.White,fontFamily = LocalFonts.current.family("time"))
+        }
     }
-    Text(clock.format(Instant.ofEpochMilli(now)),style = typography.labelLarge,maxLines = 1,overflow = TextOverflow.Ellipsis,color = pearl,
-        fontFamily = LocalFonts.current.family("time"))
+}
+
+// A single neutral, mid-tone surface also supports transparent white and black station logos.
+// Reuse the glass tint and edge lighting, without a separate blur layer per scrolling row.
+@Composable internal fun Modifier.stationGlass(hasLogo: Boolean, accent: Color): Modifier {
+    val base = if (LocalGlass.current.light) Color(0xff58677c) else Color(0xff8393a8)
+    return if (hasLogo) clip(radius).glass(radius,Optic.Cinema,base.copy(.87f))
+    else clip(radius).glass(radius,Optic.Control,accent.copy(.14f))
 }
 
 @Composable internal fun ChannelRow(station: Channel, number: Int, show: Programme?, now: Long,
@@ -105,7 +120,7 @@ import java.time.format.DateTimeFormatter
         Row(Modifier.weight(1f).heightIn(min = if(small) 62.dp else 74.dp).focusRing().clip(radius).clickable(role = Role.Button,
             onClickLabel = if (preview) "查看节目时间和回看" else "播放频道",onClick = if (preview) guide else tune).padding(start = 6.dp,top = 9.dp,bottom = 9.dp),
             horizontalArrangement = Arrangement.spacedBy(if (compact) 9.dp else 13.dp),verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(if (small) 32.dp else if (compact) 40.dp else 46.dp).glass(radius,Optic.Control,accent.copy(.10f)).clip(radius),
+            Box(Modifier.size(if (small) 32.dp else if (compact) 40.dp else 46.dp).stationGlass(station.logo.web(),accent),
                 contentAlignment = Alignment.Center) {
                 val label: @Composable () -> Unit = {
                     if (active) Icon(Icons.Outlined.GraphicEq,"上次观看",tint = accent)
@@ -113,7 +128,7 @@ import java.time.format.DateTimeFormatter
                         fontFamily = LocalFonts.current.family("time"),maxLines = 1)
                 }
                 if (station.logo.web()) SubcomposeAsyncImage(artworkModel(station.logo,station.fromPeer),null,Modifier.fillMaxSize().padding(5.dp),
-                    contentScale = ContentScale.Fit, error = { Box(contentAlignment = Alignment.Center) { label() } })
+                    contentScale = ContentScale.Fit, error = { Box(Modifier.fillMaxSize().background(palette.surface,radius),contentAlignment = Alignment.Center) { label() } })
                 else label()
             }
             Column(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(4.dp)) {

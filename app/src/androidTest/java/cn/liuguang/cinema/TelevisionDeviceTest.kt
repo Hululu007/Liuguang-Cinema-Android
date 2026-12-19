@@ -16,7 +16,8 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 
-/** No forced layout, touch input or app shortcuts after importing the test repository. */
+/** systemTv verifies automatic Leanback detection. tvMode selects the same layout in
+ * Settings on a wide AOSP test profile. Remote keys only after fixture preparation. */
 class TelevisionDeviceTest {
     @get:Rule val ui = createAndroidComposeRule<MainActivity>()
     @get:Rule val settings = PlaybackTestSettings()
@@ -58,12 +59,26 @@ class TelevisionDeviceTest {
     private fun focus(value: String) = ui.onNode(isFocused()).assert(hasText(value,true) or hasContentDescription(value,true))
     private fun pickerFocus(value: String) = ui.onNode(isFocused() and hasAnyAncestor(hasTestTag("large-source"))).assert(hasText(value,true))
     private fun setup() {
-        assumeTrue(InstrumentationRegistry.getArguments().getString("systemTv")=="1")
+        val args = InstrumentationRegistry.getArguments()
+        val systemTv = args.getString("systemTv")=="1"
+        assumeTrue(systemTv || args.getString("tvMode")=="1")
         check(BuildConfig.DEBUG && ui.activity.packageName.endsWith(".debug") && Build.FINGERPRINT.contains("sdk"))
-        check(ui.activity.packageManager.hasSystemFeature("android.software.leanback"))
+        if (systemTv) check(ui.activity.packageManager.hasSystemFeature("android.software.leanback"))
         wait { model.ready }
         assertEquals(LayoutMode.Auto,model.layoutMode)
         assertTrue(model.catalog.entries.value.isEmpty() && !model.store.flag("link.enabled"))
+        if (!systemTv) {
+            check(ui.activity.packageName=="cn.liuguang.cinema.qa.debug")
+            check(ui.activity.resources.configuration.screenWidthDp>=840)
+            ui.runOnIdle { model.go(Screen.Settings) }
+            ui.onNodeWithTag("topic-Settings-display").performClick()
+            ui.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("layout-picker"))
+            ui.onNodeWithTag("layout-Tv").performScrollTo().assertIsDisplayed().performClick()
+            wait { model.layoutMode==LayoutMode.Tv && model.store.string("layoutMode")==LayoutMode.Tv.name }
+            ui.runOnIdle { model.back() }
+            wait { model.screen==Screen.Home }
+            report("Application TV layout on wide AOSP device")
+        }
         ui.onNodeWithTag("tv-navigation").assertIsDisplayed()
         ui.onNodeWithTag("vod-empty").assertIsDisplayed()
         ui.runOnIdle {
@@ -78,21 +93,29 @@ class TelevisionDeviceTest {
                 report("Catalog ${android.os.SystemClock.elapsedRealtime()-start}ms, busy=${model.busy}, sites=${model.catalog.entries.value.sumOf { it.sites.size }}, loading=${model.page.loading}, films=${model.page.current.films.size}, pageError=${model.page.problem.isNotEmpty()}")
             }
         }
+        if (!systemTv) dismissGuestTutorial(ui.activity,::wait,::report)
         focus("点播")
+        ui.onNodeWithText("立即播放").assertIsDisplayed()
         key(KEYCODE_DPAD_DOWN)
-        focus("立即播放")
+        try { focus("立即播放") } catch (e: Throwable) { photo("home-down"); throw e }
         key(KEYCODE_DPAD_DOWN)
     }
     private fun counts() = runBlocking(Dispatchers.IO) {
         JSONObject(Net.read("http://10.0.2.2:41792/counts").text())
     }
-    @Test fun confirmInputAndSearch() {
-        setup()
+    private fun enterSearch() {
         key(KEYCODE_BACK)
+        focus("点播")
         repeat(6) { key(KEYCODE_DPAD_RIGHT) }
+        focus("扫码推送")
+        key(KEYCODE_DPAD_RIGHT)
         focus("搜索")
         key(KEYCODE_DPAD_CENTER)
         wait { model.screen==Screen.Search }
+    }
+    @Test fun confirmInputAndSearch() {
+        setup()
+        enterSearch()
         try {
             focus("片名、演员或导演")
             ui.onNode(hasSetTextAction()).assertDoesNotExist()
@@ -113,19 +136,23 @@ class TelevisionDeviceTest {
             assertEquals(2,calls-before)
             key(KEYCODE_DPAD_LEFT)
             focus("全部站点")
-            key(KEYCODE_DPAD_DOWN)
-            focus("星海片库")
             key(KEYCODE_DPAD_RIGHT)
+            focus("星海片库")
+            key(KEYCODE_DPAD_DOWN)
             focus("海的尽头是灯塔")
             key(KEYCODE_DPAD_LEFT)
             focus("全部站点")
-            key(KEYCODE_DPAD_DOWN)
+            key(KEYCODE_DPAD_RIGHT)
             focus("星海片库")
             key(KEYCODE_DPAD_CENTER)
+            val selected = model.catalog.sites().first { it.name == "星海片库" }
+            report("Scope change active=${model.searchScope==selected.hash} total=${model.search.total} rows=${model.search.results.size} loading=${model.search.loading}")
             wait { !model.search.loading && model.search.results.size==1 }
+            assertEquals(selected.hash,model.search.results.single().site)
             focus("海的尽头是灯塔")
             key(KEYCODE_DPAD_LEFT)
-            key(KEYCODE_DPAD_UP)
+            focus("星海片库")
+            key(KEYCODE_DPAD_LEFT)
             focus("全部站点")
             key(KEYCODE_DPAD_CENTER)
             wait { !model.search.loading && model.search.results.size==2 }
@@ -138,23 +165,260 @@ class TelevisionDeviceTest {
             report("OK -> input -> Back retained text -> submit -> first result -> scope / all. No duplicates. Private state cleared.")
         } catch(e:Throwable) { photo("typing-error"); throw e }
     }
+    private fun assertReadable(tag: String) {
+        val lines = mutableListOf<androidx.compose.ui.text.TextLayoutResult>()
+        ui.onNodeWithTag(tag,useUnmergedTree = true).assertIsDisplayed()
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.GetTextLayoutResult) { it(lines) }
+        val text = lines.single()
+        assertEquals(1,text.lineCount)
+        assertFalse(text.isLineEllipsized(0))
+        // Wrapped text may retain the paragraph's full constraint width.
+        // Measure the painted line including its final visible character.
+        assertFalse(text.didOverflowHeight)
+        assertEquals(text.layoutInput.text.length,text.getLineEnd(0,visibleEnd = true))
+        assertTrue(text.getLineLeft(0) >= -1f)
+        assertTrue(text.getLineRight(0) <= text.size.width + 1f)
+    }
+
+    @Test fun searchWithNineKeys() {
+        setup()
+        enterSearch()
+        try {
+            focus("片名、演员或导演")
+            ui.onNodeWithTag("tv-nine").assertIsDisplayed()
+            ui.onNode(hasSetTextAction()).assertDoesNotExist()
+            val before = counts().getInt("search")
+            assertReadable("tv-spelling-hint")
+            assertReadable("tv-key-help")
+            photo("keypad")
+            val list = ui.onNodeWithTag("search-list").getUnclippedBoundsInRoot()
+            // The first two rows should fit when a standard wide TV has space.
+            if ((list.right-list.left).value in 400f..560f && (list.bottom-list.top).value>=360f) {
+                val title = ui.onNodeWithText("城市之光",useUnmergedTree=true).getUnclippedBoundsInRoot()
+                report("Current shelf second row ends at ${title.bottom} (viewport ${list.bottom})")
+                assertTrue("Partially clipped second row",title.bottom<=list.bottom)
+            }
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNodeWithTag("tv-key-2").assertIsFocused()
+            key(KEYCODE_DPAD_RIGHT)
+            key(KEYCODE_DPAD_CENTER)
+            ui.onNodeWithTag("tv-letter-D").assertIsFocused()
+            photo("letters")
+            key(KEYCODE_DPAD_LEFT)
+            focus("E")
+            key(KEYCODE_BACK)
+            ui.onNodeWithTag("tv-key-3").assertIsFocused()
+            assertEquals("",model.query)
+            key(KEYCODE_DPAD_CENTER)
+            key(KEYCODE_DPAD_CENTER)
+            assertEquals("D",model.query)
+            ui.onNodeWithTag("tv-key-3").assertIsFocused()
+            key(KEYCODE_8)
+            ui.onNodeWithTag("tv-letter-T").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            wait { model.query=="DT" }
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("tv-prediction-0").fetchSemanticsNodes().isNotEmpty() }
+            photo("prediction")
+            ui.onNodeWithTag("tv-prediction-0").assert(hasText("海的尽头是灯塔"))
+            assertEquals(before,counts().getInt("search"))
+            key(KEYCODE_DPAD_RIGHT)
+            key(KEYCODE_DPAD_RIGHT)
+            ui.onNodeWithTag("tv-prediction-0").assertIsFocused()
+            ui.onNodeWithTag("tv-preview-heading").assertIsDisplayed()
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNodeWithTag("tv-search-result").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            wait { model.screen==Screen.Detail && model.detail?.loading==false }
+            assertEquals("海的尽头是灯塔",model.detail?.film?.name)
+            key(KEYCODE_BACK)
+            wait { model.screen==Screen.Search }
+            ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("tv-search-result") and isFocused()).fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("DT",model.query)
+            assertEquals(before,counts().getInt("search"))
+            key(KEYCODE_DPAD_UP)
+            ui.onNodeWithTag("tv-prediction-0").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            wait { !model.search.loading && model.search.results.size == 2 }
+            assertEquals("海的尽头是灯塔",model.search.keyword)
+            assertEquals(before+2,counts().getInt("search"))
+            focus("海的尽头是灯塔")
+            assertReadable("tv-source-hint")
+            photo("keypad-results")
+            key(KEYCODE_BACK)
+            wait { model.screen == Screen.Home }
+            assertEquals("",model.query)
+            report("Nine-key D-pad -> expand, cancel, restore -> DT -> local detail & return -> Chinese title across both sites, no private prediction requests")
+        } catch (e: Throwable) { photo("keypad-error"); throw e }
+    }
+
+    @Test fun creditsLeadToRealCardsWithoutAnExtraSiteQuery() {
+        setup()
+        enterSearch()
+        val before = counts().getInt("search")
+        try {
+            for ((code,direction) in listOf(KEYCODE_9 to KEYCODE_DPAD_LEFT, KEYCODE_7 to KEYCODE_DPAD_LEFT,
+                KEYCODE_2 to KEYCODE_DPAD_RIGHT)) {
+                key(code)
+                key(direction)
+                key(KEYCODE_DPAD_CENTER)
+            }
+            assertEquals("XQC",model.query)
+            ui.waitUntil(5000) { ui.onAllNodesWithTag("tv-search-result").fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithTag("tv-prediction-0").assert(hasText("许晴川"))
+            key(KEYCODE_DPAD_RIGHT)
+            key(KEYCODE_DPAD_RIGHT)
+            ui.onNodeWithTag("tv-prediction-0").assertIsFocused()
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNode(hasTestTag("tv-search-result") and isFocused()).assertIsDisplayed()
+            photo("cast")
+            key(KEYCODE_DPAD_CENTER)
+            wait { model.screen==Screen.Detail && model.detail?.loading==false }
+            assertTrue(model.detail!!.film.actor.contains("许晴川"))
+            key(KEYCODE_BACK)
+            ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("tv-search-result") and isFocused()).fetchSemanticsNodes().isNotEmpty() }
+            assertEquals("XQC",model.query)
+            assertEquals(before,counts().getInt("search"))
+            report("Cast initials XQC -> real catalog card -> detail and back without remote search")
+        } catch (e: Throwable) { photo("cast-error"); throw e }
+    }
+
+    @Test fun fourthLetterAndEditing() {
+        setup()
+        enterSearch()
+        val before = counts().getInt("search")
+        try {
+            key(KEYCODE_9)
+            ui.onNodeWithTag("tv-letter-W").assertIsFocused()
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNodeWithTag("tv-letter-Z").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            assertEquals("Z",model.query)
+            ui.onNodeWithTag("tv-key-9").assertIsFocused()
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNodeWithTag("tv-edit-2").assertIsFocused()
+            key(KEYCODE_DPAD_LEFT)
+            ui.onNodeWithTag("tv-edit-1").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
+            assertEquals("",model.query)
+            key(KEYCODE_7)
+            key(KEYCODE_DPAD_DOWN)
+            key(KEYCODE_DPAD_CENTER)
+            assertEquals("S",model.query)
+            key(KEYCODE_0)
+            assertEquals("S0",model.query)
+            key(KEYCODE_DEL)
+            assertEquals("S",model.query)
+            key(KEYCODE_DPAD_DOWN)
+            ui.onNodeWithTag("tv-edit-0").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
+            assertEquals("",model.query)
+            assertEquals(before,counts().getInt("search"))
+            key(KEYCODE_BACK)
+            wait { model.screen==Screen.Home }
+            report("Fourth letters Z/S, erase, clear, zero and DEL retained a valid focus without sending a request")
+        } catch (e: Throwable) { photo("editing-error"); throw e }
+    }
+    @Test fun remoteHistoryAfterScroll() {
+        setup()
+        ui.runOnIdle {
+            settings.set(model.store,"private" to false,"searches" to org.json.JSONArray().put("远山灯塔"))
+        }
+        enterSearch()
+        val before=counts().getInt("search")
+        try {
+            key(KEYCODE_DPAD_RIGHT)
+            focus("远山灯塔")
+            repeat(7) { key(KEYCODE_DPAD_DOWN) }
+            ui.onNodeWithText("远山灯塔").assertIsNotDisplayed()
+            key(KEYCODE_DPAD_LEFT)
+            focus("全部站点")
+            key(KEYCODE_DPAD_LEFT)
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
+            key(KEYCODE_DPAD_RIGHT)
+            focus("远山灯塔")
+            ui.onNodeWithText("远山灯塔").assertIsDisplayed()
+            assertEquals(before,counts().getInt("search"))
+            key(KEYCODE_BACK)
+            wait { model.screen==Screen.Home }
+            report("Scrolled past recent searches, returned through the first column and restored recent searches without querying")
+        } catch (e: Throwable) { photo("history-error"); throw e }
+    }
+
+    @Test fun menuScopeAndAmbiguousInitials() {
+        setup()
+        ui.runOnIdle {
+            settings.set(model.store,"private" to false,"searches" to org.json.JSONArray().put("神探").put("三体"),
+                FilmDiscovery.SUGGEST to false, FilmDiscovery.SITE_HINTS to false)
+        }
+        enterSearch()
+        val before=counts().getInt("search")
+        try {
+            key(KEYCODE_MENU)
+            ui.onNodeWithText("搜索范围").assertIsDisplayed()
+            ui.waitUntil(5000) { ui.onAllNodes(hasContentDescription("关闭") and isFocused()).fetchSemanticsNodes().isNotEmpty() }
+            key(KEYCODE_BACK)
+            ui.waitUntil(5000) { ui.onAllNodesWithText("搜索范围").fetchSemanticsNodes().isEmpty() }
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            val editor=ui.onNode(hasSetTextAction()).assertIsFocused()
+            editor.performTextReplacement("ST")
+            editor.performImeAction()
+            ui.waitUntil(5000) { ui.onAllNodes(hasTestTag("tv-prediction-0") and isFocused()).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText("三体").assertIsDisplayed()
+            ui.onNodeWithText("神探").assertIsDisplayed()
+            ui.onNodeWithTag("tv-literal").assertExists()
+            assertEquals("ST",model.query)
+            assertEquals(before,counts().getInt("search"))
+            photo("ambiguous")
+            key(KEYCODE_BACK)
+            wait { model.screen==Screen.Home }
+            report("Menu selected the site picker directly. Two ST matches kept focus on the first suggestion with no automatic request")
+        } catch (e: Throwable) { photo("ambiguous-error"); throw e }
+    }
+
+    @Test fun immediateImeInitialsAndMixedSpelling() {
+        setup()
+        enterSearch()
+        val before = counts().getInt("search")
+        val target = "海的尽头是灯塔"
+        try {
+            listOf("HDJTSDT","haidejintoushidengta","HaiDJinTShiDT","ＨＤＪＴＳＤＴ").forEachIndexed { n,word ->
+                key(KEYCODE_DPAD_CENTER)
+                val editor = ui.onNode(hasSetTextAction()).assertIsFocused()
+                editor.performTextReplacement(word)
+                editor.performImeAction()
+                try { wait { !model.search.loading && model.search.keyword==target && model.search.results.size==2 } }
+                finally {
+                    report("Immediate IME case=${n+1} typed=${model.query == word} submitted=${model.search.keyword == target} rows=${model.search.results.size} calls=${counts().getInt("search")-before}")
+                }
+                focus(target)
+                assertEquals(before+2*(n+1),counts().getInt("search"))
+                key(KEYCODE_DPAD_LEFT)
+                focus("全部站点")
+                key(KEYCODE_DPAD_LEFT)
+                focus("片名、演员或导演")
+            }
+            key(KEYCODE_BACK)
+            wait { model.screen==Screen.Home }
+            assertEquals(0,model.store.array("searches").length())
+            report("Immediate IME initials + pinyin + mixed selection all submitted the Chinese title once per site")
+        } catch (e: Throwable) { photo("mixed-error"); throw e }
+    }
+
     @Test fun searchUsingRemote() {
         setup()
         ui.runOnIdle {
             settings.set(model.store, "private" to false, "searches" to org.json.JSONArray().put("灯塔"))
         }
-        key(KEYCODE_BACK)
-        focus("点播")
-        repeat(6) { key(KEYCODE_DPAD_RIGHT) }
-        focus("搜索")
-        key(KEYCODE_DPAD_CENTER)
-        wait { model.screen==Screen.Search }
+        enterSearch()
         try {
             ui.onNodeWithTag("search-scopes").assertIsDisplayed()
             photo("search")
             focus("片名、演员或导演")
             val before = counts().getInt("search")
-            key(KEYCODE_DPAD_DOWN)
+            key(KEYCODE_DPAD_RIGHT)
             focus("灯塔")
             key(KEYCODE_DPAD_CENTER)
             wait { !model.search.loading && model.search.results.size==2 }
@@ -168,6 +432,11 @@ class TelevisionDeviceTest {
             focus("海的尽头是灯塔")
             holdOk()
             ui.onNodeWithTag("search-choices").assertIsDisplayed()
+            ui.waitUntil(5000) {
+                ui.onAllNodes(isFocused() and hasAnyAncestor(hasTestTag("search-choices"))).fetchSemanticsNodes().isNotEmpty()
+            }
+            val first=model.catalog.find(model.search.results[0].site)!!
+            ui.onNode(isFocused() and hasAnyAncestor(hasTestTag("search-choices"))).assert(hasText(first.name,true))
             val second=model.catalog.find(model.search.results[1].site)!!
             key(KEYCODE_DPAD_DOWN)
             ui.onNode(isFocused() and hasAnyAncestor(hasTestTag("search-choices"))).assert(hasText(second.name,true))
@@ -191,6 +460,15 @@ class TelevisionDeviceTest {
         }
     }
 
+    private fun checkChannelMenu() {
+        ui.onNodeWithText("添加放映室").assertIsDisplayed()
+        ui.waitUntil(5000) {
+            ui.onAllNodes(hasContentDescription("关闭") and isFocused()).fetchSemanticsNodes().isNotEmpty()
+        }
+        key(KEYCODE_BACK)
+        ui.waitUntil(5000) { ui.onAllNodesWithText("添加放映室").fetchSemanticsNodes().isEmpty() }
+    }
+
     @Test fun channelTab() {
         setup()
         key(KEYCODE_BACK)
@@ -209,14 +487,12 @@ class TelevisionDeviceTest {
         ui.onNodeWithTag("channel-page").assertIsDisplayed()
         assertEquals(1,model.stack.size)
         key(KEYCODE_MENU)
-        ui.onNodeWithText("添加放映室").assertIsDisplayed()
-        key(KEYCODE_BACK)
+        checkChannelMenu()
         ui.onNodeWithTag("nav-Channel").assertIsFocused()
         key(KEYCODE_DPAD_DOWN)
         focus("管理频道")
         key(KEYCODE_MENU)
-        ui.onNodeWithText("添加放映室").assertIsDisplayed()
-        key(KEYCODE_BACK)
+        checkChannelMenu()
         focus("管理频道")
         key(KEYCODE_DPAD_RIGHT)
         focus("组件库")
@@ -233,6 +509,32 @@ class TelevisionDeviceTest {
         key(KEYCODE_BACK)
         wait { model.screen==Screen.Home }
         report("Channel primary -> tools -> Menu -> Back -> widgets -> Back -> tab -> Home")
+    }
+
+    @Test fun nestedDirectoryKeepsRemoteFocusAndSearchOrigin() {
+        setup()
+        enterSearch()
+        val selected=model.selected
+        val site=model.catalog.sites().single { it.key=="local-1" }
+        ui.runOnIdle { model.open(Film(site.hash,"folder-a","目录测试",vodTag="folder")) }
+        fun awaitFocus(label: String) {
+            ui.waitUntil(6000) { ui.onAllNodes(isFocused() and hasText(label,true)).fetchSemanticsNodes().isNotEmpty() }
+            focus(label)
+        }
+        awaitFocus("子目录")
+        photo("directory")
+        key(KEYCODE_DPAD_CENTER)
+        awaitFocus("星际环游")
+        key(KEYCODE_BACK)
+        awaitFocus("子目录")
+        key(KEYCODE_DPAD_RIGHT)
+        focus("延时目录")
+        key(KEYCODE_DPAD_CENTER)
+        key(KEYCODE_BACK)
+        awaitFocus("延时目录")
+        key(KEYCODE_BACK)
+        wait { model.screen==Screen.Search }
+        assertSame(selected,model.selected)
     }
 
     @Test fun focusRoutes() {
@@ -310,8 +612,11 @@ class TelevisionDeviceTest {
             }
             focus(label)
         }
-        downTo("数据管理",7)
+        downTo("系统权限与设备适配",9)
         key(KEYCODE_DPAD_RIGHT)
+        focus("数据管理")
+        key(KEYCODE_DPAD_RIGHT)
+        if (!reached("关于流光影院")) key(KEYCODE_DPAD_DOWN)
         focus("关于流光影院")
         key(KEYCODE_DPAD_CENTER)
         wait { model.screen==Screen.About }
@@ -504,6 +809,10 @@ class TelevisionDeviceTest {
             key(KEYCODE_MENU)
             focus("清晰度")
             repeat(3) { key(KEYCODE_DPAD_DOWN) }
+            focus("投屏")
+            key(KEYCODE_DPAD_RIGHT)
+            focus("画面解码")
+            key(KEYCODE_DPAD_CENTER)
             focus("EXO")
             key(KEYCODE_DPAD_DOWN)
             focus("硬解")
@@ -519,6 +828,8 @@ class TelevisionDeviceTest {
             key(KEYCODE_DPAD_CENTER)
             wait { PlaybackService.instance.value?.options?.surface==true }
             assertSame(original,PlaybackService.instance.value!!.player)
+            key(KEYCODE_BACK)
+            focus("画面解码")
             key(KEYCODE_BACK)
             focus("播放")
             report("Menu > decoder > Surface -> Texture -> Surface without reopening EXO")

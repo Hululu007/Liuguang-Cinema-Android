@@ -21,6 +21,7 @@ import androidx.compose.ui.text.input.*
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import cn.liuguang.cinema.*
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 @Composable fun Field(label: String, value: String, modifier: Modifier = Modifier, secret: Boolean = false,
@@ -47,11 +48,30 @@ import kotlinx.coroutines.launch
             if (show) "隐藏" else "显示") { show = !show } }), shape = controlRadius)
 }
 
+/** The dialog can be composed before Android routes remote keys to its window.
+ * Focus once on entry, never again when returning from the input method. */
+@Composable internal fun TvInitialFocus(initial: FocusRequester) {
+    val window = androidx.compose.ui.platform.LocalWindowInfo.current
+    LaunchedEffect(initial,window) {
+        snapshotFlow { window.isWindowFocused }.first { it }
+        initial.requestFocus()
+    }
+}
+
+@Composable private fun SheetClose(dismiss: () -> Unit) {
+    if (LocalLayout.current.tv) {
+        val initial = remember { FocusRequester() }
+        Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close,"关闭",dismiss) }
+        TvInitialFocus(initial)
+    } else Tool(Icons.Outlined.Close,"关闭",dismiss)
+}
+
 // A choice commits once, then stays composed until the sheet has finished hiding.
 internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?> { null }
 
 @OptIn(ExperimentalMaterial3Api::class)
-@Composable internal fun CinemaSheet(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
+@Composable internal fun CinemaSheet(title: String, dismiss: () -> Unit, focusClose: Boolean = false,
+                                     content: @Composable ColumnScope.() -> Unit) {
     val layout = LocalLayout.current
     if(layout.rail) {
         Dialog(onDismissRequest=dismiss,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
@@ -69,7 +89,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                 verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text(title,Modifier.weight(1f),style=typography.titleLarge,fontWeight=FontWeight.Bold)
-                    Tool(Icons.Outlined.Close,"关闭",dismiss)
+                    if (focusClose) SheetClose(dismiss) else Tool(Icons.Outlined.Close,"关闭",dismiss)
                 }
                 content()
             }
@@ -94,6 +114,10 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
     }
     ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() },sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
+        // Leave the clock over the scrim even when a long sheet fills the viewport.
+        modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
+        properties = ModalBottomSheetProperties(isAppearanceLightStatusBars = false,
+            isAppearanceLightNavigationBars = LocalDaylight.current.light),
         contentWindowInsets = { WindowInsets(0) },
         scrimColor = Color(0x8206111b)) {
         Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,LocalDaylight.current.unifiedHeaderSurface.copy(.96f))
@@ -137,12 +161,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), style = typography.titleLarge)
-                    if (LocalLayout.current.tv) {
-                        // Do not open the keyboard until the user enters a text field.
-                        val initial = remember { FocusRequester() }
-                        Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close, "关闭", dismiss) }
-                        LaunchedEffect(initial) { initial.requestFocus() }
-                    } else Tool(Icons.Outlined.Close, "关闭", dismiss)
+                    SheetClose(dismiss)
                 }
                 content()
             }

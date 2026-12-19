@@ -18,7 +18,7 @@
             android:id="@+id/widgetHubDot"
             android:layout_width="8dp"
             android:layout_height="8dp"
-            android:contentDescription="联动状态"
+            android:contentDescription="@string/widget_link_status"
             android:src="@drawable/widget_dot_idle" />
 
         <TextView
@@ -28,7 +28,7 @@
             android:layout_weight="1"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="流光影院 · 快捷与联动"
+            android:text="@string/widget_hub_header"
             android:textColor="@color/widget_text_secondary"
             android:textSize="11sp" />
 
@@ -41,9 +41,9 @@
             android:paddingTop="2dp"
             android:paddingEnd="8dp"
             android:paddingBottom="2dp"
-            android:text="未连接"
+            android:text="@string/widget_link_off"
             android:textColor="@color/widget_accent"
-            android:textSize="10sp" />
+            android:textSize="11sp" />
     </LinearLayout>
 
     <TextView
@@ -53,7 +53,7 @@
         android:layout_marginTop="6dp"
         android:ellipsize="end"
         android:maxLines="1"
-        android:text="尚未连接电脑"
+        android:text="@string/widget_hub_disconnected"
         android:textColor="@color/widget_text_primary"
         android:textSize="15sp"
         android:textStyle="bold" />
@@ -79,14 +79,14 @@
             <ImageView
                 android:layout_width="16dp"
                 android:layout_height="16dp"
-                android:contentDescription="搜索"
+                android:contentDescription="@string/widget_search"
                 android:src="@drawable/widget_ic_search" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="3dp"
-                android:text="搜索"
+                android:text="@string/widget_search"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -106,14 +106,14 @@
             <ImageView
                 android:layout_width="16dp"
                 android:layout_height="16dp"
-                android:contentDescription="点播"
+                android:contentDescription="@string/widget_video"
                 android:src="@drawable/widget_ic_home" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="3dp"
-                android:text="点播"
+                android:text="@string/widget_video"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -133,14 +133,14 @@
             <ImageView
                 android:layout_width="16dp"
                 android:layout_height="16dp"
-                android:contentDescription="直播"
+                android:contentDescription="@string/widget_live"
                 android:src="@drawable/widget_ic_live" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="3dp"
-                android:text="直播"
+                android:text="@string/widget_live"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="11sp" />
         </LinearLayout>
@@ -160,14 +160,14 @@
             <ImageView
                 android:layout_width="16dp"
                 android:layout_height="16dp"
-                android:contentDescription="我的频道"
+                android:contentDescription="@string/widget_my_channel"
                 android:src="@drawable/widget_ic_channels" />
 
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_marginStart="3dp"
-                android:text="频道"
+                android:text="@string/widget_channel"
                 android:textColor="@color/widget_text_primary"
                 android:textSize="11sp" />
         </LinearLayout>

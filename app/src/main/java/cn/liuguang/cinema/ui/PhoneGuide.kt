@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.AltRoute
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -111,7 +112,7 @@ internal fun Long.broadcastDay(now: Long): String {
             Text(channel.name,Modifier.weight(1f),style = if(close) typography.titleLarge else typography.headlineMedium,fontWeight = FontWeight.Bold,
                 maxLines = 2,overflow = TextOverflow.Ellipsis)
             if(channel.urls.size>1) Box {
-                Tool(Icons.Outlined.AltRoute,"切换线路") { lines=true }
+                Tool(Icons.AutoMirrored.Outlined.AltRoute,"切换线路") { lines=true }
                 DropdownMenu(lines,{ lines=false }) {
                     channel.urls.indices.forEach { line ->
                         DropdownMenuItem(text={ Text("线路 ${line+1}") },onClick={ lines=false; tune(line) })

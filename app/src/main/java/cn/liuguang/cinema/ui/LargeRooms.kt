@@ -27,18 +27,13 @@ import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.delay
 
-private val sections = listOf(
-    "观影" to listOf(Screen.PlayerSettings,Screen.Settings,Screen.Caption,Screen.Ai),
-    "片源和设备" to listOf(Screen.Sources,Screen.Link,Screen.Cast,Screen.Widgets),
-    "我的服务" to listOf(Screen.Server,Screen.Cloud,Screen.Bili,Screen.Downloads),
-    "管理" to listOf(Screen.Data,Screen.About)
-)
+private val sections = SettingsDirectory.groups
 
 @Composable internal fun TabletRoom(model:CinemaModel, options:List<Preference>) {
     val layout = LocalLayout.current
     var filter by rememberSaveable { mutableStateOf("") }
     var searching by rememberSaveable { mutableStateOf(false) }
-    val byPage = options.associateBy { it.page }
+    val byPage = options.mapNotNull { SettingsDirectory.result(it,filter) }.associateBy { it.page }
     val left = @Composable {
         Box(Modifier.fillMaxWidth().clip(largeRadius)) { ScreeningRoom(model,insetCard=true) { searching=true } }
         LinkCard(model)
@@ -59,12 +54,11 @@ private val sections = listOf(
                 LazyColumn(verticalArrangement=Arrangement.spacedBy(11.dp),
                     contentPadding=PaddingValues(bottom=12.dp)) {
                     if(!split && !searching) item("profile") { left() }
-                    if (filter.isNotBlank() && options.none { it.page.title.contains(filter,true) || it.note.contains(filter,true) })
+                    if (filter.isNotBlank() && byPage.isEmpty())
                         item("none") { Hint("没有符合条件的设置。") }
                     sections.forEachIndexed { group, (title,pages) ->
                         val fields=pages.mapNotNull { byPage[it] }.filter {
-                            (searching || it.page!=Screen.Downloads && it.page!=Screen.Widgets) &&
-                                (it.page.title.contains(filter,true) || it.note.contains(filter,true))
+                            searching || it.page !in SettingsDirectory.shortcuts
                         }
                         if(fields.isNotEmpty()) item(title) {
                             Column(verticalArrangement=Arrangement.spacedBy(9.dp)) {
@@ -81,10 +75,10 @@ private val sections = listOf(
 
 @Composable internal fun TvRoom(model:CinemaModel, options:List<Preference>) {
     val layout = LocalLayout.current
-    val data = options.associateBy { it.page }
     val day = LocalDaylight.current
     val colors = listOf(day.lightTrack,day.tint,LocalPositive.current,palette.tertiary)
     var term by rememberSaveable { mutableStateOf("") }
+    val data = options.mapNotNull { SettingsDirectory.result(it,term,tv=true) }.associateBy { it.page }
     var search by rememberSaveable { mutableStateOf(false) }
     val room = LocalTvFocus.current
     val resume = remember { FocusRequester() }
@@ -110,10 +104,10 @@ private val sections = listOf(
             LaunchedEffect(Unit) { withFrameNanos {}; runCatching { scope.requestFocus() } }
         }
         LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(bottom=22.dp)) {
-            if (term.isNotBlank() && options.none { it.page.title.contains(term,true) || it.note.contains(term,true) })
+            if (term.isNotBlank() && data.isEmpty())
                 item { Hint("没有符合条件的设置。") }
             sections.forEachIndexed { g,(title,pages) ->
-                val items = pages.mapNotNull { data[it] }.filter { it.page.title.contains(term,true) || it.note.contains(term,true) }
+                val items = pages.mapNotNull { data[it] }
                 if(items.isEmpty()) return@forEachIndexed
                 item(title) {
                     Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.fillMaxWidth().heightIn(min=40.dp)) {
@@ -121,13 +115,13 @@ private val sections = listOf(
                         if(g==0 && !search) Tool(Icons.Outlined.Search,"查找设置") { search=true }
                     }
                 }
-                val perRow = if (paired && items.size>2 && items.size!=3) 2 else items.size.coerceIn(1,4)
+                val perRow = if (paired) items.size.coerceIn(1,2) else items.size.coerceIn(1,4)
                 items.chunked(perRow).forEachIndexed { block,group ->
                     item("$title$block") {
                         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max).padding(horizontal=5.dp),horizontalArrangement=Arrangement.spacedBy(16.dp)) {
                             group.forEach { option ->
                                 var hot by remember { mutableStateOf(false) }
-                                val tint = colors[g]
+                                val tint = colors[g % colors.size]
                                 val fill = if(hot) palette.onSurface else palette.surface.copy(.63f)
                                 val text = if(hot) palette.surface else palette.onSurface
                                 val tile = Modifier.weight(1f).fillMaxHeight().heightIn(min=if(paired) 92.dp else 121.dp)
@@ -136,7 +130,7 @@ private val sections = listOf(
                                     .onFocusChanged { hot=it.isFocused }
                                     .focusRing(radius,Optic.Card).clip(radius).background(fill)
                                     .background(Brush.linearGradient(listOf(tint.copy(if(hot) .25f else .11f),Color.Transparent)))
-                                    .clickable(role=Role.Button) { room?.roomTarget=option.page; model.go(option.page) }
+                                    .menuAction { room?.roomTarget=option.page; option.open(model) }
                                     .padding(horizontal=15.dp,vertical=13.dp)
                                 val icon = @Composable { Icon(option.icon,null,Modifier.size(28.dp),tint=if(hot) text else palette.secondary) }
                                 val label = @Composable {

@@ -28,17 +28,19 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
     }
     val episode = target.lines.getOrNull(line)?.episodes?.getOrNull(index) ?: return
     if (!episode.url.web() && !episode.url.startsWith("rtsp://") && !EpisodeAddress.needsLookup(site,episode.url)) { model.alert("这个分集没有直连地址"); return }
-    val playing = engine.failure.isNotEmpty() || player.playWhenReady
-    val same = inherit && original.film.sameWorkAs(target) && episode.name == original.episode.name
-    val mark = if (same) player.currentPosition.coerceAtLeast(0L) else 0L
-    val request = Playback(target,line,index,start = mark,headers = site.headers)
+    val same = inherit && original.samePart(target,line,index)
+    val saved = if (same || !store.flag("resume",true)) null else store.resume(target,episode.name)
+    val request = Playback(target,line,index,start = saved?.takeUnless { it.finished }?.resumePosition ?: 0,headers = site.headers)
     model.requestPlay(request, accept = {
         engine.current === original && model.screen == Screen.Player && drawer == Drawer.Sources
     }) { resolved ->
         model.detail?.takeIf { it.film.identity == original.film.identity }?.let { previous ->
             model.detail = DetailState(target,line,index,alternatives = model.alternateChoices(previous,target))
         }
-        engine.open(resolved,playNow = playing)
+        val playing = engine.failure.isNotEmpty() || player.playWhenReady
+        val ready = if (same) resolved.copy(start = player.currentPosition.coerceAtLeast(0L)) else resolved
+        model.playback = ready
+        engine.open(ready,playNow = playing)
         dismissDrawer()
     }
 }
@@ -119,16 +121,21 @@ internal fun Overlay.chooseEpisode(item: Playback, line: Int, i: Int) {
     if (engine.current !== item || model.screen != Screen.Player) return
     val episodes = item.film.lines.getOrNull(line)?.episodes ?: return
     val name = episodes.getOrNull(i)?.name ?: return
-    if (line != item.line || i != item.index) {
-        val same = name == item.episode.name && episodes.count { it.name == name } == 1 &&
-            item.currentLine.episodes.count { it.name == name } == 1
+    val tier = item.liveTiers.firstOrNull { it.line == line && it.index == i }
+    if (tier != null) {
+        engine.changeLiveTier(item,tier)
+    } else if (line != item.line || i != item.index) {
+        val same = !item.live && item.samePart(item.film,line,i)
         val resume = if (!same && !item.live && store.flag("resume",true)) store.resume(item.film,name) else null
-        val position = resume?.takeUnless { it.finished }?.position ?: 0L
+        val position = resume?.takeUnless { it.finished }?.resumePosition ?: 0L
         val next = item.selectEpisode(line,i,position)
         model.requestPlay(next,accept = { engine.current === item && model.screen == Screen.Player }) { resolved ->
             // Resolve may involve a network round trip. Re-read both position and pause intent now.
             val playNow = !same || engine.failure.isNotEmpty() || player.playWhenReady
             val ready = if (same && !item.live) resolved.copy(start = player.currentPosition.coerceAtLeast(0L)) else resolved
+            model.detail?.takeIf { it.film.identity == item.film.identity }?.let { previous ->
+                model.detail = previous.copy(line = line,index = i,handoff = null)
+            }
             model.playback = ready
             engine.open(ready,playNow = playNow)
         }
@@ -148,9 +155,8 @@ internal fun Overlay.chooseEpisode(item: Playback, line: Int, i: Int) {
                     Tags(film.lines.map { it.name },line) { target ->
                         line = target
                         if (target != item.line) {
-                            val episodes = film.lines[target].episodes
-                            val match = episodes.indices.singleOrNull { episodes[it].name == item.episode.name }
-                            if (match != null) state.chooseEpisode(item,target,match)
+                            val match = matchEpisode(film,film.lines[target].name,item.episode.name,onlyLine = target)?.second
+                            if (match != null && item.samePart(film,target,match)) state.chooseEpisode(item,target,match)
                             else model.alert("分集不一致，请选择要播放的集数")
                         }
                     }

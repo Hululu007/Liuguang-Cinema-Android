@@ -2,6 +2,10 @@ package cn.liuguang.cinema
 
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.runBlocking
+import okhttp3.mockwebserver.MockResponse
+import okhttp3.mockwebserver.MockWebServer
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
@@ -21,6 +25,114 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class CloudPlaybackTest {
+
+    @Test fun playerInteractionPreservesReadyQrAndDoesNotDispatchItsSubmitAction() {
+        val site = Site("https://repo.example/box.json", "wogg", "玩偶", 3, "csp_Wogg")
+        val request = Playback(singleFilm("片名", "share-file-id", site.hash))
+        val raw = """{"data":{"action":{"actionId":"quark_qr","type":"qrcode",
+            "title":"夸克扫码","imageUrl":"proxy://do=qr&t=1","msg":"请扫码授权",
+            "action":{"actionId":"quark_confirm"}}}}"""
+        val error = assertThrows(SitePlaybackInteractionException::class.java) {
+            playbackAttempt { EpisodeAddress.extract(site, request, "share-file-id", raw) }
+        }
+        assertSame(site, error.site)
+        assertSame(request, error.request)
+        assertFalse(error.dispatchAction)
+        val payload = JSONObject(error.payload)
+        assertEquals("proxy://do=qr&t=1", payload.text("imageUrl"))
+        assertEquals("quark_confirm", payload.getJSONObject("action").text("actionId"))
+        assertFalse(error.toString().contains("proxy://"))
+        assertFalse(error.message.orEmpty().contains("share-file-id"))
+    }
+
+    @Test fun playerInteractionSeparatesCommandsFromAlreadyReturnedUi() {
+        val site = Site("https://repo.example/box.json", "wogg", "玩偶", 3, "csp_Wogg")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        for (raw in listOf("""{"action":"quark_login"}""", """{"action":{"actionId":"quark_login"}}""",
+            """{"actionId":"quark_login"}""")) {
+            val error = assertThrows(SitePlaybackInteractionException::class.java) {
+                EpisodeAddress.extract(site, request, "id", raw)
+            }
+            assertTrue(error.dispatchAction)
+        }
+        for (raw in listOf(
+            """{"action":"{\"actionId\":\"quark_qr\",\"type\":\"qrcode\",\"msg\":\"https://passport.example/scan\"}"}""",
+            """{"url":"{\"actionId\":\"quark_qr\",\"imageUrl\":\"https://passport.example/qr.png\"}"}""",
+            """{"actionId":"quark_qr","msg":[{"id":"cookie","name":"Cookie"}]}""",
+            """{"msg":"请登录夸克后重新播放"}""",
+            "请登录夸克后重新播放"
+        )) {
+            val error = assertThrows(SitePlaybackInteractionException::class.java) {
+                EpisodeAddress.extract(site, request, "id", raw)
+            }
+            assertFalse(error.dispatchAction)
+            assertTrue(JSONObject(error.payload).has("msg") || JSONObject(error.payload).has("imageUrl"))
+        }
+    }
+
+    @Test fun playerInteractionCannotEscalatePeerOrPrivateNetworkAccess() {
+        val site = Site("https://repo.example/box.json", "wogg", "玩偶", 3, "csp_Wogg")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        assertThrows(UserProblem::class.java) {
+            EpisodeAddress.extract(site.copy(fromPeer = true), request, "id", """{"action":"quark_login"}""")
+        }
+        for (url in listOf("http://127.0.0.1/qr.png", "http://192.168.1.2/qr.png", "http://localhost/qr.png")) {
+            assertThrows(UserProblem::class.java) {
+                EpisodeAddress.extract(site, request, "id", JSONObject().put("type", "qrcode").put("imageUrl", url).toString())
+            }
+        }
+        val media = EpisodeAddress.extract(site, request, "id",
+            """{"parse":0,"url":"https://cdn.example/stream.mp4","msg":"ok","pic":"https://cdn.example/poster.jpg"}""")
+        assertEquals("https://cdn.example/stream.mp4", media.choices.single().url)
+    }
+
+    @Test fun playerAttemptsNeverSwallowCancellationOrRequiredInteraction() {
+        val cancelled = CancellationException("cancelled resolver")
+        assertSame(cancelled, assertThrows(CancellationException::class.java) {
+            playbackAttempt<String> { throw cancelled }
+        })
+        assertNull(playbackAttempt<String> { throw IllegalArgumentException("bad optional response") })
+        val denied = cn.liuguang.cinema.catalog.MediaPageFailure(429)
+        assertSame(denied, assertThrows(UserProblem::class.java) {
+            playbackAttempt<String> { throw denied }
+        })
+        val site = Site("https://repo.example/box.json", "wogg", "玩偶", 3, "csp_Wogg")
+        val request = Playback(singleFilm("片名", "id", site.hash))
+        assertThrows(SitePlaybackInteractionException::class.java) {
+            playbackAttempt { EpisodeAddress.extract(site, request, "id", """{"actionId":"quark_login"}""") }
+        }
+    }
+
+    @Test fun parserHeadersAndPostPayloadCannotLeakMediaCredentialsToAnotherOrigin() = runBlocking {
+        MockWebServer().use { media -> MockWebServer().use { parser ->
+            media.start()
+            parser.start()
+            val origin = media.url("/stream.mp4").toString()
+            val target = parser.url("/parse").toString()
+            val headers = mapOf("Cookie" to "secret-cookie", "authorization" to "Bearer secret",
+                "X-Api-Key" to "secret-key", "User-Agent" to "Player/1", "Accept" to "application/json")
+            assertEquals(headers, playbackScopedHeaders(origin, media.url("/same").toString(), headers))
+            parser.enqueue(MockResponse().setBody("{\"url\":\"https://cdn.example/ok.mp4\"}"))
+            val response = Net.exchange(target, "POST", playbackScopedHeaders(origin, target, headers),
+                playbackParsePayload(origin, target, headers), 1024, false, 5)
+            assertEquals(200, response.code)
+            val received = parser.takeRequest()
+            assertNull(received.getHeader("Cookie"))
+            assertNull(received.getHeader("Authorization"))
+            assertNull(received.getHeader("X-Api-Key"))
+            assertEquals("Player/1", received.getHeader("User-Agent"))
+            val body = JSONObject(received.body.readUtf8())
+            assertEquals(origin, body.text("url"))
+            val embedded = body.getJSONObject("header")
+            assertFalse(embedded.has("Cookie"))
+            assertFalse(embedded.has("authorization"))
+            assertFalse(embedded.has("X-Api-Key"))
+        } }
+        val secure = "https://media.example/stream.mp4"
+        val credentials = mapOf("COOKIE" to "secret", "Authorization" to "Bearer secret")
+        assertTrue(playbackScopedHeaders(secure, "http://media.example/stream.mp4", credentials).isEmpty())
+        assertTrue(playbackScopedHeaders(secure, "https://other.example/stream.mp4", credentials).isEmpty())
+    }
 
     @Test fun cloudFamilyCookiePreservation() {
         assertTrue(MediaNetwork.isSameCloudOrOrigin("https://drive-pc.quark.cn/file".toHttpUrl(), "https://dl-pc.quark.cn/chunk".toHttpUrl()))
@@ -78,7 +190,8 @@ class CloudPlaybackTest {
 
     @Test fun cloudRangeProxyServesParallelChunksAndSeeks() {
         val totalSize = 180 * 1024
-        val payload = ByteArray(totalSize) { (it * 31 + 7).toByte() }
+        // Aligned seek offsets must differ from the file prefix.
+        val payload = kotlin.random.Random(303).nextBytes(totalSize)
         val rangeCalls = AtomicInteger(0)
         val seenCookies = CopyOnWriteArrayList<String>()
 

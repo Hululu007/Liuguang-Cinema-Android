@@ -33,6 +33,24 @@ class DiscoveryTest {
         assertFalse(Vault.preferences.contains(FilmDiscovery.SUGGEST))
     }
 
+    @Test fun explicitRetryIsScopedAndCannotWriteAfterPermissionChanges() = runBlocking {
+        var calls = 0
+        var allowed = true
+        val client = FilmDiscovery({
+            calls++
+            if (calls == 2) allowed = false
+            if (calls == 1) "" else page
+        },{ 0L })
+        assertTrue(client.popular().isEmpty())
+        assertTrue(client.popular().isEmpty())
+        assertTrue(client.popular(retry=true) { false }.isEmpty())
+        assertEquals(1,calls)
+        assertTrue(client.popular(retry=true) { allowed }.isEmpty())
+        assertTrue(client.popular().isEmpty())
+        assertEquals(1,client.popular(retry=true).size)
+        assertEquals(3,calls)
+    }
+
     @Test fun cacheOnlyTheListAndBackOffWhenUnavailable() = runBlocking {
         var now=-100L
         var count=0

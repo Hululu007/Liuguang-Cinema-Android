@@ -23,6 +23,7 @@ import cn.liuguang.cinema.data.LocalNetwork
 @Composable internal fun localAccess(purpose: String, onGranted: () -> Unit = {}): Boolean {
     if (Build.VERSION.SDK_INT < 37) return true
     val context = LocalContext.current
+    val guide = rememberPermissionGuide(purpose)
     var allowed by remember { mutableStateOf(LocalNetwork.allowed(context)) }
     var denied by rememberSaveable { mutableStateOf(false) }
     val granted by rememberUpdatedState(onGranted)
@@ -43,11 +44,13 @@ import cn.liuguang.cinema.data.LocalNetwork
             Text(purpose,style = typography.bodyMedium)
             if (denied) Text("在系统设置的权限列表中允许访问附近的设备或本地网络。",style = typography.bodySmall)
             Action(if (denied) "打开应用设置" else "允许访问局域网",Icons.Outlined.Wifi,true) {
-                if (!denied) request.launch(Manifest.permission.ACCESS_LOCAL_NETWORK)
-                else runCatching {
-                    context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        "package:${context.packageName}".toUri()))
-                }.onFailure { denied = false }
+                guide.explain(PermissionUse.Lan, settings = denied) {
+                    if (!denied) runCatching { request.launch(Manifest.permission.ACCESS_LOCAL_NETWORK) }.onFailure { denied = true }
+                    else runCatching {
+                        context.startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                            "package:${context.packageName}".toUri()))
+                    }.onFailure { denied = false }
+                }
             }
         }
     }

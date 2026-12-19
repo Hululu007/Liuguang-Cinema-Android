@@ -72,43 +72,53 @@ object MediaNetwork {
             ?: agent.trim().takeIf { it.isNotEmpty() }
             ?: "LiuguangCinema/${BuildConfig.VERSION_NAME} (Android)"
 
-    private fun isAllowedPublicMedia(url: okhttp3.HttpUrl): Boolean =
-        Net.publicEndpoint(url) || runCatching { CinemaData.catalog.isOwnProxy(url) }.getOrDefault(false)
-    private val publicTransport by lazy {
+    // Subscription fetches do not follow protocol changes. Public media often
+    // upgrades from a plain manifest to a secure CDN segment. Validate every hop
+    // before OkHttp can follow it, and never downgrade a secure response.
+    private inline fun checkedResponse(response: okhttp3.Response, allowed: (okhttp3.HttpUrl) -> Boolean): okhttp3.Response {
+        if (response.isRedirect) {
+            val origin = response.request.url
+            val target = response.header("Location")?.let(origin::resolve)
+            if (target == null || (origin.isHttps && !target.isHttps) || !allowed(target)) {
+                response.close()
+                throw IOException("媒体重定向目标无效")
+            }
+        }
+        return response
+    }
+    internal val publicTransport by lazy {
         Net.publicEndpointClient.newBuilder()
             .addNetworkInterceptor { chain ->
                 if (!Net.publicEndpoint(chain.request().url)) throw IOException("禁止访问本地媒体")
-                val response = chain.proceed(chain.request())
-                if (response.isRedirect) {
-                    val destination = response.header("Location")?.let(chain.request().url::resolve)
-                    if (destination == null || !Net.publicEndpoint(destination)) {
-                        response.close()
-                        throw IOException("媒体重定向目标无效")
-                    }
-                }
-                response
-            }.followRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
+                checkedResponse(chain.proceed(chain.request()),Net::publicEndpoint)
+            }.followRedirects(true).followSslRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
     }
-    private val proxyPublicTransport by lazy {
-        base.newBuilder().proxy(java.net.Proxy.NO_PROXY)
+    private val proxyDns = object : okhttp3.Dns {
+        // OkHttp may resolve an IP literal through Dns or skip it. The
+        // interceptors below verify the site, path and port in both cases.
+        override fun lookup(hostname: String): List<java.net.InetAddress> =
+            if (hostname == "127.0.0.1") listOf(java.net.InetAddress.getByName(hostname))
+            else Net.lookup.lookup(hostname)
+    }
+    private fun proxyPublicTransport(owner: Catalog, siteHash: String): OkHttpClient {
+        fun isAllowedPublicMedia(url: okhttp3.HttpUrl) = owner.ownsPlaybackProxy(url,siteHash) || Net.publicEndpoint(url)
+        return base.newBuilder().proxy(java.net.Proxy.NO_PROXY)
+            .dns(proxyDns)
             .addInterceptor { chain ->
                 if (!isAllowedPublicMedia(chain.request().url)) throw IOException("禁止访问本地媒体")
                 chain.proceed(chain.request())
             }
             .addNetworkInterceptor { chain ->
                 if (!isAllowedPublicMedia(chain.request().url)) throw IOException("禁止访问本地媒体")
-                val response = chain.proceed(chain.request())
-                if (response.isRedirect) {
-                    val destination = response.header("Location")?.let(chain.request().url::resolve)
-                    if (destination == null || !isAllowedPublicMedia(destination)) {
-                        response.close()
-                        throw IOException("媒体重定向目标无效")
-                    }
-                }
-                response
+                checkedResponse(chain.proceed(chain.request()),::isAllowedPublicMedia)
             }.followRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
     }
-    fun source(item: Playback? = null, agent: String = "",ranges:okhttp3.Interceptor?=null): DataSource.Factory {
+    fun source(item: Playback? = null,agent: String = "",ranges: okhttp3.Interceptor? = null,
+               probe: okhttp3.Interceptor? = null): DataSource.Factory =
+        sourceForCatalog(item,runCatching { CinemaData.catalog }.getOrNull(),agent,ranges,probe)
+
+    internal fun sourceForCatalog(item: Playback?,owner: Catalog?,agent: String = "",
+                                  ranges: okhttp3.Interceptor? = null,probe: okhttp3.Interceptor? = null): DataSource.Factory {
         val origin = item?.episode?.url?.toHttpUrlOrNull()
         if (item?.cast != null) {
             val root = requireNotNull(origin)
@@ -124,9 +134,8 @@ object MediaNetwork {
             key.lowercase() in setOf("origin","authorization","cookie","referer","user-agent","x-emby-token","accept-language") &&
                 value.all { it.code in 32..126 }
         }
-        val ownProxy = origin != null && runCatching { CinemaData.catalog.isOwnProxy(origin) }.getOrDefault(false)
         val transport = when {
-            item?.publicOnly == true && ownProxy -> proxyPublicTransport
+            item?.publicOnly == true && origin != null && owner != null && owner.ownsPlaybackProxy(origin,item.film.site) -> proxyPublicTransport(owner,item.film.site)
             item?.publicOnly == true -> publicTransport
             else -> base
         }
@@ -139,8 +148,14 @@ object MediaNetwork {
             }
             chain.proceed(out.build())
         }.build()
-        val checked=if(ranges==null) client else client.newBuilder().addNetworkInterceptor(ranges).build()
-        return OkHttpDataSource.Factory(checked).setUserAgent(effectiveUserAgent(headers, agent))
+        val checked = if (ranges == null && probe == null) client else client.newBuilder().apply {
+            if (ranges != null) addNetworkInterceptor(ranges)
+            // Observe the final response after the transport's redirect and DNS policy.
+            if (probe != null) addInterceptor(probe)
+        }.build()
+        val source = OkHttpDataSource.Factory(checked).setUserAgent(effectiveUserAgent(headers,agent))
+        return item?.manifest?.takeIf { own -> origin != null && own.matches(item.episode.url) &&
+            (own.responseAddress != null || owner?.ownsPlaybackProxy(origin,item.film.site) == true) }?.wrap(source) ?: source
     }
 }
 
@@ -336,9 +351,9 @@ class TransferService : DownloadService(306, DEFAULT_FOREGROUND_NOTIFICATION_UPD
             "流光影院 · 离线下载", downloads, notMetRequirements)
         val active = downloads.firstOrNull { it.state == Download.STATE_DOWNLOADING } ?: downloads.firstOrNull()
         val title = active?.let { Offline.label(it.request.id) } ?: "离线下载"
-        val total = active?.contentLength?.takeIf { it > 0L } ?: 100L
-        val done = if (active != null && active.contentLength > 0L) active.bytesDownloaded
-            else (active?.percentDownloaded?.toLong() ?: 0L).coerceIn(0L, 100L)
+        val percent = active?.percentDownloaded?.takeIf { it.isFinite() && it >= 0f }?.toLong()?.coerceIn(0L,100L)
+        val total = active?.contentLength?.takeIf { it > 0L } ?: if (percent != null) 100L else 0L
+        val done = if (active != null && active.contentLength > 0L) active.bytesDownloaded else percent ?: -1L
         val paused = active?.state != Download.STATE_DOWNLOADING &&
             downloads.any { it.state == Download.STATE_STOPPED }
         val hasActive = downloads.any { it.state == Download.STATE_DOWNLOADING || it.state == Download.STATE_QUEUED || it.state == Download.STATE_STOPPED }

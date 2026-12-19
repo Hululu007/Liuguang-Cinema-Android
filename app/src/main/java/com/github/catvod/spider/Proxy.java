@@ -6,6 +6,9 @@ public final class Proxy {
     public static int getPort() { return com.github.catvod.proxy.Proxy.getPort(); }
     public static String getUrl() { return com.github.catvod.proxy.Proxy.getUrl(); }
     public static String getUrl(boolean local) { return com.github.catvod.proxy.Proxy.getUrl(local); }
+    public static String getProxyUrlDo(String route) {
+        return com.github.catvod.proxy.Proxy.getProxyUrlDo(route);
+    }
     public static String getHost() { return com.github.catvod.proxy.Proxy.getHost(); }
     public static void adjustPort() { com.github.catvod.proxy.Proxy.adjustPort(); }
     public static boolean isRunning() { return com.github.catvod.proxy.Proxy.isRunning(); }

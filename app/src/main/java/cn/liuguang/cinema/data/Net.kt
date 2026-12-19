@@ -4,7 +4,9 @@ import java.io.InputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -32,6 +34,11 @@ data class WebResult(val bytes: ByteArray, val headers: Headers, val url: String
 }
 
 object Net {
+    // OkHttp starts its asynchronous call timeout after dispatcher admission. Blocking
+    // DNS and multiple redirects must not hold the catalog or a search slot indefinitely.
+    internal suspend fun <T : Any> withinBudget(millis: Long, exchange: suspend () -> T): T =
+        withTimeoutOrNull(millis) { exchange() } ?: throw SocketTimeoutException("请求超时")
+
     internal val fastDns = FastDns()
     private val base = OkHttpClient.Builder().connectTimeout(9, TimeUnit.SECONDS)
         .readTimeout(16, TimeUnit.SECONDS).callTimeout(23, TimeUnit.SECONDS)
@@ -101,7 +108,8 @@ object Net {
     fun publicEndpoint(address: HttpUrl): Boolean {
         val host = address.host.lowercase().trimEnd('.')
         if (address.username.isNotEmpty() || address.password.isNotEmpty() ||
-            address.port !in 1..65535 || host.endsWith(".local") || host.endsWith(".localhost")) return false
+            address.port !in 1..65535 || host.endsWith(".local") || host.endsWith(".localhost") ||
+            host.endsWith(".lan") || host.endsWith(".internal") || host.endsWith(".home.arpa")) return false
         if (host.contains(':') || host.all { it in '0'..'9' || it == '.' })
             return runCatching { publicAddress(InetAddress.getByName(host)) }.getOrDefault(false)
         return host.contains('.')
@@ -112,7 +120,8 @@ object Net {
     }
 
     suspend fun read(url: String, headers: Map<String, String> = emptyMap(), limit: Int = 6 * 1024 * 1024,
-                     publicOnly: Boolean = false, method: String = "GET", body: RequestBody? = null, timeoutSeconds: Long = 23, subscription: Boolean = false, follow: Boolean = true, singleAttempt: Boolean = false, allowAnyPort: Boolean = false): WebResult {
+                     publicOnly: Boolean = false, method: String = "GET", body: RequestBody? = null, timeoutSeconds: Long = 23, subscription: Boolean = false, follow: Boolean = true, singleAttempt: Boolean = false, allowAnyPort: Boolean = false): WebResult =
+        withinBudget(timeoutSeconds.coerceIn(1, 600) * 1000) {
         if (!url.web()) throw UserProblem("请填写完整的 http 或 https 地址")
         var target = url.toHttpUrl()
         var scoped = headers
@@ -134,7 +143,7 @@ object Net {
             }.newCall(request)
             call.timeout().timeout(timeoutSeconds.coerceIn(1, 600), TimeUnit.SECONDS)
             val result = call.fetch(limit)
-            if (!result.first) return result.second
+            if (!result.first) return@withinBudget result.second
             if (!follow) throw UserProblem("目标设备返回了意外跳转")
             val next = result.second.headers["Location"]?.let(target::resolve) ?: throw UserProblem("跳转地址无效")
             val relaxedRedirect = !subscription && !publicOnly
@@ -155,7 +164,8 @@ object Net {
      * Returns the real status code and headers instead of collapsing every response to 200. */
     suspend fun exchange(url: String, method: String = "GET", headers: Map<String, String> = emptyMap(),
                          body: ByteArray? = null, limit: Int = 2 * 1024 * 1024, publicOnly: Boolean = false,
-                         timeoutSeconds: Long = 12, follow: Boolean = true, allowAnyPort: Boolean = false): WebResult {
+                         timeoutSeconds: Long = 12, follow: Boolean = true, allowAnyPort: Boolean = false): WebResult =
+        withinBudget(timeoutSeconds.coerceIn(1, 30) * 1000) {
         if (!url.web()) throw UserProblem("请填写完整的 http 或 https 地址")
         val verb = method.uppercase().let { if (it in setOf("GET", "POST", "PUT", "HEAD", "PATCH", "DELETE")) it else throw UserProblem("不支持的请求方式") }
         var target = url.toHttpUrl()
@@ -185,7 +195,7 @@ object Net {
             call.timeout().timeout(timeoutSeconds.coerceIn(1, 30), TimeUnit.SECONDS)
             val result = call.fetchRaw(if (currentMethod == "HEAD") 0 else limit)
             val redirect = result.code in setOf(301, 302, 303, 307, 308) && result.headers["Location"] != null
-            if (!redirect || !follow) return result
+            if (!redirect || !follow) return@withinBudget result
             val next = result.headers["Location"]!!.let { target.resolve(it) } ?: throw UserProblem("跳转地址无效")
             val relaxedRedirect = !publicOnly
             if (next.username.isNotEmpty() || next.password.isNotEmpty() ||

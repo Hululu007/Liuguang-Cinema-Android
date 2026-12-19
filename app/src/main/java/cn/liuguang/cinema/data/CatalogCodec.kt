@@ -161,26 +161,65 @@ object CatalogCodec {
     private fun JSONObject.rows(vararg keys:String)=keys.firstNotNullOfOrNull { optJSONArray(it) }
     private fun JSONObject.number(vararg keys:String)=keys.firstNotNullOfOrNull { text(it).toIntOrNull()?.takeIf { n -> n>0 } }
 
-    fun parse(raw: String, hash: String, page: Int = 1, base: String = "", fallbackId: String = ""): CatalogPage {
+    internal fun directory(raw: String, site: Site, request: CatalogRequest, linked: Boolean = false): CatalogPage {
+        val local = !site.fromPeer && !linked
+        val page = parsePage(raw,site.hash,request.page,"",if (request.op == "detail") request.value else "",
+            keepTitles = site.recommendationShelf && local && (request.op == "home" || request.op == "category"))
+        return DirectoryIcon.extract(page,local)
+    }
+
+    // An ID-less row in a native recommendation shelf is a title, not an
+    // episode. Use a local key for selection and favorites. Never send it to
+    // a spider, a parser, or a paired device as the provider's identifier.
+    private fun shelfTitle(row: JSONObject, hash: String): Film? {
+        if (listOf("vod_id","id","action","actionId","cate","vod_tag","vod_play_url",
+                "vod_play_list","vod_play_from","url","link","qrcode","qr").any { row.text(it).isNotBlank() }) return null
+        val title = row.text("vod_name").plain()
+        if (title.isBlank() || title.length>200 || title.none(Char::isLetterOrDigit) ||
+            title.any(Char::isISOControl) || title.contains("://") ||
+            listOf("正在加载","加载失败","加载中","请稍后","请登录","请先登录","请扫码","验证中","正在更新","初始化中")
+                .any { title.startsWith(it) }) return null
+        fun image(key: String) = CoverArt.normalizeUrl(row.text(key).takeIf { it.length<=16384 }.orEmpty())
+            .takeIf(Net::isPublicEndpoint).orEmpty()
+        val picture = image("vod_pic").ifEmpty { image("pic") }
+        val wide = image("vod_pic_slide")
+        if (picture.isEmpty() && wide.isEmpty() && row.text("vod_year").isBlank() &&
+            row.text("vod_content").isBlank() && row.text("vod_director").isBlank()) return null
+        val key = listOf(title,row.text("vod_year"),row.text("vod_area"),row.text("vod_director"))
+            .joinToString("\u0000").sha256()
+        return film(row,hash,fallbackId=LOCAL_SHELF+key)?.copy(picture=picture,wide=wide,
+            publicOnly=true,webPage="",lyrics="",sidecar="",lines=emptyList())
+    }
+
+    fun parse(raw: String, hash: String, page: Int = 1, base: String = "", fallbackId: String = ""): CatalogPage =
+        parsePage(raw,hash,page,base,fallbackId,false)
+
+    private fun parsePage(raw: String,hash: String,page: Int,base: String,fallbackId: String,keepTitles: Boolean): CatalogPage {
         val text=unwrap(raw)
         val doc=when {
             text.startsWith("<") -> parseXml(text)
             text.startsWith("[") -> JSONObject().put("list", JSONArray(RepositoryInput.normalizeJson(text)))
             else -> JSONObject(RepositoryInput.normalizeJson(text))
         }
-        verifyStatus(doc)
-        val data=(doc.optJSONObject("data") ?: doc.optJSONObject("result"))?.takeIf {
-            it.rows("list","data","videos","vod_list","search_list","class","classes","type_list")!=null ||
-                it.has("vod_id") || it.has("vod") || it.has("vod_play_url") || it.has("vod_play_list")
-        } ?: doc
-        if(data!==doc) verifyStatus(data)
+        // Keep enclosing metadata while unwrapping the same data/result envelopes used
+        // by CMS responses. Every envelope's failure status remains authoritative.
+        val envelopes = mutableListOf(doc)
+        var data = doc
+        for (i in 0 until 4) {
+            verifyStatus(data)
+            if (data.rows("list","data","result","videos","vod_list","search_list") != null) break
+            val inner = data.optJSONObject("data") ?: data.optJSONObject("result") ?: break
+            data = inner
+            envelopes += inner
+        }
+        verifyStatus(data)
         val detail=data.optJSONObject("vod") ?: data
-        val rows=data.rows("list","data","videos","vod_list","search_list")
-        val classes=data.rows("class","classes","type_list") ?: doc.rows("class","classes","type_list")
+        val rows=data.rows("list","data","result","videos","vod_list","search_list")
+        val classes=envelopes.asReversed().firstNotNullOfOrNull { it.rows("class","classes","type_list") }
         if(rows==null && (detail.has("vod_id") || detail!==data || detail.has("id") &&
-                (data.has("vod_play_list") || data.has("vod_play_url")) ||
+                (data.has("vod_play_list") || data.has("vod_play_url") || fallbackId.isNotBlank()) ||
                 fallbackId.isNotBlank() && (detail.has("vod_play_list") || detail.has("vod_play_url")))) {
-            val single=film(detail,hash,base,data.optJSONArray("vod_play_list") ?: doc.optJSONArray("vod_play_list"),fallbackId)
+            val single=film(detail,hash,base,envelopes.asReversed().firstNotNullOfOrNull { it.optJSONArray("vod_play_list") },fallbackId)
                 ?: throw UserProblem("作品信息不完整")
             return CatalogPage(films=listOf(single))
         }
@@ -192,10 +231,13 @@ object CatalogCodec {
         }.distinctBy { it.id }
         val rowObjects = rows?.objects().orEmpty()
         val detailFallback = if (fallbackId.isNotBlank() && rowObjects.size == 1) fallbackId else ""
-        val items=rowObjects.mapNotNull { film(it,hash,base,fallbackId = detailFallback) }.distinctBy { it.id }
+        val outer = if (fallbackId.isNotBlank() && rowObjects.size == 1)
+            envelopes.asReversed().firstNotNullOfOrNull { it.optJSONArray("vod_play_list") } else null
+        val items=rowObjects.mapNotNull { film(it,hash,base,outer,detailFallback) ?: if (keepTitles) shelfTitle(it,hash) else null }
+            .distinctBy { if (it.isCatalogFolder) "folder\u0000"+it.id else if (it.isCatalogAction) "action\u0000"+it.id else it.id }
         if(rows!=null && rows.length()>0 && items.isEmpty() && categories.isEmpty())
             throw UserProblem("片单中没有可识别的作品，请检查接口类型")
-        fun positive(vararg keys:String)=data.number(*keys) ?: doc.number(*keys)
+        fun positive(vararg keys:String)=envelopes.asReversed().firstNotNullOfOrNull { it.number(*keys) }
         val total=positive("total","total_count","totalCount")
         val limit=positive("limit","pageSize","page_size","pagesize","per_page")
         val current=positive("page","current_page","pageIndex","page_index") ?: page.coerceAtLeast(1)
@@ -203,11 +245,23 @@ object CatalogCodec {
             ?: if(limit!=null && total!=null) (total-1)/limit+1
             else if(items.size>=20 && current<Int.MAX_VALUE) current+1 else current
         return CatalogPage(categories,items,current,pages.coerceAtLeast(current),
-            data.optJSONObject("filters") ?: doc.optJSONObject("filters"))
+            envelopes.asReversed().firstNotNullOfOrNull { it.optJSONObject("filters") })
     }
 
     fun film(row: JSONObject, hash: String, base: String = "", outer:JSONArray?=null, fallbackId: String = ""): Film? {
-        val id = row.text("vod_id").ifEmpty { row.text("id") }.ifEmpty { fallbackId }
+        val rawAction = row.opt("action")
+        val command = when {
+            rawAction is JSONObject || rawAction is String && rawAction.isNotBlank() ->
+                CatalogAction.parse(rawAction) ?: return null
+            else -> null
+        }
+        val id = command?.id ?: row.text("vod_id").ifEmpty { row.text("id") }.ifEmpty { fallbackId }
+        val tag = row.text("vod_tag").take(32)
+        val kind = when {
+            command != null || tag.equals("action",true) -> "action"
+            row.optJSONObject("cate") != null || tag.equals("folder",true) -> "folder"
+            else -> tag
+        }
         val rawName = row.text("vod_name").ifEmpty { row.text("name") }.plain()
         val name = if (rawName.isBlank() && fallbackId.isNotBlank() &&
             (row.has("vod_play_url") || row.has("vod_play_list"))) "正片" else rawName
@@ -276,7 +330,8 @@ object CatalogCodec {
             row.text("vod_year"), row.text("vod_area"), row.text("vod_score"), row.text("vod_actor").plain(),
             row.text("vod_director").plain(), row.text("vod_content").ifBlank { row.text("vod_blurb") }.plain(),
             lines, row.text("vod_lyrics"), row.text("web"), if (hash == "local") row.text("sidecar") else "",
-            publicOnly = row.optBoolean("publicOnly"), vodTag = row.text("vod_tag").take(32))
+            publicOnly = row.optBoolean("publicOnly"), vodTag = kind, catalogAction = command,
+            genre = row.text("type_name").ifBlank { row.text("vod_class").substringBefore(",") }.plain().trim().take(30))
     }
 
     fun String.plain() = replace(Regex("<[^>]{0,2000}>"), "").replace("&nbsp;", " ").replace("&amp;", "&").trim()
@@ -286,7 +341,7 @@ object CatalogCodec {
         val types = JSONArray()
         val list = JSONArray()
         val fields = mapOf("id" to "vod_id", "name" to "vod_name", "pic" to "vod_pic", "note" to "vod_remarks",
-            "year" to "vod_year", "area" to "vod_area", "actor" to "vod_actor", "director" to "vod_director", "des" to "vod_content")
+            "type" to "type_name", "year" to "vod_year", "area" to "vod_area", "actor" to "vod_actor", "director" to "vod_director", "des" to "vod_content")
         secureXml(text, object : DefaultHandler() {
             var film: JSONObject? = null
             var id = ""

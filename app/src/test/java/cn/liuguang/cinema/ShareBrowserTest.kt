@@ -56,6 +56,7 @@ class ShareBrowserTest {
                         copies++
                         val posted = JSONObject(Buffer().also { body!!.writeTo(it) }.readUtf8())
                         assertEquals("personal",posted.getString("to_pdir_fid"))
+                        assertEquals("directory",posted.getString("pdir_fid"))
                         assertEquals("first",posted.getJSONArray("fid_list").getString(0))
                         """{"data":{"save_as":{"save_as_top_fids":["saved_id"]}}}"""
                     }
@@ -91,6 +92,24 @@ class ShareBrowserTest {
         assertEquals("next",client.list().next)
     }
 
+    @Test fun baiduDoesNotReuseShareCookiesOrFollowRedirectsWithAccountHeaders() = runBlocking {
+        val share = requireNotNull(CloudShare.parse("https://pan.baidu.com/s/1abc"))
+        val account = Account(Provider.BAIDU,"测试",secret="BDCLND=old; local=fixture")
+        for ((target,expected) in listOf("/wap/init?surl=abc" to "提取码",
+                "/share/init?surl=abc" to "提取码","https://other.example/share/init" to "跳转")) {
+            var calls = 0
+            val client = ShareBrowser(share,account) { raw,headers,_ ->
+                calls++
+                assertEquals("pan.baidu.com",headers["User-Agent"])
+                assertEquals("local=fixture",headers["Cookie"])
+                WebResult(byteArrayOf(),Headers.Builder().add("Location",target).build(),raw,302)
+            }
+            val error = runCatching { client.connect("") }.exceptionOrNull()
+            assertTrue(error is UserProblem && error.message.orEmpty().contains(expected))
+            assertEquals(1,calls)
+        }
+    }
+
     @Test fun ownerIsExplicitAndWrongPasscodeCannotOpenBaidu() = runBlocking {
         val link = requireNotNull(CloudShare.parse("https://pan.baidu.com/s/1abc"))
         val account = Account(Provider.BAIDU,"测试",secret = "local=fixture")
@@ -112,6 +131,54 @@ class ShareBrowserTest {
         assertEquals("55",client.list().items.single().file.id)
         val rejected = ShareBrowser(link,account) { raw,_,_ -> response(raw,"""{"errno":-9}""") }
         assertTrue(runCatching { rejected.connect("bad") }.exceptionOrNull() is UserProblem)
+    }
+
+    @Test fun replacedAccountCannotCreateFoldersOrSubmitWithPreviousSession() = runBlocking {
+        val link = requireNotNull(CloudShare.parse("https://drive.uc.cn/s/fixture"))
+        var active = true
+        var requests = 0
+        val client = ShareBrowser(link,Account(link.provider,"测试",secret="fixture"), current={ active }) { url,_,_ ->
+            requests++
+            when (url.toHttpUrl().pathSegments.last()) {
+                "token" -> response(url,"""{"data":{"stoken":"sample"}}""")
+                "detail" -> response(url,"""{"data":{"list":[{"fid":"first","file_name":"一.mkv","share_fid_token":"f"}]}}""")
+                "sort" -> {
+                    active = false
+                    response(url,"""{"data":{"list":[]}}""")
+                }
+                else -> throw AssertionError()
+            }
+        }
+        client.connect("")
+        val item = client.list().items.single()
+        assertTrue(runCatching { client.save(item) }.exceptionOrNull() is UserProblem)
+        assertFalse(client.pending(item))
+        assertTrue(runCatching { client.list() }.exceptionOrNull() is UserProblem)
+        assertEquals(3,requests)
+    }
+
+    @Test fun lookupFailureDoesNotPretendThatATransferWasSent() = runBlocking {
+        val link = requireNotNull(CloudShare.parse("https://pan.quark.cn/s/fixture"))
+        var reads = 0
+        var saves = 0
+        val client = ShareBrowser(link,Account(link.provider,"测试",secret="fixture")) { url,_,_ ->
+            when (url.toHttpUrl().pathSegments.last()) {
+                "token" -> response(url,"""{"data":{"stoken":"sample"}}""")
+                "detail" -> response(url,"""{"data":{"list":[{"fid":"first","file_name":"一.mkv","share_fid_token":"f"}]}}""")
+                "sort" -> {
+                    if (reads++ == 0) throw java.io.IOException()
+                    response(url,"""{"data":{"list":[{"fid":"folder","file_name":"流光影院","dir":true}]}}""")
+                }
+                "save" -> { saves++; response(url,"""{"data":{"save_as":{"save_as_top_fids":["ok"]}}}""") }
+                else -> throw AssertionError()
+            }
+        }
+        client.connect("")
+        val item = client.list().items.single()
+        assertTrue(runCatching { client.save(item) }.exceptionOrNull() is java.io.IOException)
+        assertFalse(client.pending(item))
+        assertEquals("ok",client.save(item).id)
+        assertEquals(1,saves)
     }
 
     @Test fun cancelledTransferIsNotResubmitted() = runBlocking {

@@ -24,11 +24,12 @@ internal class FilmDiscovery(
     private var retryAt = Long.MIN_VALUE
     private var nextQuery = Long.MIN_VALUE
 
-    suspend fun popular(allowed:()->Boolean = { true }):List<DiscoveryTitle> = gate.withLock {
+    suspend fun popular(retry: Boolean = false,allowed:()->Boolean = { true }):List<DiscoveryTitle> = gate.withLock {
         if (!allowed()) return@withLock emptyList()
-        if (clock()>=retryAt) {
+        if (clock()>=retryAt || (retry && list.isEmpty())) {
             val rows = request { if (allowed()) parse(read(popularUrl),false) else emptyList() }
             currentCoroutineContext().ensureActive()
+            if (!allowed()) return@withLock emptyList()
             if (rows.isNotEmpty()) list=rows
             retryAt=clock()+if(rows.isEmpty()) 90_000L else 6*3_600_000L
         }
@@ -61,6 +62,7 @@ internal class FilmDiscovery(
     companion object {
         const val POPULAR="discovery.popular"
         const val SUGGEST="discovery.suggest"
+        const val SITE_HINTS="discovery.siteHints"
         const val popularUrl = "https://movie.douban.com/j/search_subjects?type=movie&tag=%E7%83%AD%E9%97%A8&page_limit=24&page_start=0"
         private val digits=Regex("[1-9][0-9]{0,11}")
         private val years=Regex("(?:19|20)[0-9]{2}")

@@ -45,7 +45,9 @@ class ModeDeviceTest {
     }
     private fun set(kind: LayoutMode) {
         ui.runOnIdle { model.go(Screen.Settings) }
+        ui.onNodeWithTag("topic-Settings-display").performClick()
         if (kind!=LayoutMode.Auto) {
+            ui.onNodeWithTag("settings-list").performScrollToNode(hasTestTag("layout-picker"))
             ui.onNodeWithTag("layout-${kind.name}").performScrollTo().assertIsDisplayed().performClick()
             report("layout-$kind after tap=${ui.runOnIdle { model.layoutMode }}")
         } else ui.onNodeWithText("自动切换").performScrollTo().performClick()

@@ -9,6 +9,7 @@ import android.view.*
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import cn.liuguang.cinema.platform.drawToEdges
 import androidx.activity.SystemBarStyle
 import androidx.activity.viewModels
 import androidx.lifecycle.Lifecycle
@@ -49,11 +50,7 @@ class MainActivity : ComponentActivity() {
         val clearBar = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = clearBar, navigationBarStyle = clearBar)
         multiWindow = isInMultiWindowMode
-        if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
-        if (Build.VERSION.SDK_INT >= 28) window.attributes = window.attributes.apply {
-            layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= 30) WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
-                else WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
-        }
+        window.drawToEdges()
         if (savedInstanceState == null) handle(intent)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
@@ -63,14 +60,15 @@ class MainActivity : ComponentActivity() {
         }
         setContent {
             CinemaTheme(model) {
-                val player = model.screen == Screen.Player
+                val player = model.showing(Screen.Player)
                 val split = model.splitPlayer
                 val light = palette.background.luminance() > .5f
                 val fold = rememberFold(this)
                 val display = LocalLayout.current
-                val drawnTop = model.screen.underStatusBar(fold?.area(display) ?: display)
-                val header = remember(model.screen,drawnTop) { mutableStateOf(false) }
-                val darkHeader = fold != null && !fold.vertical || drawnTop && !header.value
+                val header = remember { HeaderSurface() }
+                val visible = header.top ?: model.screen
+                val drawnTop = visible.underStatusBar(fold?.area(display) ?: display)
+                val darkHeader = fold != null && !fold.vertical || drawnTop && header.canvas[visible] != true
                 val settings by model.store.revision.collectAsState()
                 val awake = remember(settings) { model.store.flag("awake", true) }
                 val theatre = display.tv && display.rail && display.width > display.height
@@ -78,7 +76,7 @@ class MainActivity : ComponentActivity() {
                     WindowCompat.getInsetsController(window,window.decorView).isAppearanceLightStatusBars =
                         light && !player && !darkHeader
                 }
-                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,awake,model.screen) {
+                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,awake) {
                     val bars = WindowCompat.getInsetsController(window, window.decorView)
                     bars.isAppearanceLightNavigationBars = light && (!player || split == true)
                     bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -101,10 +99,36 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         runCatching { LinkService.resume(this) }.onFailure { model.alert("请在联动页重新开启设备连接") }
     }
+    // Read only from the UI thread by idle composition jobs. Never consume input.
+    internal var lastTouchTime = 0L
+        private set
+    internal var touching = false
+        private set
+
+    internal var onInteractionStart: (() -> Unit)? = null
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        onInteractionStart?.invoke()
+    }
+
+    override fun dispatchTouchEvent(event: android.view.MotionEvent): Boolean {
+        lastTouchTime = android.os.SystemClock.uptimeMillis()
+        touching = event.actionMasked != android.view.MotionEvent.ACTION_UP &&
+            event.actionMasked != android.view.MotionEvent.ACTION_CANCEL
+        return super.dispatchTouchEvent(event)
+    }
+
     override fun onResume() {
+        touching = false
         super.onResume()
+        cn.liuguang.cinema.catalog.DirectoryForeground.resume(this)
         FocusIslandNotifier.cancelAuthCompleteIsland(this)
         runCatching { CinemaWidgets.updateAll(this) }
+    }
+    override fun onPause() {
+        cn.liuguang.cinema.catalog.DirectoryForeground.pause(this)
+        super.onPause()
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)

@@ -26,10 +26,11 @@ private enum class Transfer { Export, Open, Restore, Diagnostics }
 
 internal object LocalMaintenance {
     val resettableKeys = listOf(
-        "theme","scale","motion","optics","tilt","size","layoutMode","backgroundMode","mix","tunnel","aac",
+        "theme",Appearance.LIGHT,Appearance.DARK,"scale","motion","optics","tilt","size","layoutMode","backgroundMode","mix","tunnel","aac",
         "buffer","weak","ua","routes","preload","adaptive","color","clarity","restoreColor","render","aspect",
         "engine","decoder","speed","seek","intro","outro","resume","next","awake","netPreview","gestureBoost",
-        "gestureLight","faceDown","subtitlePlain","danmaku","subSize","dm.source","dm.auto","dm.order",
+        "gestureLight","faceDown","subtitlePlain","danmaku","subSize","danmakuSize","danmakuAlpha","dm.speed","dm.area","dm.density",
+        "dm.color","dm.advance","dm.bold","dm.outline","dm.top","dm.bottom","dm.scroll","dm.colorful","dm.source","dm.auto","dm.order",
         "ai.international","ai.asr","ai.mt","ai.target","ai.source","ai.dual","ai.liveMt","bili.quality",
         "ui.bilibili.favoriteOrder","ui.bilibili.followStatus","discovery.popular","discovery.suggest",
         "douban.enabled","vod.recommendations","updates.autoCheck","search.concurrency",
@@ -153,50 +154,57 @@ internal object LocalMaintenance {
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { model.alert("无法读取缓存统计") }
     }
-    FormPage(model, Screen.Data.title) {
-        Panel {
-            storage?.let { CacheBar(it) } ?: LinearProgressIndicator(Modifier.fillMaxWidth().padding(14.dp))
-            Entry("海报缓存","清除可重新下载的海报与图片缓存",Icons.Outlined.Image) { clear = "posters" }
-            Entry("目录与搜索缓存","清除临时目录、搜索与详情缓存",Icons.Outlined.CleaningServices) { clear = "catalog" }
-            Entry("播放预存","清除播放预读分块，不影响离线下载",Icons.Outlined.PlayCircle) { clear = "preload" }
-            Entry("搜索记录","清除本机搜索历史关键词",Icons.Outlined.SearchOff) { clear = "search" }
-            Entry("诊断记录","清除本次启动的播放性能记录",Icons.Outlined.DeleteOutline) { clear = "report" }
-            Entry("管理下载","查看离线剧集和下载进度",Icons.Outlined.Download) { model.go(Screen.Downloads) }
+    SettingsPage(model,Screen.Data) { groups,_ ->
+        if ("storage" in groups) section("storage") {
+            Panel {
+                storage?.let { CacheBar(it) } ?: LinearProgressIndicator(Modifier.fillMaxWidth().padding(14.dp))
+                Entry("海报缓存","清除可重新下载的海报与图片缓存",Icons.Outlined.Image) { clear = "posters" }
+                Entry("目录与搜索缓存","清除临时目录、搜索与详情缓存",Icons.Outlined.CleaningServices) { clear = "catalog" }
+                Entry("播放预存","清除播放预读分块，不影响离线下载",Icons.Outlined.PlayCircle) { clear = "preload" }
+                Entry("搜索记录","清除本机搜索历史关键词",Icons.Outlined.SearchOff) { clear = "search" }
+                Entry("管理下载","查看离线剧集和下载进度",Icons.Outlined.Download) { model.go(Screen.Downloads) }
+            }
         }
-        Section("恢复默认")
-        Panel {
-            Entry("恢复默认设置","重置播放、画质、界面、网络与搜索偏好，保留账号、仓库、历史、收藏与离线下载",
-                Icons.Outlined.RestartAlt) { resetDefaults = true }
-        }
-        Section("迁移数据")
-        Panel {
-            Entry("创建加密备份","选择偏好、站点记录、收藏和公开订阅",Icons.Outlined.FileUpload) {
-                runTask {
-                    reset()
-                    val data = withContext(Dispatchers.IO) { PortableLibrary.capture(model.store,model.catalog) }
-                    if (data.size == 0) throw UserProblem("暂无可备份的偏好或站点记录")
-                    archive = data
-                    mode = Transfer.Export
+        if ("transfer" in groups) section("transfer") {
+            Section("迁移数据")
+            Panel {
+                Entry("创建加密备份","选择偏好、站点记录、收藏和公开订阅",Icons.Outlined.FileUpload) {
+                    runTask {
+                        reset()
+                        val data = withContext(Dispatchers.IO) { PortableLibrary.capture(model.store,model.catalog) }
+                        if (data.size == 0) throw UserProblem("暂无可备份的偏好或站点记录")
+                        archive = data
+                        mode = Transfer.Export
+                    }
                 }
-            }
-            Entry("从文件恢复","预览后合并，已有的较新进度优先",Icons.Outlined.FileDownload) {
-                runTask { open.launch(arrayOf("*/*")) }
-            }
-            Entry("与电脑同步","配对后选择同步范围",Icons.Outlined.Devices) { model.go(Screen.Link) }
-        }
-        Text("备份限流光影院 Android 使用。排除账号、密钥、目录代码和本机文件。恢复观看记录时，需有对应站点。",style = typography.bodySmall,color = palette.onSurfaceVariant)
-        Section("播放诊断")
-        Panel {
-            Entry("预览并导出","本次启动的设备环境与最近 12 次播放性能",Icons.Outlined.MonitorHeart) {
-                runTask {
-                    reset()
-                    report = withContext(Dispatchers.IO) { deviceReport(context,model.catalog).toString(2) }
-                    mode = Transfer.Diagnostics
+                Entry("从文件恢复","预览后合并，已有的较新进度优先",Icons.Outlined.FileDownload) {
+                    runTask { open.launch(arrayOf("*/*")) }
                 }
+                Entry("与电脑同步","配对后选择同步范围",Icons.Outlined.Devices) { model.go(Screen.Link) }
             }
-            Entry("清空诊断记录","不影响观看历史和进度",Icons.Outlined.DeleteOutline) { clear = "report" }
+            Text("备份限流光影院 Android 使用。排除账号、密钥、目录代码和本机文件。恢复观看记录时，需有对应站点。",style = typography.bodySmall,color = palette.onSurfaceVariant)
         }
-        if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
+        if ("report" in groups) section("report") {
+            Section("播放诊断")
+            Panel {
+                Entry("预览并导出","本次启动的设备环境与最近 12 次播放性能",Icons.Outlined.MonitorHeart) {
+                    runTask {
+                        reset()
+                        report = withContext(Dispatchers.IO) { deviceReport(context,model.catalog).toString(2) }
+                        mode = Transfer.Diagnostics
+                    }
+                }
+                Entry("清空诊断记录","不影响观看历史和进度",Icons.Outlined.DeleteOutline) { clear = "report" }
+            }
+        }
+        if ("reset" in groups) section("reset") {
+            Section("恢复默认")
+            Panel {
+                Entry("恢复默认设置","重置播放、画质、界面、网络与搜索偏好，保留账号、仓库、历史、收藏与离线下载",
+                    Icons.Outlined.RestartAlt) { resetDefaults = true }
+            }
+        }
+        if (busy) section("progress") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
     }
     if (clear.isNotEmpty()) {
         val title = when (clear) {

@@ -165,7 +165,7 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
                             Entry(site.name,when {
                                 used -> "使用中"
                                 !model.catalog.authorized(site) -> if (site.requiresDirectory) "确认启用" else "没有可读目录"
-                                site.searchable -> "可搜索"
+                                site.offersSearch -> "可搜索"
                                 else -> "仅浏览"
                             },if(used) Icons.Outlined.CheckCircle else Icons.Outlined.Movie) {
                                 if (model.catalog.find(site.hash) === site) model.chooseSite(site)

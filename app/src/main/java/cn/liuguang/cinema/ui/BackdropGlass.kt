@@ -7,6 +7,7 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.*
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.*
+import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
 import androidx.compose.ui.graphics.layer.*
 import androidx.compose.ui.layout.*
@@ -21,7 +22,6 @@ import androidx.compose.ui.unit.*
  */
 internal class PageLayer(val layer: GraphicsLayer,val density: Density) {
     var origin by mutableStateOf(Offset.Zero)
-    var paused by mutableStateOf(false)
     var recorded by mutableStateOf(false)
 }
 
@@ -37,7 +37,7 @@ internal class PageLayer(val layer: GraphicsLayer,val density: Density) {
 
 internal fun Modifier.pageLayer(page: PageLayer?) = if (page == null) this else
     onGloballyPositioned { page.origin = it.positionInRoot() }.drawWithContent {
-        if (page.paused || size.isEmpty() || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) drawContent()
+        if (size.isEmpty() || !drawContext.canvas.nativeCanvas.isHardwareAccelerated) drawContent()
         else {
             val bounds = IntSize(size.width.toInt(),size.height.toInt())
             val direction = layoutDirection
@@ -47,16 +47,40 @@ internal fun Modifier.pageLayer(page: PageLayer?) = if (page == null) this else
         }
     }
 
-@Composable internal fun BoxScope.GlassSample(page: PageLayer) {
+@Composable internal fun BoxScope.GlassSample(page: PageLayer, blur: Dp = 13.dp) {
     var origin by remember { mutableStateOf(Offset.Zero) }
-    val radius = with(LocalDensity.current) { 13.dp.toPx() }
-    val soften = remember(radius) { BlurEffect(radius,radius,TileMode.Clamp) }
-    Box(Modifier.matchParentSize().clip(glassPill).onGloballyPositioned { origin = it.positionInRoot() }
-        .graphicsLayer { renderEffect = soften; clip = true }
-        .drawBehind {
+    // Blur only the low-frequency background. Clip the pill and draw its
+    // bevel, selection lens, icons and type later, at native pixel density.
+    val radius = with(LocalDensity.current) { blur.toPx() }
+    val factor = when {
+        radius >= 32f -> 4
+        radius >= 16f -> 2
+        else -> 1
+    }
+    val soften = remember(radius,factor) { BlurEffect(radius/factor,radius/factor,TileMode.Clamp) }
+    Box(Modifier.matchParentSize().clip(glassPill).onGloballyPositioned { origin = it.positionInRoot() }) {
+        Box(Modifier.matchParentSize().layout { measurable, constraints ->
+            val width = constraints.maxWidth
+            val height = constraints.maxHeight
+            val w = ((width+factor-1)/factor).coerceAtLeast(1)
+            val h = ((height+factor-1)/factor).coerceAtLeast(1)
+            val tile = measurable.measure(Constraints.fixed(w,h))
+            layout(width,height) {
+                tile.placeWithLayer(0,0) {
+                    transformOrigin = TransformOrigin(0f,0f)
+                    scaleX = factor.toFloat()
+                    scaleY = factor.toFloat()
+                    renderEffect = soften
+                    clip = true
+                }
+            }
+        }.drawBehind {
             if (drawContext.canvas.nativeCanvas.isHardwareAccelerated && page.recorded) {
                 val offset = page.origin - origin
-                translate(offset.x,offset.y) { drawLayer(page.layer) }
+                scale(1f/factor,pivot=Offset.Zero) {
+                    translate(offset.x,offset.y) { drawLayer(page.layer) }
+                }
             }
         })
+    }
 }

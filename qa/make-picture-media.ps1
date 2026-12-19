@@ -1,16 +1,22 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$FFmpeg,[string]$OutputDirectory="$PSScriptRoot/../qa-private/picture",
-    [switch]$AlternateCodecs,[switch]$Calibration)
+param([Parameter(Mandatory)][string]$FFmpeg,[string]$OutputDirectory="$PSScriptRoot/../qa-private/fixtures/picture",
+    [switch]$AlternateCodecs,[switch]$Calibration,[switch]$Force)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/FixtureCache.ps1"
 $encoder=(Get-Item -LiteralPath $FFmpeg).FullName
+$signature = Get-FixtureInputs $PSCommandPath $encoder
 $dir=(New-Item -ItemType Directory -Path $OutputDirectory -Force).FullName
 
 # Generate only synthetic charts, no third-party media. PQ/HLG transfer conversion uses
 # zscale on a known Rec.709 test signal. Do not label either chart as Dolby Vision.
 function New-PictureSample([string]$Name,[string]$InputPattern,[int]$Seconds,[string[]]$Options) {
     $output = Join-Path $dir "$Name.mp4"
-    & $encoder -hide_banner -loglevel error -nostdin -y -f lavfi -i $InputPattern -t $Seconds -an @Options -movflags '+faststart' $output
-    if ($LASTEXITCODE) { throw "Picture sample failed for $Name" }
+    $parameters = Get-FixtureDigest (@($signature,$Name,$InputPattern,"$Seconds") + $Options)
+    Invoke-CachedFixture -Directory $dir -Key $Name -Fingerprint $parameters -Force:$Force `
+        -RequiredFiles "$Name.mp4" -Generate {
+        & $encoder -hide_banner -loglevel error -nostdin -y -f lavfi -i $InputPattern -t $Seconds -an @Options -movflags '+faststart' $output
+        if ($LASTEXITCODE) { throw "Picture sample failed for $Name" }
+    }
     Get-Item -LiteralPath $output | Select-Object Name,Length
 }
 $base='testsrc2=size=1280x720:rate=24'

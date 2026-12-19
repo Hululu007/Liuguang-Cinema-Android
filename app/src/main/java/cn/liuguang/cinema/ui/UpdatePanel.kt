@@ -38,6 +38,7 @@ private fun amount(bytes: Long) = when {
     val offer = state.offer
     val note = state.progress
     val active = state.stage
+    val guide = rememberPermissionGuide(active)
     fun allowed() = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
     var canInstall by remember(active) { mutableStateOf(active==UpdateStage.Ready && allowed()) }
     val grant = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
@@ -84,9 +85,11 @@ private fun amount(bytes: Long) = when {
                 Action(if (canInstall) "安装更新" else "允许此来源",Icons.Outlined.SystemUpdate,true) {
                     if (!allowed()) {
                         canInstall=false
-                        runCatching { grant.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
-                            ("package:"+context.packageName).toUri())) }
-                            .onFailure { model.alert("请在系统设置中允许此安装来源，或使用发布页") }
+                        guide.explain(PermissionUse.Install, settings = true) {
+                            runCatching { grant.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                                ("package:"+context.packageName).toUri())) }
+                                .onFailure { model.alert("请在系统设置中允许此安装来源，或使用发布页") }
+                        }
                     } else scope.launch {
                         val apk=updates.verifiedFile() ?: return@launch
                         if (model.screen==Screen.About && isActive)

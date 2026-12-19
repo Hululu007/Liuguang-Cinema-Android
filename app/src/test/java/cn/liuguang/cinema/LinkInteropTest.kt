@@ -43,6 +43,63 @@ class LinkInteropTest {
         assertEquals(listOf(LinkPath.RADIO), bound.peer.routes())
     }
 
+    @Test fun boundedSyncBatchesVisitEveryRepositoryAndRecord() {
+        val site = "a".repeat(64)
+        val rows = (1..80).map { SyncRow(REPOS,"https://example.org/box$it.json",1,title="订阅$it") } +
+            (1..300).map { SyncRow(HISTORY,"work:$it=part+1",1,site,"作品$it") } +
+            (1..700).map { SyncRow(FAVORITES,"favorite_$it",1,site,"收藏$it") }
+        assertTrue(rows.all { it.valid(ALL,2) })
+        var cursor = ""
+        val visited = mutableSetOf<String>()
+        repeat(3) {
+            val page = batchRows(rows.reversed(),cursor)
+            val batch = page.rows
+            assertEquals(minOf(MAX_ROWS, rows.size - visited.size), batch.size)
+            assertTrue(batch.none { it.identity in visited })
+            assertTrue(batch.size <= MAX_ROWS)
+            val frame = org.json.JSONObject().put("rows",org.json.JSONArray(batch.map { it.json() }))
+            assertTrue(frame.toString().toByteArray().size < LinkFrames.MAX)
+            visited += batch.map { it.identity }
+            assertEquals(rows.size - visited.size, page.remaining)
+            cursor = page.nextCursor
+        }
+        assertEquals(rows.map { it.identity }.toSet(),visited)
+        assertEquals("",cursor)
+        assertEquals(SyncPage(emptyList(),0), batchRows(rows,"f".repeat(64)))
+        val original = rows.first()
+        assertEquals(listOf(original.copy(at=2)),batchRows(listOf(original.copy(at=2),original),"").rows)
+        val failed = rotateRows(rows.filter { it.scope == REPOS },"",3)
+        val next = rotateRows(rows.filter { it.scope == REPOS },failed.last().identity,3)
+        assertTrue(next.none { it in failed })
+        val large = rows.filter { it.scope == HISTORY }.mapIndexed { i, row ->
+            row.copy(id="字".repeat(508)+i,title="片".repeat(160))
+        }
+        val first = batchRows(large,"")
+        assertTrue(first.rows.size in 1 until large.size)
+        assertTrue(first.rows.sumOf { it.json().toString().toByteArray().size + 1 } <= 512 * 1024)
+        val tail = batchRows(large, first.nextCursor)
+        assertEquals(first.remaining, tail.rows.size + tail.remaining)
+        assertTrue(tail.rows.none { it in first.rows })
+        for (id in listOf("https://example.org/work","file:///private","../private","token=secret","."))
+            assertFalse(SyncRow(HISTORY,id,1,site,"作品").valid(ALL,2))
+    }
+
+    @Test fun blockingBluetoothTimeoutAndCancellationCloseBeforeJoining() = runBlocking {
+        val blocked = java.util.concurrent.CountDownLatch(1)
+        val started = java.util.concurrent.CountDownLatch(1)
+        val job = launch {
+            BluetoothRoute.connectBlocking({ started.countDown(); blocked.await() },{ blocked.countDown() },5_000)
+        }
+        withContext(Dispatchers.IO) { assertTrue(started.await(2,java.util.concurrent.TimeUnit.SECONDS)) }
+        withTimeout(2_000) { job.cancelAndJoin() }
+        assertEquals(0L,blocked.count)
+        val timed = java.util.concurrent.CountDownLatch(1)
+        try {
+            BluetoothRoute.connectBlocking({ timed.await() },{ timed.countDown() },100)
+            fail("A stalled native connect must time out")
+        } catch (_: java.io.IOException) { assertEquals(0L,timed.count) }
+    }
+
     @Test fun multiChannelPeerPreservesSwitchableRoutesAndRouteChoices() {
         val pin = "b".repeat(64)
         val key = "c".repeat(64)

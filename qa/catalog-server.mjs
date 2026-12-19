@@ -4,7 +4,7 @@ import {readFileSync,existsSync} from 'node:fs'
 import {setTimeout as delay} from 'node:timers/promises'
 
 const url = "http://10.0.2.2:41792"
-const counts = {search:0,detail:0,play:0,wrong:0,repository:0,browse:0}
+const counts = {search:0,detail:0,play:0,broken:0,wrong:0,repository:0,browse:0}
 const names = ["海的尽头是灯塔","最后一场放映","黎明渡口","城市之光","星际环游","林间漫步","蓝色夏日","飞越山脊",
     "月光列车","风吹过山谷的每一天 · 从南到北的旅程","你好，深蓝","天空与岛屿"]
 const art = ["theatre.webp","projector.webp","coast.svg","metro.svg","orbit.svg","grove.svg","lagoon.svg","ridge.svg"]
@@ -40,10 +40,23 @@ async function serve(req,res) {
     if (pathname==="/slow-box.json") { await delay(1250); return send(JSON.stringify(config)) }
     if (pathname==="/box.json") { counts.repository++; return send(JSON.stringify(config)) }
     if (pathname==="/counts") return send(JSON.stringify(counts))
+    if (pathname==="/media/404.mp4" || pathname==="/media/403.mp4") {
+        counts.broken++
+        return send("test media unavailable","text/plain",pathname.includes("404") ? 404 : 403)
+    }
     if (pathname==="/type4") {
         if (p.get("extend")!=="站点 4 + /" || p.get("seed")!=="value") return send("bad extension","text/plain",400)
         if (p.has("play")) {
             const episode = p.get("play")
+            if (episode==="never-request-this") counts.wrong++
+            if (p.get("flag")==="首选" && (episode==="bad404" || episode==="bad403")) {
+                counts.play++
+                return send(JSON.stringify({parse:0,url:url+"/media/"+episode.slice(3)+".mp4",header:{"X-First-Only":"unused"}}))
+            }
+            if (p.get("flag")==="空地址" && episode==="missing2") {
+                counts.play++
+                return send(JSON.stringify({parse:0,url:"",header:{"X-Empty":"unused"}}))
+            }
             if (p.get("flag")!=="剧场" || !["ep_1 +& /","ep_2 +& /"].includes(episode)) return send("bad parameters","text/plain",400)
             counts.play++
             if (episode.startsWith("ep_1")) await delay(380)
@@ -98,6 +111,29 @@ async function serve(req,res) {
     const site=Number(pathname.at(-1)), pg=Number(p.get("pg")||1)
     if (site===2) await delay(3500)
     if (site===4) return send("","text/plain",503)
+    const folder=(id,name)=>({vod_id:"folder-"+id,vod_name:name,vod_tag:"folder"})
+    if (site===1 && p.get("wd")==="目录指令测试") {
+        counts.search++
+        return send(JSON.stringify({page:1,pagecount:1,list:[
+            {vod_id:"0",vod_name:"显示提示",action:{type:"msg",msg:"来自模拟站点的提示"}},
+            {vod_id:"0",vod_name:"受限操作",action:url+"/forbidden"},
+            {vod_id:"folder-a",vod_name:"同名条目",cate:{land:true}},
+            {vod_id:"folder-a",vod_name:"同名条目"}
+        ]}))
+    }
+    if (site===1 && p.get("wd")==="目录测试") {
+        counts.search++
+        return send(JSON.stringify({page:1,pagecount:1,list:[folder("a","目录测试")]}))
+    }
+    const branch=p.get("t")
+    if (site===1 && branch?.startsWith("folder-")) {
+        counts.browse++
+        if (branch==="folder-slow") await delay(1350)
+        const list=branch==="folder-a"?[folder("b","子目录"),folder("slow","延时目录")]:
+            branch==="folder-b"?(pg===1?[film(2,site,p)]:[film(2,site,p),film(3,site,p)]):
+            [folder("a","返回父目录")]
+        return send(JSON.stringify({page:pg,pagecount:branch==="folder-b"?2:1,list}))
+    }
     const ids=p.has("ids")?[Number(p.get("ids"))]:Array.from({length:12},(_,i)=>1+i+12*(pg-1))
     if (!p.has("wd") && !p.has("ids")) counts.browse++
     if (p.has("wd")) counts.search++

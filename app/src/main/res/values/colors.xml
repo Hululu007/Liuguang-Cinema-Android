@@ -6,7 +6,6 @@
     <color name="widget_text_primary">#FF0B1220</color>
     <color name="widget_text_secondary">#FF5B6578</color>
     <color name="widget_accent">#FF2563EB</color>
-    <color name="widget_accent_soft">#1A2563EB</color>
     <color name="widget_pill">#0F2563EB</color>
     <color name="widget_progress_track">#1F0B1220</color>
     <color name="widget_progress_active">#FF2563EB</color>

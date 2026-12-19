@@ -10,11 +10,12 @@ internal class LocalHttpRequest private constructor(
     val length: String?
 ) {
     companion object {
-        fun read(input: InputStream): LocalHttpRequest? {
+        fun read(input: InputStream, requestLineLimit: Int = 8192,
+                 headers: MutableMap<String,String>? = null): LocalHttpRequest? {
             var remaining = 32 * 1024
-            fun line(): String? {
+            fun line(limit: Int = 8192): String? {
                 val text = StringBuilder()
-                while (remaining-- > 0 && text.length <= 8192) {
+                while (remaining-- > 0 && text.length <= limit) {
                     when (val next = input.read()) {
                         -1 -> return null
                         10 -> return text.toString()
@@ -25,7 +26,7 @@ internal class LocalHttpRequest private constructor(
                 }
                 return null
             }
-            val request = line()?.split(' ',limit=3) ?: return null
+            val request = line(requestLineLimit)?.split(' ',limit=3) ?: return null
             if (request.size != 3 || !request[1].startsWith('/') ||
                 request[2] != "HTTP/1.1" && request[2] != "HTTP/1.0") return null
             var range: String? = null
@@ -37,7 +38,9 @@ internal class LocalHttpRequest private constructor(
                 if (colon <= 0) return null
                 val name = header.substring(0,colon)
                 if (name.any { it.isWhitespace() }) return null
-                when (name.lowercase()) {
+                val lower = name.lowercase()
+                if (headers != null) headers[lower] = header.substring(colon+1).trim()
+                when (lower) {
                     "transfer-encoding" -> return null
                     "content-length" -> {
                         if (length != null) return null

@@ -18,6 +18,8 @@ import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.TextRange
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -27,19 +29,24 @@ import cn.liuguang.cinema.catalog.requiresDirectory
 import org.json.JSONArray
 
 @Composable internal fun QuickSearch(value: String, hint: String, modifier: Modifier = Modifier,
-                                    search: (() -> Unit)? = null, change: (String) -> Unit) {
+                                    search: (() -> Unit)? = null, composing: (Boolean) -> Unit = {},
+                                    focusChange: (Boolean) -> Unit = {}, confirmComposition: Boolean = false,
+                                    change: (String) -> Unit) {
     val day = LocalDaylight.current
     var focused by remember { mutableStateOf(false) }
+    var editing by remember { mutableStateOf(TextFieldValue(value,TextRange(value.length))) }
+    val field = if (editing.text == value) editing else TextFieldValue(value,TextRange(value.length))
+    SideEffect { if (editing != field) editing = field; composing(field.composition != null) }
     val focus = remember { FocusRequester() }
-    BasicTextField(value,{ change(it.take(128)) },
-        modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }
+    BasicTextField(field,{ editing = it; composing(it.composition != null); change(it.text.take(128)) },
+        modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused; focusChange(focused) }
             .semantics { contentDescription = hint }.heightIn(min = 48.dp)
             .clip(glassPill).glass(glassPill,Optic.Control,palette.surfaceVariant.copy(.6f))
             .then(if (focused) Modifier.border(1.dp,day.link.copy(.58f),glassPill) else Modifier),
         textStyle = typography.bodyLarge.copy(color = palette.onSurface),singleLine = true,
         cursorBrush = SolidColor(day.link),
         keyboardOptions = KeyboardOptions(imeAction = if (search == null) ImeAction.Done else ImeAction.Search, autoCorrectEnabled = false),
-        keyboardActions = KeyboardActions(onSearch = { search?.invoke() }),
+        keyboardActions = KeyboardActions(onSearch = { if (confirmComposition || field.composition == null) search?.invoke() }),
         decorationBox = { field ->
             Row(Modifier.padding(start = 14.dp),verticalAlignment = Alignment.CenterVertically) {
                 Icon(Icons.Outlined.Search,null,Modifier.size(21.dp),tint = if (focused) day.link else palette.onSurfaceVariant)
@@ -109,9 +116,10 @@ import org.json.JSONArray
                         Text(site.name,style = typography.titleMedium,fontWeight = FontWeight.SemiBold,color = tint,
                             maxLines = 2,overflow = TextOverflow.Ellipsis)
                         val info = when {
-                            !model.catalog.authorized(site) -> if (site.requiresDirectory) "点按启用" else "没有可读目录"
+                            !model.catalog.authorized(site) && LocalDirectoryPolicy.needsAuto(site) -> "打开时自动启用"
+                            !model.catalog.authorized(site) -> if (site.requiresDirectory) "确认后启用" else "没有可读目录"
                             active -> "使用中"
-                            !site.searchable -> "仅浏览"
+                            !site.offersSearch -> "仅浏览"
                             site.hash in recent -> "最近使用"
                             else -> "可搜索"
                         }

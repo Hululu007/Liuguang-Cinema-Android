@@ -29,12 +29,13 @@ import coil3.compose.SubcomposeAsyncImage
     Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom=20.dp),
         verticalArrangement=Arrangement.spacedBy(18.dp)) {
         Box(Modifier.fillMaxWidth().heightIn(min = if(tall) 328.dp else 225.dp).clip(largeRadius).background(ink)) {
-            Backdrop("television",Modifier.matchParentSize(),Alignment.CenterEnd)
+            val backdrop = rememberPageLayer(true)
+            Backdrop("television",Modifier.matchParentSize().pageLayer(backdrop),Alignment.CenterEnd)
             Box(Modifier.matchParentSize().background(Brush.horizontalGradient(
                 0f to ink.copy(.94f),.46f to ink.copy(.69f),.94f to Color.Transparent)))
             Column(Modifier.align(Alignment.CenterStart).padding(if(tall) 32.dp else 22.dp),
                 verticalArrangement=Arrangement.spacedBy(13.dp)) {
-                BroadcastDate(now)
+                BroadcastDate(now,backdrop)
                 Text("把喜欢的频道带到这里",color=pearl,style=typography.headlineLarge,maxLines=2)
                 Text("M3U  ·  TXT  ·  XMLTV",color=pearl.copy(.84f),style=typography.bodyLarge)
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -73,9 +74,12 @@ import coil3.compose.SubcomposeAsyncImage
                 Text(number.toString().padStart(2,'0'),style=typography.titleSmall,color=accent,
                     fontFamily=LocalFonts.current.family("time"),maxLines=1)
             }
-            if (channel.logo.web()) SubcomposeAsyncImage(artworkModel(channel.logo,channel.fromPeer),null,Modifier.size(39.dp),
-                contentScale = ContentScale.Fit,error={ Box(contentAlignment=Alignment.Center) { badge() } })
-            else badge()
+            Box(Modifier.size(44.dp).stationGlass(channel.logo.web(),accent),contentAlignment=Alignment.Center) {
+                if (channel.logo.web()) SubcomposeAsyncImage(artworkModel(channel.logo,channel.fromPeer),null,
+                    Modifier.fillMaxSize().padding(4.dp),contentScale=ContentScale.Fit,
+                    error={ Box(Modifier.fillMaxSize().background(palette.surface,radius),contentAlignment=Alignment.Center) { badge() } })
+                else badge()
+            }
             Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                 Text(channel.name,style=typography.titleMedium,fontWeight=FontWeight.Bold,
                     maxLines=1,overflow=TextOverflow.Ellipsis)
@@ -85,7 +89,7 @@ import coil3.compose.SubcomposeAsyncImage
                     else -> show.start.broadcastTime()+"  "+show.title
                 }
                 Text(caption,style=typography.bodySmall,color=palette.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
-                if (current && show != null) {
+                if (current) {
                     val progress = ((now-show.start).toFloat()/(show.end-show.start).coerceAtLeast(1)).coerceIn(0f,1f)
                     Box(Modifier.fillMaxWidth().height(3.dp).background(palette.outlineVariant,CircleShape)) {
                         Box(Modifier.fillMaxWidth(progress).fillMaxHeight().background(sky.indicator,CircleShape))

@@ -59,7 +59,12 @@ private val shading = Brush.verticalGradient(
 )
 internal val ratios = listOf("适应" to AspectRatioFrameLayout.RESIZE_MODE_FIT, "裁切" to AspectRatioFrameLayout.RESIZE_MODE_ZOOM,
     "拉伸" to AspectRatioFrameLayout.RESIZE_MODE_FILL, "按宽度" to AspectRatioFrameLayout.RESIZE_MODE_FIXED_WIDTH)
-internal enum class Drawer(val title: String) { Queue("播放队列"), More("更多播放选项"), Episodes("选集与线路"), Speed("播放速度"), Text("字幕与弹幕"), Match("匹配在线弹幕"), Info("媒体信息"), Tracks("清晰度与音轨"), Schedule("定时与循环"), Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源"), External("选择外部播放器") }
+internal enum class Drawer(val title: String) {
+    Queue("播放队列"), More("更多播放选项"), Video("画面与解码"), Tools("播放工具"),
+    Episodes("选集与线路"), Speed("播放速度"), Text("字幕与弹幕"), Match("匹配在线弹幕"),
+    Info("媒体信息"), Tracks("清晰度与音轨"), Cast("投屏"), Schedule("定时与循环"),
+    Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源"), External("选择外部播放器")
+}
 
 @Composable fun PlayerScreen(model: CinemaModel, activity: MainActivity) {
     val service by PlaybackService.instance.collectAsState()
@@ -111,7 +116,8 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     var change by mutableIntStateOf(0)
     var locked by mutableStateOf(false)
     private var trail by mutableStateOf(emptyList<Drawer>())
-    val fromMore get() = trail.lastOrNull() == Drawer.More
+    val drawerDepth get() = trail.size
+    val parentDrawer get() = trail.lastOrNull()
     private var menu by mutableStateOf<Drawer?>(null)
     var menuReturn: Drawer? = null
     var drawer: Drawer?
@@ -124,7 +130,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
             trail = when {
                 value == null || previous == null -> emptyList()
                 value in trail -> trail.takeWhile { it != value }.also { menuReturn = previous }
-                previous == Drawer.More || value == Drawer.Match -> trail + previous
+                previous == Drawer.More || previous == Drawer.Tools || value == Drawer.Match -> trail + previous
                 else -> trail
             }
             menu = value
@@ -229,7 +235,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         touch()
     }
     fun seek(to: Long) {
-        if (duration > 0 && player.isCurrentMediaItemSeekable) {
+        if (!engine.rollingWindow && duration > 0 && player.isCurrentMediaItemSeekable) {
             pos = to.coerceIn(0, duration)
             player.seekTo(pos)
         }
@@ -310,6 +316,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     val actionFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val pip = activity.inPip
+    VideoFramePreference(activity,engine,!pip && !item.audio)
     val liveText by engine.captions.text.collectAsState()
     LaunchedEffect(item.broadcastSource, item.film.id) {
         if (item.live && item.broadcastSource.isNotBlank() && !model.store.flag("private"))
@@ -399,7 +406,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
         state.touch()
         while (isActive) {
             state.pos = player.currentPosition.coerceAtLeast(0)
-            state.duration = player.duration.coerceAtLeast(0)
+            state.duration = if (engine.rollingWindow) 0L else player.duration.coerceAtLeast(0)
             state.buffered = player.bufferedPosition.coerceAtLeast(0)
             if (!item.audio && !pip) state.pictureHeight = player.videoSize.height
             delay(if (!pip && (state.controls || state.subtitle.isNotEmpty() || item.audio)) 160L else 800L)
@@ -475,8 +482,9 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
             state.digits = ""
         }
     }
-    LaunchedEffect(state.change, state.drawer, state.preview, pointer, engine.playing, state.controls) {
-        if (state.controls && state.drawer == null && state.preview == null && engine.playing && !pointer) {
+    val previewing by remember(state) { derivedStateOf { state.preview != null } }
+    LaunchedEffect(state.change, state.drawer, previewing, pointer, engine.playing, state.controls) {
+        if (state.controls && state.drawer == null && !previewing && engine.playing && !pointer) {
             delay(3000)
             state.controls = false
         }
@@ -491,7 +499,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
     }
     val shortcuts = Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
         state.handleKey(it,item,layout.tv,focused,actionFocus)
-    }.tvConfirm(layout.tv && focused && !locked && state.drawer == null && state.preview == null && state.digits.isEmpty(),
+    }.tvConfirm(layout.tv && focused && !locked && state.drawer == null && !previewing && state.digits.isEmpty(),
         item, state::toggle) { state.quickOptions() }.focusable()
     val input = Modifier.movieGestures(state,activity,item)
     val hinge = LocalFold.current?.takeIf { !pip && !layout.tv }
@@ -572,8 +580,7 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                         .padding(horizontal = if (compact) 9.dp else 20.dp)
                         .padding(bottom = when { pip -> 4.dp; compact -> if (state.controls) 48.dp else 10.dp; state.controls && layout.tv && layout.rail -> if(layout.height>=510.dp) 220.dp else 171.dp; state.controls -> 121.dp; else -> 22.dp })) {
                         Text(text, Modifier.background(Color.Black.copy(.7f), controlRadius).padding(6.dp), color = Color.White, fontFamily = fonts.family("subtitle"),
-                            fontSize = when { pip -> 11.sp; compact -> (model.store.string("subSize").toIntOrNull() ?: 19).coerceIn(12,19).sp
-                                else -> (model.store.string("subSize").toIntOrNull() ?: 19).sp }, textAlign = TextAlign.Center)
+                            fontSize = cn.liuguang.cinema.data.TextSizes.subtitle(model.store.string("subSize"),compact,pip).sp, textAlign = TextAlign.Center)
                     }
                 }
                 // A tiny seek or rendition switch shouldn't flash an indeterminate
@@ -607,10 +614,10 @@ internal enum class Drawer(val title: String) { Queue("播放队列"), More("更
                             enter = when {
                                 layout.reduce -> EnterTransition.None
                                 layout.tv -> fadeIn(tween(110))
-                                else -> fadeIn(tween(158)) + slideInVertically(tween(225,easing=glide)) { it/38 }
+                                else -> fadeIn(tween(98,easing=panelEase)) + slideInVertically(tween(170,easing=panelEase)) { it/45 }
                             },
                             exit = if (layout.reduce || layout.tv && state.drawer!=null) ExitTransition.None
-                                else fadeOut(tween(118))) {
+                                else fadeOut(tween(98))) {
                             Box(Modifier.fillMaxSize().background(if(layout.tv && layout.rail) tvShade else shading).then(if(compact) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.systemGestures)))
                                 .padding(horizontal = if (layout.tv && layout.rail) layout.safeTv else if (layout.small) 6.dp else 10.dp, vertical = if (layout.tv && layout.rail) layout.safeTv * .5f else 6.dp)) {
                                 if (locked) {

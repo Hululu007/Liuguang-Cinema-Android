@@ -20,7 +20,9 @@ import androidx.compose.ui.graphics.drawscope.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.semantics.*
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.platform.testTag
+import kotlin.math.roundToInt
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
@@ -28,24 +30,34 @@ import cn.liuguang.cinema.*
 import coil3.compose.AsyncImage
 import cn.liuguang.cinema.player.PlaybackService
 
-// Active page only. Exiting compositions must never override the new page's status icons.
-internal val LocalHeaderSurface = compositionLocalOf<MutableState<Boolean>?> { null }
+// Route selection can precede the first drawn frame. Keep each visible surface's
+// icon preference and give the system bar to the page actually under the clock.
+internal class HeaderSurface {
+    var top by mutableStateOf<Screen?>(null)
+    val canvas = mutableStateMapOf<Screen,Boolean>()
+}
+internal val LocalHeaderSurface = staticCompositionLocalOf<HeaderSurface?> { null }
 @Composable internal fun FollowHeader(model: CinemaModel, page: Screen, onCanvas: Boolean) {
-    val target = LocalHeaderSurface.current ?: return
-    SideEffect { if (model.screen == page) target.value = onCanvas }
+    val owner = LocalHeaderSurface.current ?: return
+    DisposableEffect(owner,model,page,onCanvas) {
+        owner.canvas[page] = onCanvas
+        onDispose { if (owner.canvas[page] == onCanvas) owner.canvas.remove(page) }
+    }
 }
 
 internal val phoneBottom: WindowInsets
     @Composable get() = WindowInsets.navigationBars.union(WindowInsets.displayCutout)
         .union(WindowInsets.mandatorySystemGestures).only(WindowInsetsSides.Bottom)
 
+internal val LocalDockHeight = compositionLocalOf<State<Dp>?> { null }
+
 internal val phoneDockClearance: Dp
     @Composable get() {
-        val service by PlaybackService.instance.collectAsState()
-        val layout=LocalLayout.current
-        return if(layout.rail) { if(layout.tv) 22.dp else 7.dp }
-            else phoneBottom.asPaddingValues().calculateBottomPadding() +
-                if (service?.current?.audio == true) 164.dp else 100.dp
+        val layout = LocalLayout.current
+        if (layout.rail) return if (layout.tv) 22.dp else 7.dp
+        val height = LocalDockHeight.current?.value ?: 0.dp
+        if (height > 0.dp) return height+10.dp
+        return phoneBottom.asPaddingValues().calculateBottomPadding()+100.dp
     }
 internal val ink = Color(0xff08151d)
 internal val pearl = Color(0xfffff9f2)
@@ -90,8 +102,8 @@ internal fun Screen.underStatusBar(layout: Layout) = !layout.rail && when (this)
         onCanvas -> palette.surfaceContainerHigh.copy(.72f)
         else -> sky.cinemaFill.copy(if (LocalCinema.current) .64f else .48f)
     }
-    Box(Modifier.size(48.dp).focusRing(CircleShape,optic).clip(CircleShape)
-        .clickable(role = Role.Button,onClick = action),contentAlignment = Alignment.Center) {
+    Box(Modifier.size(48.dp).focusRing(CircleShape,optic,stationary=true).clip(CircleShape)
+        .menuAction(action),contentAlignment = Alignment.Center) {
         Box(Modifier.size(40.dp).glass(CircleShape,optic,fill),
             contentAlignment = Alignment.Center) {
             Icon(icon,label,Modifier.size(21.dp),tint = if (selected) sky.onChoice else if (onCanvas) palette.onSurface else pearl)
@@ -103,8 +115,8 @@ internal fun Screen.underStatusBar(layout: Layout) = !layout.rail && when (this)
                                      active: Boolean = true, action: () -> Unit) {
     val daylight = LocalDaylight.current
     val fill = if (active) daylight.action else Color(0x8110222d)
-    Row(modifier.heightIn(min = 48.dp).focusRing(glassPill,Optic.Cinema).clip(glassPill)
-        .glass(glassPill,Optic.Cinema,fill).clickable(role = Role.Button,onClick = action)
+    Row(modifier.heightIn(min = 48.dp).focusRing(glassPill,Optic.Cinema,stationary=true).clip(glassPill)
+        .glass(glassPill,Optic.Cinema,fill).menuAction(action)
         .padding(horizontal = if (LocalLayout.current.small) 12.dp else 17.dp, vertical = 8.dp),
         horizontalArrangement = Arrangement.spacedBy(6.dp,Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically) {
@@ -123,15 +135,10 @@ private val destinations = listOf(
     DockTab(Screen.Mine, Icons.Outlined.PersonOutline, Icons.Filled.Person)
 )
 
-@Composable internal fun PhoneDock(model: CinemaModel, page: PageLayer?) {
+@Composable internal fun PhoneDock(model: CinemaModel, page: PageLayer?, strip: PageStrip<Screen>) {
     val layout = LocalLayout.current
     val light = LocalGlass.current.light
     val selectedTab = destinations.indexOfFirst { it.screen == model.root }.coerceAtLeast(0)
-    val progress by animateFloatAsState(
-        selectedTab.toFloat(),
-        if (layout.reduce) tween(0) else spring(dampingRatio = 0.82f, stiffness = 520f),
-        label = "当前入口"
-    )
     val inset = if (layout.small) 10.dp else if (layout.width < 360.dp) 12.dp else 18.dp
     val navigation = phoneBottom.asPaddingValues().calculateBottomPadding()
     val base = when {
@@ -145,19 +152,19 @@ private val destinations = listOf(
     val lens = if (light) Color.White else if (sunlight.summer) Color(0xff253f62) else Color(0xff3c454f)
     val active = sunlight.mark
     val service by PlaybackService.instance.collectAsState()
-    val fill = sunlight.rail.copy(alpha = if (page != null) { if (light) .89f else .88f } else .985f)
+    val fill = sunlight.rail.copy(alpha = if (page != null) { if (light) .71f else .75f } else .985f)
     val bar = if (layout.tablet && layout.rail) Modifier.widthIn(max=if(layout.width>layout.height) 658.dp else 586.dp)
         .testTag("tablet-dock") else Modifier
     Column(bar.fillMaxWidth()) {
         service?.let { engine ->
             engine.current?.takeIf { it.audio }?.let { MiniMusic(model,engine,it,inset) }
         }
-        TabGlass(model,page,light,selectedTab,progress,inset,base,bg,lens,active,fill)
+        TabGlass(model,page,light,selectedTab,strip,inset,base,bg,lens,active,fill)
     }
 }
 
 @Composable private fun TabGlass(model: CinemaModel, page: PageLayer?, light: Boolean, selectedTab: Int,
-                                  progress: Float, inset: Dp, base: Dp, bg: Color, lens: Color, active: Color, fill: Color) {
+                                  strip: PageStrip<Screen>, inset: Dp, base: Dp, bg: Color, lens: Color, active: Color, fill: Color) {
     val layout = LocalLayout.current
     val compact = layout.small || layout.height < 465.dp
     val scale = androidx.compose.ui.platform.LocalDensity.current.fontScale
@@ -165,6 +172,15 @@ private val destinations = listOf(
     val pad = layout.tablet && layout.rail
     val horizontal = pad && scale <= 1.28f && layout.width >= 490.dp * scale
     val edge = phoneBottom
+    val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
+    val enabled = model.atRoot && !model.picker
+    val progress = remember(strip) { derivedStateOf { strip.indicator(Screen.primary) } }
+    val drag = remember(strip) { DockDrag() }
+    // When jumping multiple tabs the lens passes over other icons, but
+    // their pages never appear. Only highlight a page that is visible.
+    val nearest by remember(strip) { derivedStateOf { Screen.primary.indexOf(strip.slide.foremost()) } }
+    val stretch = animateFloatAsState(if (drag.held && !layout.reduce) 1f else 0f,
+        spring(dampingRatio=.63f,stiffness=810f,visibilityThreshold=.004f),label="dock-lens")
     Box(Modifier.fillMaxWidth().then(if(pad) Modifier else Modifier
         .drawWithCache {
             val bottom = (size.height - edge.getBottom(this)).coerceAtLeast(1f)
@@ -176,40 +192,53 @@ private val destinations = listOf(
         Box(Modifier.fillMaxWidth().shadow(if (light) 9.dp else 4.dp,glassPill,clip = false,
                 ambientColor = Color.Black.copy(.24f),spotColor = Color.Black.copy(.19f))
             .clip(glassPill)) {
-            if (page != null) GlassSample(page)
+            if (page != null) GlassSample(page,18.dp)
             Row(Modifier.fillMaxWidth().glass(glassPill,Optic.Rail,fill).padding(if(compact) 3.dp else 5.dp)
-                .drawBehind {
-                    val w = size.width / destinations.size
-                    val x = progress * w
-                    val box = Size(w,size.height)
-                    val corner = CornerRadius(size.height/2)
-                    drawRoundRect(Brush.verticalGradient(listOf(lens.copy(.98f),lens.copy(if (light) .66f else .48f))),
-                        Offset(x,0f),box,corner)
-                    drawRoundRect(Brush.verticalGradient(listOf(Color.White.copy(if (light) 1f else .23f),active.copy(.09f))),
-                        Offset(x,0f),box,corner,style = Stroke(1.dp.toPx()))
+                .then(drag.handle(model,strip,rtl,enabled))
+                .drawWithCache {
+                    val width = size.width / destinations.size
+                    val glass = Brush.verticalGradient(listOf(lens.copy(.96f),lens.copy(if (light) .62f else .51f)))
+                    val border = Brush.verticalGradient(listOf(Color.White.copy(if (light) .95f else .26f),active.copy(.11f)))
+                    val line = Stroke(.8.dp.toPx().coerceAtLeast(1f))
+                    onDrawBehind {
+                        val at = progress.value.coerceIn(0f,destinations.lastIndex.toFloat())
+                        val amount = stretch.value
+                        val pull = if (layout.reduce) 0f else drag.pull * (if (drag.held) 1f else amount)
+                        val x = (if (rtl) destinations.lastIndex-at else at) * width
+                        val extra = width * (.044f*amount+kotlin.math.abs(pull)*.45f)
+                        val y = size.height*.025f*amount
+                        val offset = Offset(x-extra+pull*width,y)
+                        val bounds = Size(width+2*extra,size.height-2*y)
+                        val corner = CornerRadius(bounds.height/2)
+                        drawRoundRect(glass,offset,bounds,corner)
+                        drawRoundRect(border,offset,bounds,corner,style=line)
+                    }
                 },verticalAlignment = Alignment.CenterVertically) {
                 destinations.forEachIndexed { index,tab ->
-                    val activeTab = selectedTab == index
+                    val activeTab = (if (layout.reduce) selectedTab else nearest) == index
                     val label = if (tab.screen == Screen.Channel && (horizontal && (layout.width < 637.dp || scale > 1.10f) ||
                         !horizontal && layout.width < 365.dp * scale)) "频道" else tab.screen.title
                     val color = if (activeTab) active else palette.onSurface.copy(.87f)
-                    val size by animateFloatAsState(
-                        if (activeTab) 1.07f else 1f,
-                        if (layout.reduce) tween(0) else spring(dampingRatio = 0.78f, stiffness = 620f),
-                        label = "当前标记"
-                    )
                     val cell = Modifier.weight(1f).heightIn(min = if(compact) 48.dp else 54.dp).focusRing(glassPill,Optic.Rail).clip(glassPill)
                         .testTag("nav-${tab.screen.name}").semantics {
-                            selected = activeTab
+                            selected = selectedTab == index
                             if (iconsOnly || label != tab.screen.title) contentDescription = tab.screen.title
-                        }.clickable(enabled = model.stack.size == 1, role = Role.Tab) {
-                            if (model.root == tab.screen) model.reselect++ else model.go(tab.screen)
+                        }.pressFeedback(enabled).clickable(enabled = enabled,role = Role.Tab,
+                            interactionSource = null,indication = null) {
+                            if (model.root == tab.screen) model.reselect++ else {
+                                if (!layout.reduce) strip.request(tab.screen,Screen.primary)
+                                model.go(tab.screen)
+                            }
                         }.padding(vertical = if (compact) 2.dp else 4.dp)
                     val content = @Composable {
-                        Icon(if (activeTab) tab.active else tab.idle,null,Modifier.size(22.dp).graphicsLayer { scaleX = size; scaleY = size },tint = color)
+                        Icon(if (activeTab) tab.active else tab.idle,null,Modifier.size(22.dp).graphicsLayer {
+                            val proximity = (1f-kotlin.math.abs(progress.value-index)).coerceIn(0f,1f)
+                            scaleX = 1f+.06f*proximity
+                            scaleY = scaleX
+                        },tint = color)
                         if (!iconsOnly) Text(label,Modifier.then(if(label != tab.screen.title) Modifier.clearAndSetSemantics {} else Modifier),
                             style = if(horizontal) typography.titleMedium else typography.labelSmall,color = color,
-                            fontWeight = if (activeTab) FontWeight.Bold else FontWeight.Medium, maxLines = 1)
+                            fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                     if (horizontal) Row(cell,verticalAlignment=Alignment.CenterVertically,
                         horizontalArrangement=Arrangement.spacedBy(10.dp,Alignment.CenterHorizontally)) { content() }

@@ -2,4 +2,22 @@
     <string name="downloads">离线下载</string>
     <string name="widget_continue_description">流光影院 · 继续观看：展示最近观看的影片、分集与进度，一键继续播放</string>
     <string name="widget_hub_description">流光影院 · 快捷与联动：展示电脑联动状态，并直达搜索、点播、直播与我的频道</string>
+    <string name="widget_continue_header">流光影院 · 继续观看</string>
+    <string name="widget_history_empty">还没有观看记录\n打开流光影院开始观影</string>
+    <string name="scanner_back">返回</string>
+    <string name="scanner_title">扫描二维码</string>
+    <string name="scanner_prompt">将二维码放入取景框内，自动识别</string>
+    <string name="scanner_flash">手电筒</string>
+    <string name="scanner_album">相册选图</string>
+    <string name="scanner_manual">手动输入</string>
+    <string name="widget_link_status">联动状态</string>
+    <string name="widget_hub_header">流光影院 · 快捷与联动</string>
+    <string name="widget_link_off">未连接</string>
+    <string name="widget_hub_disconnected">尚未连接电脑</string>
+    <string name="widget_search">搜索</string>
+    <string name="widget_video">点播</string>
+    <string name="widget_live">直播</string>
+    <string name="widget_my_channel">我的频道</string>
+    <string name="widget_channel">频道</string>
+    <string name="directory_waiting">等待站点响应\n%1$s</string>
 </resources>

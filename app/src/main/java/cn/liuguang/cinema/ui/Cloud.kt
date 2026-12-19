@@ -7,6 +7,9 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.ui.layout.onPlaced
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.outlined.Login
 import androidx.compose.material.icons.automirrored.outlined.Logout
+import androidx.compose.material.icons.automirrored.outlined.Sort
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
@@ -164,11 +168,16 @@ private fun CloudFileCard(
     val scope = rememberCoroutineScope()
     val revision by model.store.revision.collectAsState()
     var accounts by remember { mutableStateOf(Account.read(model.store).filter { it.type.server == server }) }
-    var selected by rememberSaveable { mutableStateOf(accounts.firstOrNull()?.id.orEmpty()) }
-    val account = accounts.find { it.id == selected }
+    val tool = model.toolProvider?.takeIf { it.server == server }
+    var selected by rememberSaveable {
+        mutableStateOf(accounts.firstOrNull { tool == null || it.type == tool }?.id.orEmpty())
+    }
+    val account = accounts.find { it.id == selected && (tool == null || it.type == tool) }
     var adding by remember { mutableStateOf<Provider?>(null) }
+    val anchor = remember(screen) { MenuNavigation { screen } }
+    var origin by remember { mutableStateOf<MenuOrigin?>(null) }
     var choose by remember { mutableStateOf(false) }
-    var returnShare by remember { mutableStateOf<String?>(null) }
+    var returnShare by remember { mutableStateOf<ShareRequest?>(null) }
     var web by remember { mutableStateOf<Account?>(null) }
     var removing by remember { mutableStateOf<Account?>(null) }
     var checking by remember { mutableStateOf<Job?>(null) }
@@ -212,6 +221,7 @@ private fun CloudFileCard(
             accounts = current
             Account.save(model.store, others + current)
         }
+        model.catalog.accountChanged()
         val first = items.firstOrNull()
         selected = first?.let { item ->
             current.firstOrNull { it.id == item.id || it.sameIdentityAs(item) }?.id
@@ -224,9 +234,23 @@ private fun CloudFileCard(
         if (saved.none { it.id == selected }) selected = saved.firstOrNull()?.id.orEmpty()
         navigate(emptyList(), emptyList())
     }
+    LaunchedEffect(tool,model.screen) {
+        if (tool == null || model.screen != screen) return@LaunchedEffect
+        model.toolProvider = null
+        // A repository shortcut must not silently load a different account on
+        // the way to an unconfigured service or reuse another provider's path.
+        val known = accounts.firstOrNull { it.type == tool }
+        selected = known?.id.orEmpty()
+        navigate(emptyList(),emptyList())
+        if (known == null) {
+            origin = null
+            adding = tool
+        }
+    }
     LaunchedEffect(model.pendingDrive,model.driveLookup) {
         if (server) return@LaunchedEffect
         model.pendingDrive?.let {
+            origin = null
             adding = it
             returnShare = model.returnShare
             model.returnShare = null
@@ -245,22 +269,26 @@ private fun CloudFileCard(
         returnShare = null
         checking?.cancel(); checking = null; adding = null; web = null; formError = ""
     }
-    fun connected(checked: Account) {
+    fun connected(checked: Account, committed: Boolean = false) {
         var updated = checked
         var existed = false
         synchronized(model.store) {
             val saved = Account.read(model.store)
-            existed = saved.any { it.sameIdentityAs(checked) }
+            existed = if (committed) accounts.any { it.sameIdentityAs(checked) } else saved.any { it.sameIdentityAs(checked) }
             val targetId = saved.firstOrNull { it.sameIdentityAs(checked) }?.id ?: checked.id
-            val merged = Account.upsert(saved, checked)
+            val merged = if (committed) saved else Account.upsert(saved, checked)
             updated = merged.firstOrNull { it.id == targetId } ?: checked
             accounts = merged.filter { it.type.server == server }
-            Account.save(model.store, merged)
+            if (!committed) {
+                Account.save(model.store,merged)
+                CloudCredentials.select(model.store,updated)
+            }
         }
+        if (!committed && !server) model.catalog.accountChanged()
         selected = updated.id
         navigate(emptyList(), emptyList())
         adding = null; web = null
-        returnShare?.let { model.shareInput = it }
+        returnShare?.let { model.viewingShare = it }
         returnShare = null
         model.alert(if (existed) "已更新 ${updated.name} 登录状态" else "已连接 ${updated.name}")
     }
@@ -285,7 +313,7 @@ private fun CloudFileCard(
             else -> model.back()
         }
     }
-    BackHandler { up() }
+    BackHandler(model.screen == screen && (web != null || term.isNotBlank() || searchOpen || pathIds.isNotEmpty())) { up() }
     LaunchedEffect(account, refresh, marker) {
         error = ""
         if (account == null) { busy = false; return@LaunchedEffect }
@@ -297,17 +325,8 @@ private fun CloudFileCard(
         } catch (ex: Exception) { if (ex is CancellationException) throw ex else error = ex.forUser() }
         finally { busy = false }
     }
-    adding?.takeUnless { it.server }?.let { provider ->
-        AuthorizationPage(model,LoginSite.of(provider),{ close() },{ web = it; adding = null }) { result ->
-            if (result is LoginStep.Drive) connected(result.account)
-        }
-        return
-    }
-    if (web != null) {
-        CloudLogin(web!!,formError,checking != null,{ val kind = web?.type; checking?.cancel(); checking=null; web=null; adding=kind; formError="" },{ verify(it) })
-        return
-    }
-
+    val auth = adding?.takeUnless { it.server }
+    val loginPage = auth ?: web?.type
     val displayed = remember(result.items, filterKind, sortKind) {
         val filtered = when (filterKind) {
             1 -> result.items.filter { !it.directory && !it.audio && it.playable() }
@@ -328,7 +347,7 @@ private fun CloudFileCard(
         Triple(videos, audios, dirs)
     }
 
-    Column(Modifier.fillMaxSize()) {
+    Column(Modifier.fillMaxSize().onPlaced { anchor.container = it }.pageInput(loginPage == null)) {
         Head(screen.title, { up() }) {
             if (account != null) {
                 Tool(if (searchOpen) Icons.Outlined.SearchOff else Icons.Outlined.Search,
@@ -350,6 +369,7 @@ private fun CloudFileCard(
                     model = model,
                     server = server,
                     choices = choices,
+                    origin = { item -> origin = anchor.bounds(item)?.let { MenuOrigin(screen,screen,it) } },
                     footer = if (server) null else ({
                         Panel {
                             Entry("手动输入凭据","阿里 Token、夸克/UC/百度 Cookie 与九七盘搜 API Key",
@@ -390,6 +410,10 @@ private fun CloudFileCard(
                                 .clickable(role = Role.Tab) {
                                     if (!active) {
                                         selected = item.id
+                                        if (!server) {
+                                            CloudCredentials.select(model.store,item)
+                                            model.catalog.accountChanged()
+                                        }
                                         filterKind = 0
                                         navigate(emptyList(), emptyList())
                                     }
@@ -539,7 +563,7 @@ private fun CloudFileCard(
                         { sortKind = (sortKind + 1) % 3 },
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                     ) {
-                        Icon(Icons.Outlined.Sort, null, Modifier.size(16.dp))
+                        Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text(listOf("默认", "名称", "大小")[sortKind], style = typography.labelMedium)
                     }
@@ -624,8 +648,27 @@ private fun CloudFileCard(
             }
         }
     }
+    // Leave the parent mounted underneath the moving login surface. The outgoing
+    // layer holds a provider name only, never a credential or WebView snapshot.
+    val reduced = LocalLayout.current.reduce
+    AnimatedVisibility(visible=loginPage != null,enter=EnterTransition.None,exit=ExitTransition.None,
+        label="网盘授权") {
+        val provider = pageContent(loginPage != null,loginPage) ?: return@AnimatedVisibility
+        val motion = if (reduced) Modifier else Modifier.pageTravel(this,ShellMotion.Forward,1,origin,screen,screen)
+        Box(Modifier.fillMaxSize().then(motion).background(LocalCanvas.current).pageInput(loginPage != null)) {
+            val website = web
+            if (website != null) {
+                CloudLogin(website,formError,checking != null,{
+                    checking?.cancel(); checking=null; web=null; adding=website.type; formError=""
+                },{ verify(it) })
+            } else AuthorizationPage(model,LoginSite.of(provider),{ close() },{ web=it; adding=null },
+                active=auth != null && model.screen == screen) { result ->
+                if (result is LoginStep.Drive) connected(result.account,committed = true)
+            }
+        }
+    }
     if (choose) Form(if (server) "添加媒体服务器" else "添加网盘账号",{ choose = false }) {
-        DriveTypes(choices) { formError = ""; choose = false; adding = it }
+        DriveTypes(choices) { formError = ""; origin = null; choose = false; adding = it }
     }
     if (manual && !server) {
         var ali by remember { mutableStateOf("") }
@@ -699,7 +742,7 @@ private fun CloudFileCard(
     if (accel && !server) Form("网盘安全播放加速",{ accel = false }) {
         CloudAccelerationSettings(model, heading = false)
     }
-    adding?.let { kind ->
+    adding?.takeIf { it.server }?.let { kind ->
         var label by remember(kind) { mutableStateOf("") }
         var url by remember(kind) { mutableStateOf("") }
         var login by remember(kind) { mutableStateOf("") }

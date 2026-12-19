@@ -1,13 +1,18 @@
 package cn.liuguang.cinema.ui
 
-import android.graphics.BitmapFactory
-import android.util.Base64
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.LocalActivity
+import cn.liuguang.cinema.platform.AuthorizationService
+import cn.liuguang.cinema.platform.FocusIslandNotifier
+import cn.liuguang.cinema.platform.FocusIslandNotifier.SiteResult
+import cn.liuguang.cinema.platform.SystemIntegration
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
+import androidx.compose.material.icons.automirrored.outlined.OpenInNew
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -15,16 +20,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
+import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import coil3.compose.AsyncImage
-import com.google.zxing.BarcodeFormat
-import com.journeyapps.barcodescanner.BarcodeEncoder
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -32,7 +32,10 @@ import org.json.JSONObject
 internal data class SpiderActionRequest(
     val site: Site,
     val title: String,
-    val payload: String
+    val payload: String,
+    // playerContent has already run: render its response, never call action with that response.
+    val initialResponse: Boolean = false,
+    val onAuthorized: (() -> Unit)? = null
 )
 
 internal data class SpiderActionField(
@@ -58,10 +61,45 @@ internal data class SpiderActionModel(
     val fields: List<SpiderActionField> = emptyList(),
     val options: List<SpiderActionOption> = emptyList(),
     val submitLabel: String = "确定",
-    val suggestedLogin: LoginSite? = null
+    val suggestedLogin: LoginSite? = null,
+    val submitAction: String = "",
+    val refreshAction: String = "",
+    val pollAction: String = "",
+    val pollIntervalMs: Long = 2500L,
+    val terminal: Boolean = false,
+    val result: SiteResult? = null
 )
 
 internal object SpiderActionParser {
+    private fun document(raw: String): JSONObject? = runCatching {
+        JSONObject(RepositoryInput.normalizeJson(raw.trim()))
+    }.getOrNull()
+
+    /** An actionId alone is a command, not a presentation. Never classify normal player URLs as UI. */
+    fun isPresentation(raw: String): Boolean = sitePresentation(raw)
+
+    private fun action(value: Any?): String = when (value) {
+        is String -> value.trim().take(16384)
+        is JSONObject -> value.toString().takeIf { it.length <= 16384 }.orEmpty()
+        else -> ""
+    }
+
+    private fun image(value: String): Boolean = value.startsWith("data:image/", true) ||
+        value.startsWith("proxy://", true) ||
+        Regex("(?i)\\.(png|jpe?g|gif|webp|bmp)$").containsMatchIn(value.substringBefore('?').substringBefore('#'))
+
+    fun submitPayload(view: SpiderActionModel, values: Map<String, String>): String {
+        if (values.isEmpty()) return view.submitAction.ifBlank {
+            if (view.actionId.isBlank()) "" else JSONObject().put("actionId", view.actionId).toString()
+        }
+        val json = document(view.submitAction) ?: JSONObject().apply {
+            val id = view.submitAction.ifBlank { view.actionId }
+            if (id.isNotBlank()) put("actionId", id)
+        }
+        values.forEach { (key, value) -> json.put(key, value) }
+        return json.toString()
+    }
+
     private fun parseSelectData(raw: String): List<Pair<String, String>> {
         if (raw.isBlank()) return emptyList()
         return raw.split(',').mapNotNull { entry ->
@@ -74,26 +112,14 @@ internal object SpiderActionParser {
         }
     }
 
-    fun detectLoginSite(text: String): LoginSite? {
-        val lower = text.lowercase()
-        return when {
-            "夸克" in text || "quark" in lower -> LoginSite.QUARK
-            "uc" in lower && ("盘" in text || "cookie" in lower || "登录" in text || "扫码" in text) -> LoginSite.UC
-            "阿里" in text || "alipan" in lower || "aliyun" in lower -> LoginSite.ALI
-            "百度" in text || "baidu" in lower -> LoginSite.BAIDU
-            "哔哩" in text || "b站" in lower || "bilibili" in lower -> LoginSite.BILI
-            else -> null
-        }
-    }
+    fun detectLoginSite(text: String): LoginSite? = LoginSite.detect(text)
 
     fun parse(raw: String, fallbackTitle: String = "", proxyMapper: (String) -> String = { it }): SpiderActionModel {
         val trimmed = raw.trim()
         if (trimmed.isEmpty()) {
             return SpiderActionModel(title = fallbackTitle.ifBlank { "站点配置" }, message = "操作已完成")
         }
-        val json = runCatching {
-            if (trimmed.startsWith("{")) JSONObject(RepositoryInput.normalizeJson(trimmed)) else null
-        }.getOrNull()
+        val json = document(trimmed)
         if (json == null) {
             val isUrl = trimmed.web() || trimmed.startsWith("proxy://", true)
             val mapped = if (trimmed.startsWith("proxy://", true)) proxyMapper(trimmed) else trimmed
@@ -101,31 +127,46 @@ internal object SpiderActionParser {
                 type = if (isUrl) "qrcode" else "msg",
                 title = fallbackTitle.ifBlank { "站点提示" },
                 message = if (isUrl) "请使用对应客户端扫描二维码" else trimmed.take(2048),
-                imageUrl = if (isUrl && (mapped.contains("qr", true) || mapped.contains("image", true) || mapped.endsWith(".png", true))) mapped else "",
-                qrContent = if (isUrl && !mapped.endsWith(".png", true)) mapped else "",
+                imageUrl = if (isUrl && image(trimmed)) mapped else "",
+                qrContent = if (isUrl && !image(trimmed)) trimmed.take(4096) else "",
                 suggestedLogin = detectLoginSite("$fallbackTitle $trimmed")
             )
         }
         val actionId = json.text("actionId").ifBlank { json.text("id") }
         val title = json.text("title").ifBlank { json.text("name") }.ifBlank { fallbackTitle.ifBlank { "站点交互" } }
         val rawType = json.text("type").lowercase()
-        val rawImage = listOf("imageUrl", "image", "img", "pic", "qrcodeUrl", "qrUrl")
-            .firstNotNullOfOrNull { json.text(it).takeIf(String::isNotBlank) }.orEmpty()
-        val mappedImage = if (rawImage.startsWith("proxy://", true)) proxyMapper(rawImage) else rawImage
-        val qrContent = listOf("qrcode", "qr", "code", "qrcodeContent")
-            .firstNotNullOfOrNull { json.text(it).takeIf(String::isNotBlank) }.orEmpty()
-        val options = ArrayList<SpiderActionOption>()
-        (json.optJSONArray("option") ?: json.optJSONArray("options"))?.objects().orEmpty().take(64).forEach { row ->
-            val name = row.text("name").ifBlank { row.text("title") }
-            val action = row.text("action").ifBlank { row.text("value") }.ifBlank { row.text("id") }
-            if (name.isNotBlank() && action.isNotBlank()) options += SpiderActionOption(name, action)
+        val qrType = rawType in setOf("qrcode", "qr", "image", "img")
+        val msgString = (json.opt("msg") as? String)?.trim().orEmpty()
+        val explicitImage = listOf("imageUrl", "image", "img", "pic", "qrcodeUrl", "qrUrl")
+            .firstNotNullOfOrNull { (json.opt(it) as? String)?.trim()?.takeIf(String::isNotBlank) }.orEmpty()
+        val explicitQr = listOf("qrcode", "qr", "qrcodeContent")
+            .firstNotNullOfOrNull { (json.opt(it) as? String)?.trim()?.takeIf(String::isNotBlank) }.orEmpty()
+            .ifBlank { if (qrType) (json.opt("code") as? String)?.trim().orEmpty() else "" }
+        val qrValue = explicitQr.ifBlank { if (qrType) msgString else "" }
+        val rawImage = explicitImage.ifBlank {
+            qrValue.takeIf { image(it) || rawType in setOf("image", "img") && it.web() }.orEmpty()
         }
+        val mappedImage = when {
+            rawImage.startsWith("proxy://", true) -> proxyMapper(rawImage)
+            rawImage.web() || rawImage.startsWith("data:image/", true) -> rawImage
+            else -> "" // No repository file://, content://, intent:// or arbitrary deep links.
+        }
+        val qrContent = if (rawImage.isBlank()) qrValue.take(4096) else ""
+        val options = ArrayList<SpiderActionOption>()
+        (json.optJSONArray("option") ?: json.optJSONArray("options") ?:
+            if (rawType in setOf("menu", "select")) json.optJSONArray("msg") else null)
+            ?.objects().orEmpty().take(64).forEach { row ->
+                val name = row.text("name").ifBlank { row.text("title") }.ifBlank { row.text("label") }
+                val command = action(row.opt("action")).ifBlank { action(row.opt("value")) }.ifBlank { row.text("id") }
+                if (name.isNotBlank() && command.isNotBlank() && options.none { it.name == name && it.action == command })
+                    options += SpiderActionOption(name.take(256), command)
+            }
         val fields = ArrayList<SpiderActionField>()
-        val msgVal = json.opt("msg")
+        val msgVal = json.optJSONArray("fields") ?: json.opt("msg")
         val textMsg = when (msgVal) {
-            is String -> msgVal.trim()
+            is String -> if (qrType && (mappedImage.isNotBlank() || qrContent.isNotBlank()) && explicitImage.isBlank() && explicitQr.isBlank()) "" else msgVal.trim()
             is JSONArray -> {
-                msgVal.objects().take(16).forEachIndexed { idx, row ->
+                msgVal.objects().take(16).filter { rawType !in setOf("menu", "select") }.forEachIndexed { idx, row ->
                     val id = row.text("id").ifBlank { "field_$idx" }
                     val name = row.text("name").ifBlank { row.text("title") }.ifBlank { id }
                     fields += SpiderActionField(
@@ -140,7 +181,7 @@ internal object SpiderActionParser {
             }
             else -> ""
         }
-        val desc = listOf(textMsg, json.text("desc"), json.text("tip"), json.text("help"))
+        val desc = listOf(textMsg.ifBlank { json.text("message") }, json.text("desc"), json.text("tip"), json.text("help"))
             .filter(String::isNotBlank).distinct().joinToString("\n")
         if (fields.isEmpty() && rawType in setOf("edit", "input")) {
             val id = json.text("valueId").ifBlank { "value" }
@@ -164,6 +205,33 @@ internal object SpiderActionParser {
             2 -> "确认"
             else -> json.text("confirm").ifBlank { if (fields.isNotEmpty()) "提交" else "确认" }
         }
+        val submitAction = action(json.opt("action"))
+        val fallbackAction = submitAction.ifBlank {
+            if (actionId.isBlank()) "" else JSONObject().put("actionId", actionId).toString()
+        }
+        val refreshAction = action(json.opt("refresh")).ifBlank {
+            if (json.opt("refresh") == true) fallbackAction else ""
+        }
+        val pollValue = json.opt("poll")
+        val pollAction = when (pollValue) {
+            is JSONObject -> when {
+                pollValue.has("action") -> action(pollValue.opt("action"))
+                pollValue.has("actionId") || pollValue.has("id") -> action(pollValue)
+                else -> ""
+            }
+            true -> fallbackAction
+            else -> action(pollValue)
+        }
+        val interval = (pollValue as? JSONObject)?.optLong("interval", 0)?.takeIf { it > 0 }
+            ?: json.optLong("interval", 2500L)
+        val result = when (json.text("status").lowercase()) {
+            "success" -> SiteResult.SUCCESS
+            "failed", "cancelled", "canceled" -> SiteResult.FAILED
+            "expired" -> SiteResult.EXPIRED
+            "completed" -> SiteResult.CHECK
+            else -> if (json.optBoolean("completed")) SiteResult.CHECK else null
+        }
+        val terminal = result != null
         return SpiderActionModel(
             actionId = actionId,
             type = effectiveType,
@@ -174,19 +242,53 @@ internal object SpiderActionParser {
             fields = fields,
             options = options,
             submitLabel = buttonLabel,
-            suggestedLogin = detectLoginSite("$title $desc $actionId")
+            suggestedLogin = detectLoginSite("$title $desc $actionId $qrContent"),
+            submitAction = submitAction,
+            refreshAction = refreshAction,
+            pollAction = if (terminal) "" else pollAction,
+            pollIntervalMs = interval.coerceIn(1500L, 10000L),
+            terminal = terminal, result = result
         )
     }
 }
 
 @Composable
-internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest) {
+internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest) = key(request) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(true) }
     var error by remember { mutableStateOf("") }
     var current by remember { mutableStateOf<SpiderActionModel?>(null) }
     val values = remember { mutableStateMapOf<String, String>() }
     var activeJob by remember { mutableStateOf<Job?>(null) }
+    var generation by remember { mutableIntStateOf(0) }
+    var lastPayload by remember { mutableStateOf(request.payload) }
+    var authorization by remember { mutableStateOf<LoginSite?>(null) }
+    var foreground by remember { mutableStateOf(false) }
+    var polls by remember { mutableIntStateOf(0) }
+    var pollStarted by remember { mutableLongStateOf(0L) }
+    var checking by remember { mutableStateOf(false) }
+    val host = LocalActivity.current as? ComponentActivity
+    var handedTo by remember { mutableStateOf<LoginSite?>(null) }
+    var watch by remember { mutableStateOf<AuthorizationService.Watch?>(null) }
+    fun endHandoff(status: SiteResult? = null) {
+        val app = handedTo
+        watch?.close()
+        watch = null
+        handedTo = null
+        if (status != null && app != null && host != null && !foreground && !model.store.flag("private")) {
+            FocusIslandNotifier.showSiteResult(host,model.store,app,status)
+            if (status == SiteResult.SUCCESS) SystemIntegration.returnToApp(host,host)
+        }
+    }
+
+    fun parse(raw: String, title: String): SpiderActionModel {
+        if (model.catalog.find(request.site.hash) !== request.site || !model.catalog.authorized(request.site))
+            throw UserProblem("站点或授权已变化，请重新打开")
+        val parsed = SpiderActionParser.parse(raw, title) { model.catalog.mapProxy(it, request.site) }
+        if (request.site.publicOnly && parsed.imageUrl.web() && !Net.isPublicEndpoint(parsed.imageUrl) &&
+            !model.catalog.isOwnProxy(parsed.imageUrl)) throw UserProblem("站点交互未返回公开地址")
+        return parsed
+    }
 
     fun applyParsed(parsed: SpiderActionModel) {
         current = parsed
@@ -194,84 +296,175 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
         parsed.fields.forEach { field -> values[field.id] = field.value }
     }
 
-    fun dispatch(payload: String, fallbackTitle: String) {
+    fun dispatch(payload: String, fallbackTitle: String, polling: Boolean = false) {
+        if (payload.isBlank()) return
         activeJob?.cancel()
+        val stamp = ++generation
+        lastPayload = payload
+        if (!polling) { polls = 0; pollStarted = 0L; endHandoff() }
+        checking = polling
         busy = true
         error = ""
         activeJob = scope.launch {
             try {
-                val trimmed = payload.trim()
-                val raw = try {
-                    model.catalog.spiderAction(request.site, trimmed)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    if (trimmed.startsWith("{") && trimmed.contains("actionId")) trimmed else throw e
+                val raw = if (polling) model.catalog.spiderAction(request.site,payload.trim())
+                    else withContext(cn.liuguang.cinema.catalog.DirectoryGesture()) {
+                        model.catalog.spiderAction(request.site, payload.trim())
+                    }
+                ensureActive()
+                if (generation != stamp) return@launch
+                if (polling && raw.isBlank()) throw UserProblem("站点未返回状态，请手动刷新后重试")
+                val parsed = parse(raw, fallbackTitle)
+                val previous = current
+                // Some spiders return only a waiting message from poll, not another QR schema.
+                if (polling && previous != null && !parsed.terminal && parsed.type == "msg" &&
+                    parsed.fields.isEmpty() && parsed.options.isEmpty()) {
+                    current = previous.copy(message = parsed.message)
+                } else applyParsed(parsed)
+                if (polling && (parsed.terminal || current?.pollAction.isNullOrBlank()))
+                    endHandoff(parsed.result ?: SiteResult.CHECK)
+            } catch (e: cn.liuguang.cinema.catalog.DirectoryHost.DirectoryDismissed) {
+                ensureActive()
+                if (generation == stamp && model.spiderAction === request) {
+                    endHandoff()
+                    model.dismissSpiderAction()
                 }
-                val parsed = SpiderActionParser.parse(raw, fallbackTitle) { url ->
-                    model.catalog.mapProxy(url, request.site)
-                }
-                applyParsed(parsed)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                error = e.forUser()
+                if (generation == stamp) {
+                    error = e.forUser()
+                    if (polling) endHandoff(SiteResult.CHECK)
+                }
             } finally {
-                if (isActive) busy = false
+                if (isActive && generation == stamp) busy = false
             }
         }
     }
 
     LaunchedEffect(request) {
-        dispatch(request.payload, request.title)
+        if (request.initialResponse || SpiderActionParser.isPresentation(request.payload)) {
+            try { applyParsed(parse(request.payload, request.title)) }
+            catch (e: Exception) {
+                if (e is CancellationException) throw e
+                error = e.forUser()
+            } finally { busy = false }
+        } else dispatch(request.payload, request.title)
+    }
+    DisposableEffect(request) { onDispose { activeJob?.cancel(); watch?.close() } }
+    LifecycleResumeEffect(request) {
+        foreground = true
+        if (handedTo != null) endHandoff()
+        onPauseOrDispose { foreground = false }
     }
 
     fun close() {
+        generation++
         activeJob?.cancel()
         model.dismissSpiderAction()
     }
 
     val view = current
-    Form(view?.title ?: request.title.ifBlank { "站点配置" }, { close() }) {
-        if (busy) {
+    LaunchedEffect(view?.pollAction,busy,foreground,authorization,error,handedTo) {
+        if (view == null || view.pollAction.isBlank() || busy || (!foreground && handedTo == null) ||
+            authorization != null || error.isNotBlank()) return@LaunchedEffect
+        val now = android.os.SystemClock.elapsedRealtime()
+        if (pollStarted == 0L) pollStarted = now
+        if (polls >= 40 || now - pollStarted >= 120000L) {
+            endHandoff(SiteResult.CHECK)
+            return@LaunchedEffect
+        }
+        delay(view.pollIntervalMs)
+        polls++
+        dispatch(view.pollAction, view.title, polling = true)
+    }
+
+    val login = authorization
+    if (login != null) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { authorization = null },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            Box(Modifier.fillMaxSize().background(palette.surface)) {
+                AuthorizationPage(model, login, { authorization = null }, { account ->
+                    // The existing cloud page owns its WebView login flow; never open repository URLs here.
+                    authorization = null
+                    close()
+                    model.pendingDrive = account.type
+                    model.go(Screen.Cloud)
+                }) { result ->
+                    if (result !is LoginStep.Drive && result !is LoginStep.Bili) return@AuthorizationPage
+                    authorization = null
+                    model.alert("已完成${login.label}授权")
+                    val retry = request.onAuthorized
+                    if (retry != null) { close(); retry() }
+                    else {
+                        val refresh = current?.refreshAction.orEmpty()
+                        if (refresh.isNotBlank()) dispatch(refresh, current?.title ?: request.title)
+                        else current = current?.copy(message = "授权已完成，请关闭提示后重新播放或刷新站点。", pollAction = "")
+                    }
+                }
+            }
+        }
+    } else Form(view?.title ?: request.title.ifBlank { "站点配置" }, { close() }) {
+        if (busy && !checking) {
             LinearProgressIndicator(Modifier.fillMaxWidth())
             Text("正在加载站点交互界面…", style = typography.bodySmall, color = palette.onSurfaceVariant)
         }
         if (error.isNotBlank()) {
-            Hint(error, "重试") { dispatch(request.payload, request.title) }
+            Hint(error, "重试") {
+                if (current == null && (request.initialResponse || SpiderActionParser.isPresentation(request.payload))) {
+                    runCatching { applyParsed(parse(request.payload, request.title)); error = "" }
+                        .onFailure { error = it.forUser() }
+                } else dispatch(lastPayload, view?.title ?: request.title)
+            }
         }
         if (view != null) {
             if (view.imageUrl.isNotBlank() || view.qrContent.isNotBlank()) {
-                val decodedBitmap by produceState<ImageBitmap?>(null, view.imageUrl, view.qrContent) {
-                    value = withContext(Dispatchers.Default) {
+                key(view.imageUrl, view.qrContent, view.suggestedLogin) {
+                    var attempt by remember { mutableIntStateOf(0) }
+                    var failed by remember { mutableStateOf(false) }
+                    val graphic by produceState<SiteQr?>(null,attempt) {
+                        failed = false
+                        value = SiteQr.load(view,view.imageUrl.web() && model.catalog.isOwnProxy(view.imageUrl))
+                        failed = value == null
+                    }
+                    Box(Modifier.align(Alignment.CenterHorizontally).size(216.dp)
+                        .clip(RoundedCornerShape(18.dp)).background(Color.White).padding(10.dp),
+                        contentAlignment = Alignment.Center) {
+                        val qr = graphic
                         when {
-                            view.imageUrl.startsWith("data:image", true) -> {
-                                val b64 = view.imageUrl.substringAfter("base64,", "")
-                                runCatching {
-                                    val bytes = Base64.decode(b64, Base64.DEFAULT)
-                                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)?.asImageBitmap()
-                                }.getOrNull()
-                            }
-                            view.qrContent.isNotBlank() -> runCatching {
-                                BarcodeEncoder().encodeBitmap(view.qrContent, BarcodeFormat.QR_CODE, 600, 600).asImageBitmap()
-                            }.getOrNull()
-                            else -> null
+                            qr != null -> Image(qr.bitmap.asImageBitmap(),"站点二维码",Modifier.fillMaxSize(),filterQuality = FilterQuality.None)
+                            failed -> TextButton({ attempt++ }) { Text("二维码加载失败，点击重试",color = Color.DarkGray) }
+                            else -> CircularProgressIndicator(Modifier.size(28.dp))
                         }
                     }
-                }
-                Box(
-                    Modifier.align(Alignment.CenterHorizontally)
-                        .size(216.dp)
-                        .clip(RoundedCornerShape(18.dp))
-                        .background(Color.White)
-                        .padding(10.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    val bmp = decodedBitmap
-                    when {
-                        bmp != null -> Image(bmp, "站点二维码", Modifier.fillMaxSize(), filterQuality = FilterQuality.None)
-                        view.imageUrl.web() -> AsyncImage(view.imageUrl, "站点二维码", Modifier.fillMaxSize())
-                        else -> CircularProgressIndicator(Modifier.size(28.dp))
+                    val qr = graphic
+                    if (host != null && qr?.readable == true) {
+                        val sender = remember(host,qr) {
+                            SiteQrLauncher(host,qr,
+                                valid = {
+                                    foreground && model.spiderAction === request && graphic === qr &&
+                                        current?.imageUrl == view.imageUrl && current?.qrContent == view.qrContent &&
+                                        model.catalog.find(request.site.hash) === request.site &&
+                                        model.catalog.authorized(request.site)
+                                },
+                                reminders = { !current?.pollAction.isNullOrBlank() && !model.store.flag("private") },
+                                beforeLaunch = { provider ->
+                                    endHandoff()
+                                    if (!current?.pollAction.isNullOrBlank() && !model.store.flag("private")) {
+                                        watch = AuthorizationService.Watch(host,provider)
+                                        watch?.begin()
+                                    }
+                                },
+                                delivered = { provider ->
+                                    if (!current?.pollAction.isNullOrBlank()) handedTo = provider
+                                    else endHandoff()
+                                },
+                                aborted = { endHandoff() })
+                        }
+                        DisposableEffect(sender) { onDispose { sender.close() } }
+                        Text("请核对站点和授权内容，确认后返回此页。",style = typography.bodySmall)
+                        Action(qr.button,Icons.AutoMirrored.Outlined.OpenInNew,primary = true,
+                            modifier = Modifier.fillMaxWidth(),enabled = foreground && (!busy || checking)) { sender.open() }
                     }
                 }
             }
@@ -291,12 +484,9 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
                         Text(field.tip, style = typography.bodySmall, color = palette.onSurfaceVariant)
                     }
                 }
-                Action(view.submitLabel, Icons.Outlined.CheckCircle, primary = true, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    val payload = JSONObject().apply {
-                        if (view.actionId.isNotBlank()) put("actionId", view.actionId)
-                        values.forEach { (k, v) -> put(k, v) }
-                    }.toString()
-                    dispatch(payload, view.title)
+                Action(view.submitLabel, Icons.Outlined.CheckCircle, primary = true,
+                    enabled = !busy && (view.actionId.isNotBlank() || view.submitAction.isNotBlank()), modifier = Modifier.fillMaxWidth()) {
+                    dispatch(SpiderActionParser.submitPayload(view, values), view.title)
                 }
             }
             if (view.options.isNotEmpty()) {
@@ -313,7 +503,7 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
             if (loginSite != null) {
                 HorizontalDivider(color = palette.outlineVariant.copy(.45f))
                 Text(
-                    "也可使用流光影院内置${loginSite.label}授权，登录后将自动共享凭据给本机站点。",
+                    "内置${loginSite.label}授权使用官方二维码和已校验客户端。登录信息仅存本机；无痕和跨端联动不复用，站点专用登录仍可能需要单独扫码。",
                     style = typography.bodySmall,
                     color = palette.onSurfaceVariant
                 )
@@ -324,19 +514,29 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    close()
-                    if (loginSite == LoginSite.BILI) {
-                        model.go(Screen.Bili)
-                    } else {
-                        model.pendingDrive = loginSite.provider
-                        model.go(Screen.Cloud)
-                    }
+                    generation++
+                    activeJob?.cancel()
+                    busy = false
+                    error = ""
+                    endHandoff()
+                    authorization = loginSite
                 }
             }
-            if (view.fields.isEmpty() && view.options.isEmpty() && view.actionId.isNotBlank()) {
-                Action("刷新状态", Icons.Outlined.Refresh, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
-                    dispatch(request.payload, view.title)
+            if (view.fields.isEmpty() && view.options.isEmpty() && view.submitAction.isNotBlank()) {
+                Action(view.submitLabel, Icons.Outlined.CheckCircle, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    dispatch(view.submitAction, view.title)
                 }
+            }
+            val refresh = view.refreshAction.ifBlank { view.pollAction }.ifBlank {
+                if (view.fields.isEmpty() && view.options.isEmpty()) SpiderActionParser.submitPayload(view, emptyMap()) else ""
+            }
+            if (refresh.isNotBlank() && refresh != view.submitAction) {
+                Action("刷新状态", Icons.Outlined.Refresh, enabled = !busy, modifier = Modifier.fillMaxWidth()) {
+                    dispatch(refresh, view.title)
+                }
+            }
+            if (view.pollAction.isNotBlank() && (polls >= 40 || pollStarted > 0L && android.os.SystemClock.elapsedRealtime() - pollStarted >= 120000L)) {
+                Text("自动查询已暂停，请手动刷新状态。", style = typography.bodySmall, color = palette.onSurfaceVariant)
             }
         }
     }

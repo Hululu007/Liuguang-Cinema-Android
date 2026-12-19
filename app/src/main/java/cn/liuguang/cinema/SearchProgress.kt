@@ -1,0 +1,148 @@
+package cn.liuguang.cinema
+
+import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.componentId
+import cn.liuguang.cinema.catalog.requiresDirectory
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+
+enum class SearchPhase { Queued, Running, Complete, Failed, Timeout, Verify }
+data class SiteProgress(
+    val name: String, val page: Int, val phase: SearchPhase = SearchPhase.Queued,
+    val found: Int = 0, val elapsedMs: Long = 0L
+) {
+    val waiting get() = phase == SearchPhase.Queued || phase == SearchPhase.Running
+    val failed get() = !waiting && phase != SearchPhase.Complete
+}
+
+/** Main-dispatcher owner for one keyword, scope and catalog generation. Retry
+ * joins the same per-component and global limits, never a second global search. */
+internal class SearchBatch(
+    parent: CoroutineScope,
+    private val initial: SearchState,
+    private val sites: List<Site>,
+    private val pages: MutableMap<String,Int>,
+    concurrency: Int,
+    private val query: suspend (Site,Int,Boolean) -> CatalogPage,
+    private val publish: (SearchState) -> Unit,
+    private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+) {
+    private val lifetime = SupervisorJob(parent.coroutineContext[Job])
+    private val scope = CoroutineScope(parent.coroutineContext + lifetime)
+    private val slots = Semaphore(concurrency.coerceAtLeast(1))
+    private val components = mutableMapOf<String,Semaphore>()
+    private val progress = initial.sites.toMutableMap()
+    private val seen = initial.results.mapTo(hashSetOf(),Film::identity)
+    private var results = initial.results
+    private var pending = 0
+
+    fun start(refresh: Boolean, page: Map<String,Int>) {
+        for (site in sites) {
+            progress[site.hash] = SiteProgress(site.name,page[site.hash] ?: 1)
+            pending++
+        }
+        emit()
+        sites.forEach { visit(it,refresh) }
+    }
+
+    fun cancel() { lifetime.cancel() }
+
+    fun retry(site: Site): Boolean {
+        val old = progress[site.hash] ?: return false
+        if (!lifetime.isActive || !old.failed) return false
+        progress[site.hash] = SiteProgress(site.name,old.page)
+        pending++
+        emit()
+        visit(site,true)
+        return true
+    }
+
+    private fun visit(site: Site, refresh: Boolean) {
+        scope.launch {
+            val key = site.hash
+            val row = progress.getValue(key)
+            var started = clock()
+            suspend fun request() = slots.withPermit {
+                ensureActive()
+                progress[key] = row.copy(phase=SearchPhase.Running)
+                emit()
+                started = clock()
+                withTimeoutOrNull(14_000L) { query(site,row.page,refresh) }
+            }
+            var count = 0
+            val phase = try {
+                val answer = if (site.requiresDirectory)
+                    components.getOrPut(site.componentId) { Semaphore(if (site.fromPeer) 1 else 2) }.withPermit { request() }
+                else request()
+                ensureActive()
+                if (answer == null) SearchPhase.Timeout else {
+                    val add = answer.films.filter { seen.add(it.identity) }
+                    count = add.size
+                    if (answer.pages > row.page && count > 0) pages[key] = row.page + 1
+                    else pages.remove(key)
+                    if (add.isNotEmpty()) results = results + add
+                    SearchPhase.Complete
+                }
+            } catch (e: CancellationException) {
+                ensureActive() // Do not publish a canceled query. An individually canceled site can be retried.
+                SearchPhase.Failed
+            } catch (e: Exception) {
+                if (site.bili && e.message == BiliDirectory.verification) SearchPhase.Verify else SearchPhase.Failed
+            }
+            ensureActive()
+            progress[key] = row.copy(phase=phase,found=count,elapsedMs=(clock()-started).coerceAtLeast(0))
+            pending--
+            emit()
+        }
+    }
+
+    private fun emit() {
+        if (!lifetime.isActive) return
+        val errors = progress.values.count(SiteProgress::failed)
+        val problem = when {
+            pending != 0 -> ""
+            progress.isEmpty() -> "当前范围没有已授权的可搜索站点"
+            results.isNotEmpty() -> ""
+            pages.values.any { it == 1 } -> "本批未找到影片，可以继续搜索其他站点"
+            progress.values.any { it.phase == SearchPhase.Verify } -> BiliDirectory.verification
+            errors == progress.size -> "未能连接所选站点，请检查仓库和网络"
+            else -> "没有找到相关影片，试试缩短片名或换一个站点"
+        }
+        publish(initial.copy(loading=pending>0,results=results,problem=problem,next=pages.toMap(),
+            finished=progress.size-pending,total=progress.size,errors=errors,sites=progress.toMap()))
+    }
+}
+
+internal const val CUSTOM_SCOPE = "@selected"
+internal fun matchesScope(site: String, scope: String, subset: Set<String>) =
+    when (scope) { "" -> true; CUSTOM_SCOPE -> site in subset; else -> site == scope }
+
+internal enum class SearchSort(val label: String) { Match("相关度"), Year("年份"), Sources("来源数量") }
+internal data class SearchFilter(val genre: String = "",val year: String = "",val area: String = "",
+                                 val sort: SearchSort = SearchSort.Match) {
+    val applied get() = genre.isNotEmpty() || year.isNotEmpty() || area.isNotEmpty() || sort != SearchSort.Match
+    fun groups(films: List<Film>,keyword: String): List<SearchGroup> {
+        val filtered = if (genre.isBlank() && year.isBlank() && area.isBlank()) films else films.filter {
+            (year.isBlank() || it.work.year == year) && (genre.isBlank() || it.genre == genre) &&
+                (area.isBlank() || it.work.region == area)
+        }
+        val term = keyword.trim()
+        val relevance = compareBy<SearchGroup> { group ->
+            val film = group.film
+            when {
+                film.name.equals(term,true) -> 0
+                film.name.startsWith(term,true) -> 1
+                film.name.contains(term,true) -> 2
+                film.actor.contains(term,true) || film.director.contains(term,true) -> 3
+                else -> 4
+            }
+        }
+        val comparator = when (sort) {
+            SearchSort.Match -> relevance
+            SearchSort.Year -> compareByDescending<SearchGroup> { it.film.work.year }.then(relevance)
+            SearchSort.Sources -> compareByDescending<SearchGroup> { it.choices.size }.then(relevance)
+        }
+        return groupSearch(filtered).sortedWith(comparator)
+    }
+}

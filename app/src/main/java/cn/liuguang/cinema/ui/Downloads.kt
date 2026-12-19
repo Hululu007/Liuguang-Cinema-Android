@@ -111,13 +111,15 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
     var tab by rememberSaveable { mutableIntStateOf(-1) }
     var group by rememberSaveable { mutableStateOf("") }
     var options by remember { mutableStateOf(false) }
+    val guide = rememberPermissionGuide()
     var permTick by remember { mutableIntStateOf(0) }
     val hasMediaAccess = remember(permTick, context) {
         SystemIntegration.hasMediaVisual(context) && SystemIntegration.hasMediaAudio(context)
     }
     val mediaPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) { result ->
         permTick++
-        if (result.values.any { it }) model.alert("已获取照片、视频与音频访问权限")
+        if (result.values.any { it }) model.alert(if (SystemIntegration.hasFullMediaVisual(context) &&
+            SystemIntegration.hasMediaAudio(context)) "已允许访问媒体" else "将只读取你允许的媒体")
         else model.alert("未授予媒体权限，可在系统权限与设备适配中重新开启")
     }
     val cacheFolderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -130,15 +132,24 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
             } else model.alert("未能保存目录授权，请重试")
         }
     }
-    val revision by model.store.revision.collectAsState()
-    val info = remember(revision) { model.store.json("downloads") }
+    val revision by model.store.roomRevision.collectAsState()
+    val info by produceState(org.json.JSONObject(),model.store,revision) {
+        value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) { model.store.json("downloads") }
+    }
+    var freeSpace by remember { mutableStateOf<Long?>(null) }
     LaunchedEffect(refresh) {
         error = ""
         try {
+            // Media3 binds its manager to the main looper. Give the surface
+            // its first frame first, then read the download index on IO.
+            withFrameNanos { }
             var time = 0L
             var last = emptyMap<String,Long>()
             while (true) {
                 val current = Offline.storageRows(context)
+                freeSpace = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    context.noBackupFilesDir.usableSpace
+                }
                 val now = SystemClock.elapsedRealtime()
                 val bytes = current.associate { it.request.id to it.bytesDownloaded }
                 speed = bytes.mapValues { (id,n) ->
@@ -154,7 +165,7 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
                     else -> ""
                 }
                 tasks = current
-                if (tab < 0) tab = if (current.any { it.state != Download.STATE_COMPLETED }) 0 else 1
+                if (tab < 0) tab = if (current.isNotEmpty() && current.all { it.state == Download.STATE_COMPLETED }) 1 else 0
                 delay(if (current.any { it.state == Download.STATE_DOWNLOADING }) 950 else 2100)
             }
         } catch (ex: Exception) {
@@ -166,15 +177,10 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
     val done = all.count { it.state == Download.STATE_COMPLETED }
     val queue = all.filter(Download::actionable)
     val pause = queue.any { it.state != Download.STATE_STOPPED }
-    val section = all.filter { (it.state == Download.STATE_COMPLETED) == (tab == 1) }
-    val groups = section.mapNotNull { info.optJSONObject(it.request.id)?.text("album") }.filter(String::isNotBlank).distinct()
-    val chosen = group.takeIf { it in groups }.orEmpty()
-    val shown = section.filter { chosen.isEmpty() || info.optJSONObject(it.request.id)?.text("album") == chosen }
-    val state = key(tab,chosen) { rememberLazyListState() }
     fun settings() { options = true }
     Column(Modifier.fillMaxSize()) {
         if (!layout.rail) {
-            Box(Modifier.fillMaxWidth().background(ink)) {
+            Box(Modifier.fillMaxWidth().stageEdge(layout.height > 520.dp).background(ink)) {
                 Backdrop("archive",Modifier.matchParentSize(),Alignment.CenterEnd)
                 Box(Modifier.matchParentSize().background(Brush.horizontalGradient(listOf(ink,ink.copy(.85f),ink.copy(.36f)))))
                 Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
@@ -189,66 +195,55 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
                         Text(formatBytes(all.sumOf { it.bytesDownloaded }),Modifier.padding(start = 12.dp,top = 15.dp),
                             style = typography.headlineLarge,color = pearl,fontWeight = FontWeight.Bold,
                             fontFamily = LocalFonts.current.family("time"))
-                        Text("已下载  ·  可用空间 ${formatBytes(context.noBackupFilesDir.usableSpace)}",
+                        Text("已下载  ·  可用空间 ${freeSpace?.let(::formatBytes) ?: "—"}",
                             Modifier.padding(start = 12.dp,top = 4.dp,bottom = 30.dp),style = typography.bodySmall,color = pearl.copy(.91f))
                     }
                 }
-                if (layout.height > 520.dp) StageEdge(Modifier.align(Alignment.BottomCenter))
             }
         } else Head("下载管理",{ model.back() }) { Tool(Icons.Outlined.Tune,"下载设置",{ settings() }) }
-        CategoryStrip(listOf("下载中  ${all.size - done}","已完成  $done"),tab.coerceAtLeast(0)) { tab = it; group = "" }
-        LazyColumn(Modifier.weight(1f),state,contentPadding = PaddingValues(layout.edge,6.dp,layout.edge,28.dp),
-            verticalArrangement = Arrangement.spacedBy(11.dp)) {
-            if (!hasMediaAccess) item("media-perms") {
-                Panel {
-                    Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Icon(Icons.Outlined.PermMedia, null, Modifier.size(20.dp), tint = palette.primary)
-                            Text("开启照片、视频、音频与文件权限", style = typography.titleSmall, fontWeight = FontWeight.SemiBold)
-                        }
-                        Text("授权后可顺畅访问本地视频、音频与下载缓存目录，支持相册与外部文件联动。",
-                            style = typography.bodySmall, color = palette.onSurfaceVariant)
-                        Buttons {
-                            Action("一键授权媒体权限", Icons.Outlined.CheckCircle, primary = true) {
-                                val req = SystemIntegration.allMediaPermissions()
-                                if (req.isNotEmpty()) runCatching { mediaPermLauncher.launch(req) }
-                                    .onFailure { SystemIntegration.openPermissionsEditor(context) }
-                            }
-                            Action("授权文件目录", Icons.Outlined.FolderOpen) {
-                                runCatching { cacheFolderPicker.launch(null) }
-                                    .onFailure { model.alert("设备没有提供目录选择器") }
-                            }
-                        }
-                    }
-                }
+        if (tab < 0 && tasks == null && error.isEmpty()) {
+            Box(Modifier.fillMaxWidth().weight(1f),contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
             }
-            if (error.isNotEmpty()) item { Hint(error,"重试") { refresh++ } }
-            else if (tasks == null) item { CircularProgressIndicator() }
-            else if (all.isEmpty()) item {
-                Panel {
-                    RoomEntry("选择影片下载","在详情页点下载，选择画质和集数。",Icons.Outlined.Movie,palette.secondary) { model.go(Screen.Home) }
-                    RoomEntry("下载网络",if (unmetered) "只使用非计费网络" else "允许使用移动数据",Icons.Outlined.Wifi,
-                        LocalPositive.current,true,{ settings() })
-                }
-            } else if (section.isEmpty()) item {
-                Hint(if (tab == 1) "暂无已完成的下载。" else "下载队列已清空。",if (tab == 1) "查看队列" else "查看已下载") { tab = 1-tab; group = "" }
-            } else {
-                if (tab == 0) item {
-                    Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
-                        val note = waiting.ifBlank { if (unmetered) "仅非计费网络" else "允许移动数据" }
-                        Text(note,Modifier.weight(1f),style = typography.bodySmall,color = palette.onSurfaceVariant)
-                        if (queue.isNotEmpty()) TextButton({
-                            model.work { Offline.pauseAll(context,pause); delay(220); refresh++ }
-                        }) { Text(if (pause) "全部暂停" else "全部继续") }
+            return@Column
+        }
+        CategoryStrip(listOf("下载中  ${all.size - done}","已完成  $done"),tab.coerceAtLeast(0)) { tab = it; group = "" }
+        JoinedPages(tab.coerceAtLeast(0),listOf(0,1),Modifier.weight(1f),onSwipe={ tab = it; group = "" }) { panel ->
+            val section = all.filter { (it.state == Download.STATE_COMPLETED) == (panel == 1) }
+            val groups = section.mapNotNull { info.optJSONObject(it.request.id)?.text("album") }.filter(String::isNotBlank).distinct()
+            val chosen = pageContent(panel == tab,group).takeIf { it in groups }.orEmpty()
+            val shown = section.filter { chosen.isEmpty() || info.optJSONObject(it.request.id)?.text("album") == chosen }
+            val state = key(panel,chosen) { rememberLazyListState() }
+            LazyColumn(Modifier.fillMaxSize(),state,contentPadding = PaddingValues(layout.edge,6.dp,layout.edge,28.dp),
+                verticalArrangement = Arrangement.spacedBy(11.dp)) {
+                if (error.isNotEmpty()) item { Hint(error,"重试") { refresh++ } }
+                else if (tasks == null) item { CircularProgressIndicator() }
+                else if (all.isEmpty()) item {
+                    Panel {
+                        RoomEntry("选择影片下载","在详情页点下载，选择画质和集数。",Icons.Outlined.Movie,palette.secondary) { model.go(Screen.Home) }
+                        RoomEntry("下载网络",if (unmetered) "只使用非计费网络" else "允许使用移动数据",Icons.Outlined.Wifi,
+                            LocalPositive.current,true,{ settings() })
                     }
-                }
-                if (groups.size > 1) item {
-                    Tags(listOf("全部") + groups,groups.indexOf(chosen)+1) { group = groups.getOrNull(it-1).orEmpty() }
-                }
-                items(shown,key = { it.request.id }) { row ->
-                    val meta = info.optJSONObject(row.request.id)
-                    TransferRow(model,row,meta?.text("title") ?: "离线媒体",meta?.optInt("height") ?: 0,
-                        speed[row.request.id] ?: 0L,waiting,{ refresh++ },{ drop = row })
+                } else if (section.isEmpty()) item {
+                    Hint(if (panel == 1) "暂无已完成的下载。" else "下载队列已清空。",if (panel == 1) "查看队列" else "查看已下载") { tab = 1-tab; group = "" }
+                } else {
+                    if (panel == 0) item {
+                        Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+                            val note = waiting.ifBlank { if (unmetered) "仅非计费网络" else "允许移动数据" }
+                            Text(note,Modifier.weight(1f),style = typography.bodySmall,color = palette.onSurfaceVariant)
+                            if (queue.isNotEmpty()) TextButton({
+                                model.work { Offline.pauseAll(context,pause); delay(220); refresh++ }
+                            }) { Text(if (pause) "全部暂停" else "全部继续") }
+                        }
+                    }
+                    if (groups.size > 1) item {
+                        Tags(listOf("全部") + groups,groups.indexOf(chosen)+1) { group = groups.getOrNull(it-1).orEmpty() }
+                    }
+                    items(shown,key = { it.request.id }) { row ->
+                        val meta = info.optJSONObject(row.request.id)
+                        TransferRow(model,row,meta?.text("title") ?: "离线媒体",meta?.optInt("height") ?: 0,
+                            speed[row.request.id] ?: 0L,waiting,{ refresh++ },{ drop = row })
+                    }
                 }
             }
         }
@@ -259,6 +254,24 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
         }
         Text("最多同时下载 2 集。存储空间不足时自动暂停，释放空间后继续。",style = typography.bodyMedium)
         Action("刷新下载状态",Icons.Outlined.Refresh) { options = false; refresh++ }
+        Text("文件与媒体",style = typography.titleMedium)
+        Text("离线播放无需相册权限。浏览手机媒体或指定目录时可单独授权。",
+            style = typography.bodySmall,color = palette.onSurfaceVariant)
+        if (!hasMediaAccess) Entry("访问本机媒体","浏览系统允许的照片、视频和音频",Icons.Outlined.PermMedia) {
+            options = false
+            guide.explain(PermissionUse.Media) {
+                val req = SystemIntegration.allMediaPermissions()
+                if (req.isNotEmpty()) runCatching { mediaPermLauncher.launch(req) }
+                    .onFailure { model.alert("可在系统设置中检查媒体权限") }
+            }
+        }
+        Entry("授权文件目录","在系统文件选择器中指定文件夹",Icons.Outlined.FolderOpen) {
+            options = false
+            guide.explain(PermissionUse.DownloadFolder) {
+                runCatching { cacheFolderPicker.launch(null) }
+                    .onFailure { model.alert("设备没有提供目录选择器") }
+            }
+        }
     }
     drop?.let { row ->
         Confirm("移除这条下载？", "将删除所选媒体的离线分片和下载记录。", "移除", { drop = null }) {

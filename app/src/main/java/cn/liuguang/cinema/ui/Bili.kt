@@ -1,10 +1,5 @@
 package cn.liuguang.cinema.ui
 
-import androidx.compose.animation.AnimatedContent
-import androidx.compose.animation.core.tween
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.*
@@ -104,7 +99,6 @@ internal object BiliPreferences {
     if (session == null) {
         AuthorizationPage(model,LoginSite.BILI,{ model.back() }) { result ->
             if (result is LoginStep.Bili) {
-                BiliClient.saveLogin(store,result)
                 profile = result.profile
                 reset()
                 model.alert("已登录哔哩哔哩")
@@ -114,7 +108,10 @@ internal object BiliPreferences {
     }
     LaunchedEffect(session.id) {
         val fresh = BiliClient.refreshProfile(store)
-        if (fresh != null && profile?.id == session.id) profile = fresh
+        if (profile?.id == session.id) {
+            if (fresh == null) { model.catalog.accountChanged(LoginSite.BILI); reset() }
+            profile = fresh
+        }
     }
     LaunchedEffect(session.id, tab, folderRefresh) {
         if (tab != 0) return@LaunchedEffect
@@ -234,7 +231,7 @@ internal object BiliPreferences {
                         Modifier.weight(1f).heightIn(min = 42.dp).focusRing(glassPill).clip(glassPill)
                             .then(if (chosen) Modifier.glass(glassPill, Optic.Control, light.choice) else Modifier)
                             .semantics { selected = chosen }
-                            .clickable(role = Role.Tab) {
+                            .pressFeedback().clickable(role = Role.Tab) {
                                 if (tab != idx) { tab = idx; term = ""; input = ""; reset() }
                             },
                         contentAlignment = Alignment.Center
@@ -300,18 +297,14 @@ internal object BiliPreferences {
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = biliAccent, trackColor = Color.Transparent)
             if (error.isNotBlank()) Hint(error,"重试") { refresh++; if (tab == 0) folderRefresh++ }
             else if (items.isEmpty() && !loading) Hint("当前分组还没有内容，可切换收藏夹或刷新。")
-            val reduce = layout.reduce
             val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
-            AnimatedContent(
-                targetState = Triple(tab, folder, order),
-                modifier = Modifier.weight(1f),
-                transitionSpec = {
-                    val ms = if (reduce) 0 else 160
-                    fadeIn(tween(ms)) togetherWith fadeOut(tween(ms / 2))
-                },
-                label = "B站分组切换"
-            ) { (activeTab, activeFolder, activeOrder) ->
-                val grid = key(activeTab, activeFolder, activeOrder, term) { rememberLazyGridState() }
+            JoinedPages(tab,tabLabels.indices.toList(),Modifier.weight(1f),
+                onSwipe = { tab = it; term = ""; input = ""; reset() }) { activeTab ->
+                val active = tab == activeTab
+                val items = pageContent(active,items)
+                val more = pageContent(active,more)
+                val query = pageContent(active,Triple(folder,order,term))
+                val grid = key(activeTab,query) { rememberLazyGridState() }
                 LazyVerticalGrid(
                     GridCells.Adaptive(if (activeTab == 0) layout.minPoster * 1.35f else layout.minPoster),
                     Modifier.fillMaxSize(),

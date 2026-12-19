@@ -1,6 +1,8 @@
 package cn.liuguang.cinema.ui
 
+import android.os.SystemClock
 import android.provider.Settings
+import android.view.ViewConfiguration
 import androidx.compose.foundation.gestures.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material3.*
@@ -16,6 +18,25 @@ import kotlinx.coroutines.delay
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
+/** Act on the first release. A second nearby release may promote that action to
+ * seek or play/pause without holding every single tap for the double-tap timeout. */
+internal class MovieTaps(private val minMs: Long, private val maxMs: Long, private val slop: Float) {
+    private var at: Long? = null
+    private var point = Offset.Zero
+    fun reset() { at = null }
+    fun double(now: Long, position: Offset): Boolean {
+        val previous = at
+        if (previous != null && now-previous in minMs..maxMs &&
+            (position-point).getDistanceSquared() <= slop*slop) {
+            reset()
+            return true
+        }
+        at = now
+        point = position
+        return false
+    }
+}
+
 @Composable internal fun Modifier.movieGestures(state: Overlay, activity: MainActivity, item: Playback): Modifier {
     val engine = state.engine
     val player = state.player
@@ -23,15 +44,18 @@ import kotlin.math.roundToInt
     val adjust = state.store.flag("gestureLight",true)
     val boost = state.store.flag("gestureBoost",true) && !item.live && !locked
     return pointerInput(item,locked,player,boost) {
+        val taps = MovieTaps(viewConfiguration.doubleTapMinTimeMillis,viewConfiguration.doubleTapTimeoutMillis,
+            ViewConfiguration.get(activity).scaledDoubleTapSlop.toFloat())
         detectTapGestures(
             onPress = {
-                try { tryAwaitRelease() }
+                try { if (!tryAwaitRelease()) taps.reset() }
                 finally { if (boost) engine.endBoost() }
             },
-            onLongPress = if (!boost) null else ({ engine.beginBoost() }),
-            onTap = { if (state.controls) state.controls = false else state.touch() },
-            onDoubleTap = { point ->
-                if (!locked) when {
+            onLongPress = if (!boost) null else ({ taps.reset(); engine.beginBoost() }),
+            onTap = { point ->
+                if (locked || !taps.double(SystemClock.uptimeMillis(),point)) {
+                    if (state.controls) state.controls = false else state.touch()
+                } else when {
                     point.x < size.width/3 && !item.live -> {
                         state.seek(state.pos-state.step)
                         state.gesture = "后退 ${state.step/1000} 秒"

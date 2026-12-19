@@ -1,17 +1,11 @@
 package cn.liuguang.cinema.ui
 
 import android.Manifest
-import android.content.ContentValues
-import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.net.Uri
 import android.os.Build
-import android.os.Environment
-import android.provider.MediaStore
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalActivity
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
@@ -34,17 +28,12 @@ import androidx.lifecycle.compose.LifecycleResumeEffect
 import androidx.lifecycle.viewModelScope
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.platform.AuthorizationService
+import cn.liuguang.cinema.platform.NotificationChannels
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.SystemIntegration
-import com.google.zxing.BarcodeFormat
-import com.journeyapps.barcodescanner.BarcodeEncoder
 import kotlinx.coroutines.*
 import java.io.IOException
-import java.io.File
-import java.io.FileOutputStream
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
 
 internal object CredentialsInput {
     fun normalize(site: LoginSite, raw: String): String {
@@ -66,63 +55,11 @@ internal object CredentialsInput {
     }
 }
 
-internal object QrAlbum {
-    fun fileName(site: String, now: Long = System.currentTimeMillis()): String {
-        val clean = site.filter { it.isLetterOrDigit() || it == '-' || it == '_' }.take(24).ifBlank { "qr" }
-        val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.ROOT).format(Date(now))
-        return "liuguang-$clean-$stamp.png"
-    }
-    private fun bitmap(code: LoginCode): Bitmap? =
-        if (code.png != null) BitmapFactory.decodeByteArray(code.png, 0, code.png.size)
-        else runCatching { BarcodeEncoder().encodeBitmap(code.content, BarcodeFormat.QR_CODE, 720, 720) }.getOrNull()
-    suspend fun save(context: Context, code: LoginCode, site: String): Uri = withContext(Dispatchers.IO) {
-        val image = bitmap(code) ?: throw UserProblem("二维码图片生成失败，请刷新后重试")
-        val resolver = context.contentResolver
-        val name = fileName(site)
-        if (Build.VERSION.SDK_INT >= 29) {
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/LiuguangCinema")
-                put(MediaStore.Images.Media.IS_PENDING, 1)
-            }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                ?: throw UserProblem("无法写入相册")
-            try {
-                resolver.openOutputStream(uri)?.use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                    ?: throw UserProblem("无法写入相册")
-                values.clear(); values.put(MediaStore.Images.Media.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
-                uri
-            } catch (error: Exception) {
-                runCatching { resolver.delete(uri, null, null) }
-                throw error
-            }
-        } else {
-            if (ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED)
-                throw SecurityException("missing storage permission")
-            val folder = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES), "LiuguangCinema")
-            if (!folder.exists() && !folder.mkdirs()) throw UserProblem("无法写入相册")
-            val file = File(folder, name)
-            FileOutputStream(file).use { image.compress(Bitmap.CompressFormat.PNG, 100, it) }
-            val values = ContentValues().apply {
-                put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                put(MediaStore.Images.Media.TITLE, name)
-                put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                put(MediaStore.Images.Media.DATA, file.absolutePath)
-            }
-            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-            uri ?: Uri.fromFile(file)
-        }
-    }
-}
-
 @Composable private fun LoginGraphic(code: LoginCode?, site: LoginSite, waiting: Boolean) {
     val bitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(null,code) {
         value = null
         if (code != null) value = withContext(Dispatchers.Default) {
-            if (code.png != null) BitmapFactory.decodeByteArray(code.png,0,code.png.size).asImageBitmap()
-            else BarcodeEncoder().encodeBitmap(code.content,BarcodeFormat.QR_CODE,620,620).asImageBitmap()
+            QrAlbum.bitmap(code)?.asImageBitmap()
         }
     }
     val layout = LocalLayout.current
@@ -144,6 +81,7 @@ internal object QrAlbum {
     site: LoginSite,
     exit: () -> Unit,
     website: (Account) -> Unit = {},
+    active: Boolean = true,
     complete: (LoginStep) -> Unit
 ) = key(site) {
     val context = LocalContext.current
@@ -163,27 +101,59 @@ internal object QrAlbum {
     var connectedName by remember { mutableStateOf("") }
     var completed by remember { mutableStateOf(false) }
     var askedNotification by remember { mutableStateOf(false) }
+    var returnSettings by remember { mutableStateOf(false) }
     var seconds by remember { mutableIntStateOf(0) }
     var saving by remember { mutableStateOf(false) }
     var saveMessage by remember { mutableStateOf("") }
     var pendingSave by remember { mutableStateOf<LoginCode?>(null) }
     var pendingOpenClient by remember { mutableStateOf(false) }
-    val installedPkg = remember(site, context) { site.installedClient(context) }
+    val installedPkg = remember(site,context,inForeground) { site.installedClient(context) }
+    val session = remember(generation,manual) { LoginSession(site).apply {
+        onAliPhase = { phase -> AuthorizationService.trace(context,"ali_${phase.name}") }
+    } }
+    val host = LocalActivity.current
+    val client = remember(host,session) { host?.let(::ClientAuthorization) }
+    val watch = remember(session) { AuthorizationService.Watch(context,site) }
+    val guide = rememberPermissionGuide(session)
+    val temporary = remember(session) { QrAlbum.Temporary(context) }
+    suspend fun monitorHandoff(): Boolean =
+        !model.store.flag("private") && watch.begin()
+    var notificationPending by remember { mutableStateOf(false) }
+    var pendingClient by remember(session) { mutableStateOf<Pair<LoginCode,Boolean>?>(null) }
+    var reissue by remember { mutableStateOf<Boolean?>(null) }
+    var dispatched by remember(session) { mutableStateOf(false) }
+    val canOpenDirectly = remember(code,installedPkg,inForeground) {
+        code?.directAvailable(context) == true
+    }
     val scope = rememberCoroutineScope()
     var requestStorage: (() -> Unit)? = null
     val notificationPermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
-        if (!granted) hint = "未允许通知权限，仍可在切回应用后查看授权结果"
+        notificationPending = false
+        if (!granted) hint = "未允许通知，切回应用即可查看授权结果"
     }
-    fun ensureNotificationPermission() {
-        if (askedNotification) return
-        if (Build.VERSION.SDK_INT >= 33 && !SystemIntegration.notificationPermissionGranted(context)) {
-            askedNotification = true
-            runCatching { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
-                .onFailure { hint = "请在系统设置中允许通知权限，以便授权完成后弹出返回提示" }
+    fun requestClient(challenge: LoginCode, saveFirst: Boolean) {
+        if (pendingClient != null || notificationPending || saving || verifying || challenge !== code || session.remaining() <= 0) return
+        fun proceed() {
+            if (challenge === code && !verifying && session.remaining() > 0)
+                pendingClient = challenge to saveFirst
+        }
+        if (askedNotification || installedPkg == null || Build.VERSION.SDK_INT < 33 ||
+            SystemIntegration.notificationPermissionGranted(context) || model.store.flag("private")) {
+            proceed()
+            return
+        }
+        guide.explain(PermissionUse.Login,skip = { askedNotification = true; proceed() }) {
+            if (challenge === code && session.remaining() > 0 && !verifying) {
+                askedNotification = true
+                notificationPending = true
+                proceed()
+                runCatching { notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                    .onFailure { notificationPending = false; hint = "可在系统设置中开启授权结果通知" }
+            }
         }
     }
     fun saveQr(target: LoginCode, launchAfter: Boolean = false) {
-        if (saving) return
+        if (saving || target !== code || session.remaining() <= 0 || verifying) return
         if (Build.VERSION.SDK_INT < 29 &&
             ContextCompat.checkSelfPermission(context, Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             pendingSave = target
@@ -195,58 +165,141 @@ internal object QrAlbum {
         }
         saveMessage = ""
         saving = true
+        val attempt = generation
         scope.launch {
             try {
-                QrAlbum.save(context, target, site.clientName)
-                if (launchAfter && site.openScannerOrClient(context)) {
+                if (launchAfter) temporary.prepare(target,site.clientName) else QrAlbum.save(context,target,site.clientName)
+                if (attempt != generation || code !== target || session.remaining() <= 0) return@launch
+                if (launchAfter && inForeground) monitorHandoff()
+                if (attempt != generation || code !== target || session.remaining() <= 0 || verifying) {
+                    watch.close()
+                    return@launch
+                }
+                if (launchAfter && inForeground && site.openScannerOrClient(context)) {
+                    dispatched = true
                     returned = true
-                    saveMessage = if (site == LoginSite.ALI)
-                        "二维码已存相册并打开${site.clientName}扫一扫，请在客户端确认；授权后将立即通知并返回"
-                    else
-                        "二维码已存相册并打开${site.clientName}，请点「扫一扫 → 相册」确认；授权后将立即通知返回"
+                    saveMessage = "请在${site.clientName}点「扫一扫」，从最近或 LiuguangCinema 相册选择 ${temporary.stamp} 的二维码。"
                 } else {
-                    saveMessage = "已保存到相册，可用${site.clientName}扫一扫选图授权"
+                    if (launchAfter) watch.close()
+                    saveMessage = if (launchAfter) "未能打开${site.clientName}，请手动打开扫一扫并选取 ${temporary.stamp} 的图片。"
+                        else "已保存到相册，可用${site.clientName}扫一扫选图授权"
                 }
                 hint = saveMessage
             } catch (ex: Exception) {
                 if (ex is CancellationException) throw ex
-                issue = if (ex is SecurityException) "需要存储权限才能保存二维码到相册" else ex.forUser()
-            } finally { saving = false }
+                if (generation == attempt) issue = if (ex is SecurityException) "需要存储权限才能保存二维码到相册" else ex.forUser()
+            } finally { if (generation == attempt) saving = false }
         }
     }
     val storagePermission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         val target = pendingSave
         val launchAfter = pendingOpenClient
         pendingSave = null; pendingOpenClient = false
-        if (granted && target != null) saveQr(target, launchAfter) else issue = "未允许存储权限，无法保存二维码到相册"
+        if (target != null && target === code) {
+            if (!granted) issue = "未允许存储权限，无法保存二维码到相册"
+            else if (launchAfter) pendingClient = target to true
+            else saveQr(target)
+        }
     }
-    requestStorage = { storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+    requestStorage = {
+        guide.explain(PermissionUse.QrAlbum, cancel = { pendingSave = null; pendingOpenClient = false }) {
+            if (pendingSave === code && code != null && !verifying && session.remaining() > 0) {
+                runCatching { storagePermission.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE) }
+                    .onFailure { pendingSave = null; pendingOpenClient = false; issue = "无法请求相册权限" }
+            } else {
+                pendingSave = null
+                pendingOpenClient = false
+            }
+        }
+    }
     val deliver by rememberUpdatedState(complete)
-    val session = remember(generation,manual) { LoginSession(site) }
+    LaunchedEffect(pendingClient,notificationPending,inForeground,verifying,code,active) {
+        if (!active) return@LaunchedEffect
+        val (target, saveFirst) = pendingClient ?: return@LaunchedEffect
+        if (notificationPending || !inForeground) return@LaunchedEffect
+        if (target !== code || session.remaining() <= 0 || verifying) {
+            pendingClient = null
+            return@LaunchedEffect
+        }
+        if (saveFirst) {
+            pendingClient = null
+            saveQr(target,launchAfter = true)
+            return@LaunchedEffect
+        }
+        if (!target.directAvailable(context)) {
+            pendingClient = null
+            hint = "客户端未提供直接确认入口，请选择扫一扫或用另一台设备扫码。"
+            return@LaunchedEffect
+        }
+        val monitored = monitorHandoff()
+        pendingClient = null
+        if (!inForeground || target !== code || session.remaining() <= 0 || verifying) {
+            watch.close()
+            return@LaunchedEffect
+        }
+        val delivery = target.authorize(context,client)
+        if (delivery != Handoff.SENT) watch.close()
+        hint = when (delivery) {
+            Handoff.SENT -> {
+                dispatched = true
+                returned = true
+                if (monitored && SystemIntegration.notificationPermissionGranted(context))
+                    "请在${site.clientName}中确认。若未自动返回，可点授权完成通知。"
+                else "请在${site.clientName}中确认。若未自动返回，请切回流光影院。"
+            }
+            Handoff.NO_APP -> "未找到已验证的${site.clientName}，请用另一台设备扫码。"
+            Handoff.UNSUPPORTED -> "此版本的${site.clientName}不支持直达确认页，可选择「保存二维码并打开客户端」从相册扫码。"
+        }
+    }
     fun clear() {
+        watch.close()
         generation++
         FocusIslandNotifier.cancelAuthCompleteIsland(context)
+        reissue = null; pendingClient = null; pendingOpenClient = false; saving = false
         code = null; verifying = false; returned = false; connectedName = ""; completed = false
         issue = ""; hint = ""; status = ""; seconds = 0; submit = 0; token = ""; saveMessage = ""; pendingSave = null
     }
+    fun startClient(saveFirst: Boolean) {
+        if (saving || verifying || pendingClient != null || notificationPending || reissue != null) return
+        val challenge = code
+        if (dispatched || challenge == null || session.remaining() <= (if (saveFirst) 60_000 else 15_000)) {
+            // A second explicit tap after a failed handoff must never relaunch a consumed ticket.
+            clear()
+            reissue = saveFirst
+        } else requestClient(challenge,saveFirst)
+    }
+    LaunchedEffect(session,code,reissue,inForeground,active) {
+        if (!active) return@LaunchedEffect
+        val save = reissue ?: return@LaunchedEffect
+        val fresh = code ?: return@LaunchedEffect
+        if (!inForeground || verifying) return@LaunchedEffect
+        reissue = null
+        requestClient(fresh,save)
+    }
     fun leave() { clear(); exit() }
-    BackHandler { if (manual && !verifying) { clear(); manual=false } else leave() }
-    LifecycleResumeEffect(Unit) {
+    BackHandler(active) { if (manual && !verifying) { clear(); manual=false } else leave() }
+    LifecycleResumeEffect(session) {
         inForeground = true
         FocusIslandNotifier.cancelAuthCompleteIsland(context)
         if (code != null) seconds = ((session.remaining() + 999) / 1000).toInt()
         if (returned) {
+            watch.close()
+            client?.resumed()
             returned = false
             hint = if (connectedName.isNotBlank() && completed) "已连接 $connectedName"
-                else "正在核对授权结果，未确认时仍可扫码。"
+                else "正在核对授权结果。如果上次未成功，再点授权将生成新的二维码。"
             if (connectedName.isNotBlank() && completed) runCatching {
                 Toast.makeText(context.applicationContext, "已连接 $connectedName", Toast.LENGTH_SHORT).show()
             }
         }
         onPauseOrDispose { inForeground = false }
     }
-    DisposableEffect(Unit) {
-        onDispose { if (!completed) FocusIslandNotifier.cancelAuthCompleteIsland(context) }
+    DisposableEffect(session) {
+        onDispose {
+            temporary.close()
+            watch.close()
+            if (!completed) FocusIslandNotifier.cancelAuthCompleteIsland(context)
+        }
     }
     LaunchedEffect(session,code) {
         if (code == null) return@LaunchedEffect
@@ -256,12 +309,15 @@ internal object QrAlbum {
         }
         seconds = 0
     }
-    LaunchedEffect(session,submit) {
+    LaunchedEffect(session,submit,active) {
+        if (!active) return@LaunchedEffect
         val current = generation
+        val loginRevision = model.store.loginRevision(site)
         fun checkPage() { if (generation != current) throw CancellationException() }
         suspend fun save(result: LoginStep) {
             checkPage()
             verifying = true; code = null; hint = ""; status = "正在验证账号"
+            if (site == LoginSite.ALI) session.onAliPhase(AliPhase.VERIFY)
             val verified = if (result is LoginStep.Drive) {
                 val fallbackName = result.account.name.ifBlank { site.label }
                 val account = Servers.verify(result.account.copy(name=label.trim().ifBlank { fallbackName }))
@@ -273,21 +329,26 @@ internal object QrAlbum {
                 is LoginStep.Bili -> verified.profile.name
                 else -> ""
             }
+            if (site == LoginSite.ALI) session.onAliPhase(AliPhase.SAVE)
+            val saved = LocalAuthorization.commit(model.store,site,verified,loginRevision)
+            if (site == LoginSite.ALI) session.onAliPhase(AliPhase.SAVED)
+            checkPage()
+            model.catalog.accountChanged(site)
             connectedName = verifiedName
             completed = true
-            // Fire four-fold return and prompt guarantees BEFORE deliver() unmounts this page.
+            AuthorizationService.trace(context,if (inForeground) "verified_visible" else "verified_background")
             if (!inForeground) {
-                FocusIslandNotifier.showAuthCompleteIsland(context, model.store, site.clientName, verifiedName)
-                runCatching {
-                    Toast.makeText(context.applicationContext,
-                        "${site.clientName}授权成功！点击顶部通知或切回流光影院即可使用",
-                        Toast.LENGTH_LONG).show()
+                FocusIslandNotifier.showAuthCompleteIsland(context,model.store,site.clientName)
+                if (!model.store.flag("private")) SystemIntegration.vibrateAuthComplete(context)
+                // Only return automatically after the user explicitly left for a client.
+                if (returned) {
+                    client?.confirmed()
+                    // A verified client can delegate to its own task. Keep the notification
+                    // until the host is visible, regardless of whether Android accepts this.
+                    if (!inForeground) SystemIntegration.returnToApp(context,host)
                 }
-                SystemIntegration.vibrateAuthComplete(context)
-                SystemIntegration.returnToApp(context)
             }
-            // Save immediately; never wait for the authorization page to resume.
-            deliver(verified)
+            deliver(saved)
             verifying = false
         }
         val job = model.viewModelScope.launch {
@@ -312,11 +373,12 @@ internal object QrAlbum {
                 checkPage()
                 seconds = ((session.remaining()+999)/1000).toInt()
                 code = challenge
+                if (site == LoginSite.ALI) AuthorizationService.trace(context,"ali_issued")
                 status = "等待扫码"
                 var failures = 0
                 while (isActive) {
                     if (session.remaining() <= 0) codeExpired()
-                    delay(1200L + failures * 1000L)
+                    delay((if (returned) 650L else 1200L) + failures * 1000L)
                     checkPage()
                     if (session.remaining() <= 0) codeExpired()
                     val result = try { session.poll() } catch (error: IOException) {
@@ -328,7 +390,8 @@ internal object QrAlbum {
                     checkPage()
                     failures = 0
                     when (result) {
-                        LoginStep.Waiting -> status = "等待扫码"
+                        LoginStep.Waiting -> status = if (session.checkingAliConfirmation)
+                            "正在等待阿里云盘确认" else "等待扫码"
                         LoginStep.Scanned -> { hint = ""; status = "已扫码，请在客户端确认" }
                         else -> { save(result); break }
                     }
@@ -336,15 +399,28 @@ internal object QrAlbum {
             } catch (error: Exception) {
                 if (error is CancellationException) throw error
                 if (generation == current) {
-                    code = null; hint = ""; status = ""
+                    if (site == LoginSite.ALI) AuthorizationService.trace(context,when (error) {
+                        is UserProblem -> "ali_error_response"
+                        is IOException -> "ali_error_network"
+                        is SecurityException -> "ali_error_security"
+                        else -> "ali_error_processing"
+                    })
+                    reissue = null; code = null; hint = ""; status = ""; saveMessage = ""
                     issue = error.forUser()
+                    if (!inForeground && dispatched && !completed) {
+                        FocusIslandNotifier.showAuthFailureIsland(context,model.store,site.clientName,error is LoginExpired)
+                    }
                 }
-            } finally { if (generation == current) verifying = false }
+            } finally {
+                temporary.close()
+                watch.close()
+                if (generation == current) verifying = false
+            }
         }
         try { job.join() } finally { job.cancel() }
     }
     @Composable fun ticket(modifier: Modifier) {
-        Column(modifier.glass(largeRadius,Optic.Standard).padding(16.dp),horizontalAlignment=Alignment.CenterHorizontally,
+        Column(modifier.background(palette.surface.copy(alpha=1f),largeRadius).padding(16.dp),horizontalAlignment=Alignment.CenterHorizontally,
             verticalArrangement=Arrangement.spacedBy(10.dp)) {
             val active = code?.takeIf { seconds > 0 }
             key(active) { LoginGraphic(active,site,issue.isEmpty() && status.isNotBlank() && code == null) }
@@ -389,37 +465,54 @@ internal object QrAlbum {
                 if (site == LoginSite.ALI) TextButton({ launchBrowser(context,model,"https://www.alipan.com/developer") }) { Text("前往开放平台") }
                 if (site == LoginSite.BILI) TextButton({ launchBrowser(context,model,"https://www.bilibili.com/") }) { Text("前往哔哩哔哩") }
             } else {
-                Text(if (installedPkg != null) "已检测到本机${site.clientName}，可一键直达授权页，或保存二维码用客户端扫一扫。"
-                    else "用另一台设备打开${site.clientName}扫一扫，或保存二维码到相册扫码授权。", style=typography.bodyMedium)
+                val scannerOnly = site == LoginSite.ALI && !canOpenDirectly
+                val canRequest = !verifying && (code != null || issue.isNotBlank()) && !saving &&
+                    pendingClient == null && !notificationPending && reissue == null
+                Text(when {
+                    installedPkg == null -> "用另一台设备打开${site.clientName}扫一扫，扫描上方二维码。"
+                    scannerOnly -> "在阿里云盘点「扫一扫」，从相册选刚保存的二维码。确认后等待授权结果，失败时再次授权会生成新码。"
+                    else -> "请在${site.clientName}确认。若授权页仍停留，点按完成通知即可返回，无需再次确认。"
+                },style=typography.bodyMedium)
+                fun scan() {
+                    guide.explain(PermissionUse.Scanner) { startClient(saveFirst = true) }
+                }
                 Action("用${site.clientName}授权",Icons.AutoMirrored.Outlined.OpenInNew,true,
-                    !verifying && code != null && seconds > 0,Modifier.fillMaxWidth()) {
-                    val challenge = code
-                    if (challenge != null && session.remaining() > 0) {
-                        if (installedPkg != null) ensureNotificationPermission()
-                        hint = when (challenge.authorize(context)) {
-                            Handoff.SENT -> {
-                                returned = true
-                                "已跳转至${site.clientName}授权页。客户端确认后将弹出顶部通知并尽量自动返回流光影院"
+                    canRequest,Modifier.fillMaxWidth()) {
+                    when {
+                        site.installedClient(context) == null -> hint = "未找到已验证的客户端，请用另一台设备扫码。"
+                        canOpenDirectly || (code == null && site != LoginSite.ALI) -> startClient(saveFirst = false)
+                        else -> scan()
+                    }
+                }
+                if (installedPkg != null && canOpenDirectly && !verifying) {
+                    Action("保存二维码并打开${site.clientName}", Icons.Outlined.QrCodeScanner, false,
+                        canRequest,Modifier.fillMaxWidth()) { scan() }
+                }
+                if (hint.isNotEmpty()) Text(hint,style=typography.bodySmall,color=palette.onSurfaceVariant,
+                    modifier=Modifier.semantics { liveRegion=LiveRegionMode.Polite })
+                if (installedPkg != null && !model.store.flag("private")) {
+                    TextButton({ returnSettings = !returnSettings }) {
+                        Text(if (returnSettings) "收起返回设置" else "授权后未自动返回或没看到提醒？")
+                    }
+                    if (returnSettings) {
+                        Text("在「授权完成提醒」通知类别中允许悬浮通知。授权成功、失败或过期时都能收到提醒，显示方式由系统决定。",style=typography.bodySmall)
+                        Action("授权完成提醒",Icons.Outlined.Notifications,modifier=Modifier.fillMaxWidth()) {
+                            guide.explain(PermissionUse.HeadsUp, settings = true) {
+                                NotificationChannels.ensure(context)
+                                if (!SystemIntegration.openNotificationSettings(context,NotificationChannels.AUTH))
+                                    SystemIntegration.openNotificationSettings(context)
                             }
-                            Handoff.NO_APP -> "未找到已验证的${site.clientName}，请保存二维码到相册并用客户端扫一扫，或用另一台设备扫码。"
-                            Handoff.UNSUPPORTED -> if (site == LoginSite.ALI) {
-                                saveQr(challenge, launchAfter = true)
-                                "已自动保存阿里云盘二维码并打开扫一扫，请在客户端确认授权；完成后将自动通知并返回"
-                            } else {
-                                "此版本的${site.clientName}不支持直达授权页，可点击下方「保存并打开客户端」从相册扫码。"
+                        }
+                        if (SystemIntegration.isXiaomi(context)) {
+                            Text("如需自动返回，可在「其他权限」中允许「后台弹出界面」。如果系统仍限制自动返回，点按通知即可。",style=typography.bodySmall)
+                            Action("查看其他权限",Icons.AutoMirrored.Outlined.OpenInNew,modifier=Modifier.fillMaxWidth()) {
+                                guide.explain(PermissionUse.Return, settings = true) {
+                                    if (!SystemIntegration.openBackgroundStartSettings(context)) model.alert("无法打开权限设置")
+                                }
                             }
                         }
                     }
                 }
-                if (installedPkg != null && code != null && seconds > 0 && !verifying) {
-                    Action("保存二维码并打开${site.clientName}", Icons.Outlined.QrCodeScanner, false,
-                        !saving, Modifier.fillMaxWidth()) {
-                        ensureNotificationPermission()
-                        code?.let { saveQr(it, launchAfter = true) }
-                    }
-                }
-                if (hint.isNotEmpty()) Text(hint,style=typography.bodySmall,color=palette.onSurfaceVariant,
-                    modifier=Modifier.semantics { liveRegion=LiveRegionMode.Polite })
             }
             if (site.provider?.browser == true) {
                 Action("网页登录",Icons.Outlined.Language,enabled=!verifying,modifier=Modifier.fillMaxWidth()) {

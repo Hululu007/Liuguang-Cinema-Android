@@ -103,29 +103,9 @@ internal fun LoginSite.launchVerifiedClient(context: Context): Boolean {
     return runCatching { context.startActivity(intent); true }.getOrDefault(false)
 }
 
-/** Opens the verified official client's scanner when supported; otherwise launches the verified client itself. */
-internal fun LoginSite.openScannerOrClient(context: Context): Boolean {
-    val pm = context.packageManager
-    if (this == LoginSite.ALI) {
-        val pkg = installedClient(context)
-        if (pkg != null) {
-            for (link in listOf("smartdrive://scan", "alipan://scan")) {
-                val base = Intent(Intent.ACTION_VIEW, link.toUri()).setPackage(pkg)
-                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                val component = runCatching {
-                    @Suppress("DEPRECATION")
-                    pm.queryIntentActivities(base, PackageManager.MATCH_DEFAULT_ONLY)
-                        .firstOrNull { it.activityInfo?.let { info ->
-                            info.packageName == pkg && info.exported && info.enabled && info.applicationInfo.enabled
-                        } == true }?.activityInfo?.let { ComponentName(it.packageName, it.name) }
-                }.getOrNull() ?: continue
-                if (runCatching { context.startActivity(base.setComponent(component)); true }.getOrDefault(false))
-                    return true
-            }
-        }
-    }
-    return launchVerifiedClient(context)
-}
+// Ali accepts arbitrary smartdrive:// links at its router, then immediately closes
+// unsupported routes. The verified launcher is the reliable fallback after album export.
+internal fun LoginSite.openScannerOrClient(context: Context): Boolean = launchVerifiedClient(context)
 
 internal fun Provider.loginHost(uri: Uri): Boolean = !server && uri.scheme == "https" &&
     uri.userInfo == null && (uri.port == -1 || uri.port == 443) && uri.host?.lowercase()?.domain(realm) == true
@@ -153,7 +133,15 @@ internal enum class Handoff { SENT, NO_APP, UNSUPPORTED }
 
 /** Only the generated code can supply a destination. Never launch an app homepage,
  * intent from a web page, generic chooser, store or browser fallback. */
-internal fun LoginCode.authorize(context: Context): Handoff {
+internal fun LoginCode.authorize(context: Context, handoff: ClientAuthorization? = null): Handoff =
+    route(context) { intent ->
+        if (handoff != null) handoff.launch(intent) else context.startActivity(intent)
+    }
+
+/** Resolve the actual signed package before requesting permissions or starting a watch. */
+internal fun LoginCode.directAvailable(context: Context): Boolean = route(context) { } == Handoff.SENT
+
+private fun LoginCode.route(context: Context, launch: (Intent) -> Unit): Handoff {
     val pm = context.packageManager
     val host = content.toUri().host.orEmpty()
     return deliver({ app -> app.signedByPublisher(pm) || app.verifiedHost(context,host) },
@@ -163,7 +151,7 @@ internal fun LoginCode.authorize(context: Context): Handoff {
                 .firstOrNull { it.activityInfo?.let { info ->
                     info.packageName == intent.`package` && info.exported && info.enabled && info.applicationInfo.enabled
                 } == true }?.activityInfo?.let { ComponentName(it.packageName,it.name) }
-        },context::startActivity)
+        },launch)
 }
 
 internal fun LoginCode.deliver(trust: (DriveApp) -> Boolean, resolve: (Intent) -> ComponentName?,

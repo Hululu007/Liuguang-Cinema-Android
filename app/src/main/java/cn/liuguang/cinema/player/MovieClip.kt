@@ -110,7 +110,7 @@ internal object MovieClip {
                             val stream = Writer(encoder,mux,info,rects)
                             stream.transfer(source,decoder,start,end,progress)
                             source.unselectTrack(video)
-                            val samples = if (sound != null && audio != null) audioPackets(source,audio,mux,sound,stream.first,end) else 0
+                            val samples = if (sound != null) audioPackets(source,audio,mux,sound,stream.first,end) else 0
                             mux.stop()
                             Result(stream.frames,samples,rects != null,name)
                         } finally { mux.release() }

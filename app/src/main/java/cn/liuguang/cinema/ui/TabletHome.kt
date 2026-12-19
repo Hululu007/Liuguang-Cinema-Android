@@ -23,24 +23,27 @@ import cn.liuguang.cinema.data.*
     val site = model.selected
     val page = model.page
     val films = page.current.films
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.libraryRevision.collectAsState()
     val history = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(8) }
     val repositories by model.catalog.entries.collectAsState()
     val live = repositories.onlyLive()
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }
-    var view by remember(site?.hash) { mutableStateOf(CatalogLayout.saved(model.store,"tablet."+site?.hash)) }
+    val tools = remember(site,films) { site.toolPage(films) }
+    var view by remember(site?.hash,tools) {
+        mutableStateOf(CatalogLayout.saved(model.store,"tablet."+site?.hash,CatalogLayout.default(site,tools)))
+    }
     val filters = page.home.filtersFor(page.category).filter { site?.filterable == true && it.options.isNotEmpty() }
     val bottom = phoneDockClearance
     val edge = layout.edge
     BoxWithConstraints(Modifier.fillMaxSize().testTag("tablet-home").padding(horizontal = edge)) {
         val stageLimit = (maxHeight-137.dp).coerceAtLeast(265.dp)
         val hasSpace = maxWidth >= 730.dp && maxHeight >= 400.dp && maxWidth >= 608.dp * scale.coerceAtLeast(1f)
-        val landing = page.category.isEmpty() && filters.isEmpty()
+        val landing = page.category.isEmpty() && filters.isEmpty() && !tools
         val split = hasSpace && (site == null || filters.isNotEmpty() || landing && films.size >= 4)
         val featured = when {
             !landing || films.size <= 2 -> emptyList()
-            split -> films.take(if (films.size >= 10) 3 else 1)
-            else -> films.take(1)
+            split -> films.take(if (films.size >= 10) 3 else 1).takeWhile { !it.target(site).tool }
+            else -> films.take(1).takeWhile { !it.target(site).tool }
         }
         NextCatalog(model,state,films.size - featured.size)
         val left = (maxWidth*.36f).coerceIn(284.dp,410.dp)
@@ -99,7 +102,7 @@ import cn.liuguang.cinema.data.*
                                 Spotlight(model,featured,Modifier.fillMaxWidth().height(h).clip(largeRadius).testTag("vod-featured"))
                             }
                             if(history.isNotEmpty()) {
-                                item("history") { Section("继续观看",action="全部") { model.libraryTab=0; model.go(Screen.Library) } }
+                                item("history") { Section("继续观看",action="全部") { model.go(Screen.History) } }
                                 items(history,key={ "last."+it.identity }) { film ->
                                     val resume = remember(revision,film.identity) { model.store.resume(film) }
                                     Row(Modifier.fillMaxWidth().focusRing().clip(radius).clickable { model.open(film,playNow=true) },

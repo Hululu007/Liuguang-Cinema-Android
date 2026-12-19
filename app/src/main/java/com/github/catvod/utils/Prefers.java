@@ -3,12 +3,9 @@ package com.github.catvod.utils;
 import android.content.Context;
 import android.content.SharedPreferences;
 import com.github.catvod.Init;
-import java.util.Map;
-import java.util.concurrent.ConcurrentHashMap;
 
-/** Standard CatVod preference facade. Falls back to process memory when no app context exists. */
+/** Standard CatVod preference facade. Keep any fallback scoped to its owning directory. */
 public final class Prefers {
-    private static final Map<String, String> FALLBACK = new ConcurrentHashMap<>();
     private Prefers() {}
     private static SharedPreferences prefs() {
         Context context = Init.context();
@@ -23,7 +20,8 @@ public final class Prefers {
         if (prefs != null) {
             try { return prefs.getString(key, fallback); } catch (Throwable ignored) { /* fall through */ }
         }
-        return FALLBACK.getOrDefault(key, fallback);
+        Local.Scope scope = Local.current();
+        synchronized (scope) { return scope.fallback.getOrDefault(key, fallback); }
     }
     public static void put(String key, String value) {
         if (key == null || key.length() > 256) return;
@@ -32,8 +30,11 @@ public final class Prefers {
         if (prefs != null) {
             try { prefs.edit().putString(key, next).apply(); return; } catch (Throwable ignored) { /* fall through */ }
         }
-        if (FALLBACK.size() >= 256 && !FALLBACK.containsKey(key)) return;
-        FALLBACK.put(key, next);
+        Local.Scope scope = Local.current();
+        synchronized (scope) {
+            if (scope.fallback.size() >= 256 && !scope.fallback.containsKey(key)) return;
+            scope.fallback.put(key, next);
+        }
     }
     public static int getInt(String key, int fallback) {
         try { return Integer.parseInt(get(key, String.valueOf(fallback))); } catch (Exception ignored) { return fallback; }
@@ -55,11 +56,15 @@ public final class Prefers {
     public static String getString(String key, String fallback) { return get(key, fallback); }
     public static void putString(String key, String value) { put(key, value); }
     public static void remove(String key) { put(key, ""); }
+    public static void clearFallback() {
+        Local.Scope scope = Local.current();
+        synchronized (scope) { scope.fallback.clear(); }
+    }
     public static void clear() {
         SharedPreferences prefs = prefs();
         if (prefs != null) {
             try { prefs.edit().clear().apply(); } catch (Throwable ignored) { /* ignore */ }
         }
-        FALLBACK.clear();
+        clearFallback();
     }
 }

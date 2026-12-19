@@ -72,7 +72,97 @@ class Step5PlatformWidgetTest {
         )
         assertEquals("投屏 42%", FocusIslandNotifier.pillText(castPayload))
         assertEquals("正在接收投屏", castPayload.state)
-        assertEquals(listOf("media_playback", "site_link", "downloads", "updates", "live_island_v2"), NotificationChannels.all)
+        assertEquals(listOf("media_playback", "site_link", "downloads", "updates", "live_island_v2", "auth_waiting", "auth_complete"), NotificationChannels.all)
+    }
+
+    @Test fun focusBudgetIncludesEscapedMetadataAndSupplementaryCharacters() {
+        for (text in listOf("长标题", "\uD840\uDC00", "\"\\", "\u2028\u2029", "汉\uD840\uDC00\"\\")) {
+            for (validIdentifiers in listOf(true, false)) {
+                val payload = FocusPayload(
+                    id = if (validIdentifiers) "i".repeat(48) else text.repeat(1000),
+                    channel = if (validIdentifiers) "c".repeat(64) else text.repeat(1000),
+                    title = text.repeat(1000), content = text.repeat(1000), state = text.repeat(1000),
+                    progress = 42, smallText = text.repeat(1000),
+                    shareTitle = text.repeat(1000), shareContent = text.repeat(1000), shareText = text.repeat(1000)
+                )
+                val json = FocusIslandNotifier.buildParamJson(payload, "p".repeat(128))
+                assertTrue("oversized escaped focus payload", json.toByteArray(Charsets.UTF_8).size <= 3072)
+                val root = JSONObject(json)
+                assertNotNull(root.getJSONObject("param_v2").getJSONObject("param_island"))
+                assertEquals(42, root.getJSONObject("progressInfo").getInt("progress"))
+                assertTrue(FocusIslandNotifier.pillText(payload).length <= 11)
+                val pill = FocusIslandNotifier.pillText(payload)
+                assertFalse("pill must not end in half a supplementary character", pill.last().isHighSurrogate())
+            }
+        }
+    }
+
+    @Test fun focusProgressColorsAndUnknownVisibilityFollowRealState() {
+        val downloading = FocusIslandNotifier.downloadPayload("测试", 42, 100)
+        val paused = downloading.copy(state = "已暂停")
+        val complete = FocusIslandNotifier.downloadPayload("测试", 100, 100)
+        val link = FocusIslandNotifier.linkPayload(true, "已连接 测试电脑")
+        val auth = FocusIslandNotifier.authCompletePayload("测试客户端")
+        val waiting = FocusIslandNotifier.authPendingPayload("")
+        val failed = FocusIslandNotifier.authFailurePayload("测试客户端",false)
+        val expired = FocusIslandNotifier.authFailurePayload("测试客户端",true)
+        for (result in listOf(failed,expired)) {
+            assertTrue(result.floatOnUpdate && !result.indeterminate)
+            assertEquals(auth.channel,result.channel)
+            assertEquals("",result.shareText)
+            assertEquals(FocusIslandNotifier.Tone.ACTION,FocusIslandNotifier.tone(result))
+            assertTrue(JSONObject(FocusIslandNotifier.buildParamJson(result)).toString().contains("\"enableFloat\":true"))
+        }
+        assertTrue(failed.title.contains("失败"))
+        assertTrue(expired.title.contains("过期"))
+        assertTrue(auth.channel != waiting.channel)
+        assertTrue(waiting.indeterminate)
+        assertFalse(waiting.floatOnUpdate)
+        assertTrue(auth.floatOnUpdate)
+        assertTrue(JSONObject(FocusIslandNotifier.buildParamJson(auth)).toString().contains("\"enableFloat\":true"))
+        for ((payload, color) in listOf(downloading to "#FF7464", paused to "#B6BDC9",
+            complete to "#6AD9B8", link to "#A2BCFF", auth to "#6AD9B8")) {
+            val root = JSONObject(FocusIslandNotifier.buildParamJson(payload))
+            val info = root.getJSONObject("progressInfo")
+            assertEquals(color, info.getString("colorProgress"))
+            assertEquals(color, info.getString("colorProgressEnd"))
+            assertEquals(FocusIslandNotifier.percent(payload) >= 0, info.getBoolean("show"))
+        }
+        for (payload in listOf(FocusIslandNotifier.downloadPayload("测试", 10, 0),
+            downloading.copy(indeterminate = true), link, auth)) {
+            val root = JSONObject(FocusIslandNotifier.buildParamJson(payload))
+            val info = root.getJSONObject("progressInfo")
+            assertFalse(info.getBoolean("show"))
+            val big = root.getJSONObject("param_island").getJSONObject("bigIslandArea")
+            assertEquals(-1, big.getInt("progress"))
+            val small = root.getJSONObject("param_island").getJSONObject("smallIslandArea")
+                .getJSONObject("combinePicInfo").getJSONObject("progressInfo")
+            assertFalse(small.getBoolean("show"))
+        }
+        val demo = FocusIslandNotifier.buildParamJson(FocusIslandNotifier.previewPayload(100))
+        assertTrue(demo.contains("演示结束"))
+        assertFalse(demo.contains("更新正常"))
+        val authJson = FocusIslandNotifier.buildParamJson(auth)
+        assertFalse(authJson.contains("账号"))
+        assertEquals("", JSONObject(authJson).getJSONObject("param_island")
+            .getJSONObject("shareData").getString("shareContent"))
+    }
+
+    @Test fun nativeMediaNotificationAndBrandResourceRemainTheSinglePlaybackSurface() {
+        val playback = source("src/main/java/cn/liuguang/cinema/player/PlaybackService.kt",
+            "app/src/main/java/cn/liuguang/cinema/player/PlaybackService.kt",
+            "../app/src/main/java/cn/liuguang/cinema/player/PlaybackService.kt")
+        val provider = playback.substringAfter("private inner class CinemaNotificationProvider")
+            .substringBefore("override fun onTaskRemoved")
+        assertTrue(provider.contains("return base.createNotification(session, mediaButtonPreferences, actionFactory, callback)"))
+        assertFalse(provider.contains("FocusIslandNotifier.augment"))
+        assertFalse(playback.contains("updatePlaybackIsland("))
+        val focus = source("src/main/java/cn/liuguang/cinema/platform/FocusIslandNotifier.kt",
+            "app/src/main/java/cn/liuguang/cinema/platform/FocusIslandNotifier.kt",
+            "../app/src/main/java/cn/liuguang/cinema/platform/FocusIslandNotifier.kt")
+        assertTrue(focus.contains("context.getDrawable(R.drawable.notification)"))
+        assertFalse(focus.contains("setColorized(true)"))
+        assertFalse(focus.contains("setCustomContentView("))
     }
 
     @Test fun shareSanitizesCredentialsLocalPathsAndClassifiesInbound() {
@@ -173,6 +263,7 @@ class Step5PlatformWidgetTest {
         assertFalse(native.hyperOs)
         assertFalse(native.miui)
         assertTrue(native.osLabel.contains("Android"))
+        assertFalse("Do not label every non-Xiaomi OEM as stock Android", native.osLabel.contains("原生"))
 
         val manifest = source("src/main/AndroidManifest.xml", "app/src/main/AndroidManifest.xml",
             "../app/src/main/AndroidManifest.xml")

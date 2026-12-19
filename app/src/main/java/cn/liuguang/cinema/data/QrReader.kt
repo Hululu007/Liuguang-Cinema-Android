@@ -44,7 +44,9 @@ internal object QrReader {
     fun readImage(context: Context, uri: Uri): String? {
         val resolver = context.contentResolver
         val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, bounds) } ?: return null
+        // Bounds-only decoding deliberately returns null even for a valid image.
+        val stream = resolver.openInputStream(uri) ?: return null
+        stream.use { BitmapFactory.decodeStream(it, null, bounds) }
         if (bounds.outWidth !in 1..12000 || bounds.outHeight !in 1..12000) return null
         var sample = 1
         while (bounds.outWidth / sample > 1600 || bounds.outHeight / sample > 1600 ||

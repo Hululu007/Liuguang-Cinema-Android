@@ -9,8 +9,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
-import androidx.compose.ui.semantics.*
-import androidx.compose.ui.text.font.FontWeight
+import cn.liuguang.cinema.data.TextSizes
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.player.*
@@ -28,19 +27,18 @@ import kotlin.math.roundToInt
         FlowRow(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
             pages.forEachIndexed { i,name -> Tag(name,i==tab) { tab=i } }
         }
-        AnimatedContent(tab,transitionSpec={
-            fadeIn(tween(if (reduce) 0 else 140)) togetherWith fadeOut(tween(if (reduce) 0 else 85)) using
-                SizeTransform(clip=true) { _,_ -> tween(if (reduce) 0 else 180,easing=glide) }
-        },label="弹幕选项") { selected ->
+        JoinedPages(tab,pages.indices.toList(),Modifier.fillMaxWidth()
+            .animateContentSize(tween(if (reduce) 0 else 165,easing=panelEase)),
+            onSwipe={ tab=it },wrap=true) { selected ->
             Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)) {
                 when(selected) {
-                    0 -> DanmakuAppearance(current) { it.write(store) }
+                    0 -> DanmakuAppearance(current) { it.write(store,current) }
                     1 -> {
                         Panel {
-                            Toggle("滚动弹幕","包括反向滚动",current.scroll) { current.copy(scroll=it).write(store) }
-                            Toggle("顶部弹幕",checked=current.top) { current.copy(top=it).write(store) }
-                            Toggle("底部弹幕","固定在所选区域下沿",current.bottom) { current.copy(bottom=it).write(store) }
-                            Toggle("彩色弹幕","按来源颜色筛选，再应用统一配色",current.colorful) { current.copy(colorful=it).write(store) }
+                            Toggle("滚动弹幕","包括反向滚动",current.scroll) { current.copy(scroll=it).write(store,current) }
+                            Toggle("顶部弹幕",checked=current.top) { current.copy(top=it).write(store,current) }
+                            Toggle("底部弹幕","固定在所选区域下沿",current.bottom) { current.copy(bottom=it).write(store,current) }
+                            Toggle("彩色弹幕","按来源颜色筛选，再应用统一配色",current.colorful) { current.copy(colorful=it).write(store,current) }
                         }
                         if (!current.scroll && !current.top && !current.bottom) Text("已隐藏所有弹幕类型",color=palette.error)
                     }
@@ -62,17 +60,22 @@ import kotlin.math.roundToInt
 @Composable private fun DanmakuAppearance(s: DanmakuStyle, set: (DanmakuStyle)->Unit) {
     Panel {
         Column(Modifier.padding(10.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
-            StepOption("不透明度",(s.alpha/2.55).roundToInt(),20,100,5,"${(s.alpha/2.55).roundToInt()}%") {
-                set(s.copy(alpha=DanmakuStyle.opacity(it)))
+            var opacity by remember(s.alpha) { mutableStateOf<Float?>(null) }
+            SettingRail("弹幕字号",s.size,TextSizes.comments,1f,"dm-size",
+                display={ railNumber(it)+" sp" },
+                preview={ CaptionSample(it,s,opacity ?: (s.alpha/255f)) }) {
+                set(s.copy(size=it))
             }
-            StepOption("弹幕字号",s.size,14,36,2,"${s.size} sp") { set(s.copy(size=it)) }
-            val seconds=(s.advanceMs/1000f).toString().removeSuffix(".0").removePrefix("-")
-            val hint=when {
-                s.advanceMs>0 -> "提前 $seconds 秒"
-                s.advanceMs<0 -> "延后 $seconds 秒"
-                else -> "同步"
+            SettingRail("不透明度",s.alpha*100f/255f,20f..100f,1f,"dm-opacity",
+                display={ railNumber(it,1)+"%" },onDraft={ opacity=it?.div(100f) }) {
+                set(s.copy(alpha=(it*255f/100f).roundToInt().coerceIn(51,255)))
             }
-            StepOption("时间轴偏移",s.advanceMs,-15000,15000,500,hint) { set(s.copy(advanceMs=it)) }
+            SettingRail("时间轴偏移",s.advanceMs.toFloat(),-15000f..15000f,100f,"dm-time",
+                display={ ms ->
+                    val delta = ms.roundToInt()
+                    if (delta == 0) "同步" else (if (delta > 0) "提前 " else "延后 ") +
+                        railNumber(kotlin.math.abs(delta)/1000f,3)+" 秒"
+                }) { set(s.copy(advanceMs=it.roundToInt())) }
             if (s.advanceMs!=0) TextButton({ set(s.copy(advanceMs=0)) }) { Text("恢复同步") }
         }
     }
@@ -95,26 +98,6 @@ import kotlin.math.roundToInt
         Text(label,style=typography.titleMedium)
         FlowRow(horizontalArrangement=Arrangement.spacedBy(5.dp)) {
             labels.forEachIndexed { i,text -> Tag(text,i==selected) { if (i!=selected) action(i) } }
-        }
-    }
-}
-
-@Composable private fun StepOption(label: String, value: Int, low: Int, high: Int, step: Int, hint: String, change: (Int)->Unit) {
-    Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-        Text(label,Modifier.weight(1f),style=typography.titleMedium)
-        Text(hint,style=typography.labelLarge,fontWeight=FontWeight.Bold,color=palette.primary)
-    }
-    Row(verticalAlignment=Alignment.CenterVertically) {
-        IconButton({ change(low+((value-low-1)/step)*step) },Modifier.focusRing(),enabled=value>low) {
-            Icon(Icons.Outlined.Remove,"减小$label")
-        }
-        Slider(value.toFloat(),{ raw ->
-            val next=(low+((raw-low)/step).roundToInt()*step).coerceIn(low,high)
-            if (next!=value) change(next)
-        },modifier=Modifier.weight(1f).focusRing().semantics { contentDescription=label; stateDescription=hint },
-            valueRange=low.toFloat()..high.toFloat(),steps=(high-low)/step-1)
-        IconButton({ change(low+((value-low)/step+1)*step) },Modifier.focusRing(),enabled=value<high) {
-            Icon(Icons.Outlined.Add,"增大$label")
         }
     }
 }

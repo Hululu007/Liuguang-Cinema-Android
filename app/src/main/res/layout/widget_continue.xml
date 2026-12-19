@@ -9,6 +9,7 @@
 
     <LinearLayout
         android:id="@+id/widgetContinueContent"
+        android:visibility="gone"
         android:layout_width="match_parent"
         android:layout_height="match_parent"
         android:orientation="vertical">
@@ -23,7 +24,7 @@
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
                 android:layout_weight="1"
-                android:text="流光影院 · 继续观看"
+                android:text="@string/widget_continue_header"
                 android:textColor="@color/widget_text_secondary"
                 android:textSize="11sp" />
 
@@ -31,7 +32,6 @@
                 android:id="@+id/widgetContinuePercent"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="42%"
                 android:textColor="@color/widget_accent"
                 android:textSize="12sp"
                 android:textStyle="bold" />
@@ -44,7 +44,6 @@
             android:layout_marginTop="6dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="最近观看的影片"
             android:textColor="@color/widget_text_primary"
             android:textSize="18sp"
             android:textStyle="bold" />
@@ -56,7 +55,6 @@
             android:layout_marginTop="2dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="第 1 集 · 点击继续播放"
             android:textColor="@color/widget_text_secondary"
             android:textSize="12sp" />
 
@@ -67,7 +65,7 @@
             android:layout_height="6dp"
             android:layout_marginTop="8dp"
             android:max="100"
-            android:progress="42"
+            android:progress="0"
             android:progressDrawable="@drawable/widget_progress" />
 
         <TextView
@@ -77,7 +75,6 @@
             android:layout_marginTop="6dp"
             android:ellipsize="end"
             android:maxLines="1"
-            android:text="点击继续观看"
             android:textColor="@color/widget_text_secondary"
             android:textSize="11sp" />
     </LinearLayout>
@@ -88,12 +85,12 @@
         android:layout_height="match_parent"
         android:gravity="center"
         android:orientation="vertical"
-        android:visibility="gone">
+        android:visibility="visible">
 
         <TextView
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="流光影院 · 继续观看"
+            android:text="@string/widget_continue_header"
             android:textColor="@color/widget_accent"
             android:textSize="12sp"
             android:textStyle="bold" />
@@ -103,7 +100,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:gravity="center"
-            android:text="还没有观看记录\n打开流光影院开始观影"
+            android:text="@string/widget_history_empty"
             android:textColor="@color/widget_text_primary"
             android:textSize="14sp" />
     </LinearLayout>

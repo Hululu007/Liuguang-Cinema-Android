@@ -6,7 +6,7 @@ import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
@@ -153,6 +153,9 @@ private val LinkPath.prompt get() = when (this) {
     select: (PathChoice) -> Unit, confirm: (Invitation) -> Unit
 ) {
     val context = LocalContext.current
+    val guide = rememberPermissionGuide(path)
+    val camera = rememberCameraAccess()
+    val scanOrigin = rememberScanAnchor()
     var code by remember { mutableStateOf("") }
     var manual by remember { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
@@ -272,14 +275,17 @@ private val LinkPath.prompt get() = when (this) {
                     requestRadio = null
                 }
             }
-            Crossfade(path, animationSpec = tween(if (LocalLayout.current.reduce) 0 else 160),label = "连接指引") { route ->
+            JoinedPages(path,PathChoice.entries,Modifier.fillMaxWidth().animateContentSize(
+                tween(if (LocalLayout.current.reduce) 0 else 150,easing=panelEase)),wrap=true) { route ->
                 Text(route.prompt, style = typography.bodyMedium, color = palette.onSurfaceVariant)
             }
             if (path == PathChoice.USB) {
                 Row(verticalAlignment=Alignment.CenterVertically) {
                     TextButton({
-                        runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
-                            .onFailure { model.alert("在设置中搜索开发者选项，打开 USB 调试") }
+                        guide.explain(PermissionUse.Developer, settings = true) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS)) }
+                                .onFailure { model.alert("在设置中搜索开发者选项，打开 USB 调试") }
+                        }
                     }) { Text("开发者选项") }
                     Text("无需共享网络",style=typography.bodySmall,color=palette.onSurfaceVariant)
                 }
@@ -293,7 +299,12 @@ private val LinkPath.prompt get() = when (this) {
             if (needsRadio) {
                 if (radioHint.isNotEmpty()) Text(radioHint, style=typography.bodySmall,color=palette.onSurfaceVariant)
                 if (!allowed && Build.VERSION.SDK_INT >= 31)
-                    Action("允许连接已配对的设备",Icons.Outlined.Bluetooth) { ask.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+                    Action("允许连接已配对的设备",Icons.Outlined.Bluetooth) {
+                        guide.explain(PermissionUse.Nearby) {
+                            runCatching { ask.launch(Manifest.permission.BLUETOOTH_CONNECT) }
+                                .onFailure { radioHint = "请在系统设置中检查附近设备权限" }
+                        }
+                    }
                 if (radios.isNotEmpty()) {
                     Panel {
                         for (computer in radios) {
@@ -307,8 +318,10 @@ private val LinkPath.prompt get() = when (this) {
                 }
                 Row {
                     TextButton({
-                        runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
-                            .onFailure { model.alert("请在系统设置中打开蓝牙") }
+                        guide.explain(PermissionUse.Nearby, settings = true) {
+                            runCatching { context.startActivity(Intent(Settings.ACTION_BLUETOOTH_SETTINGS)) }
+                                .onFailure { model.alert("请在系统设置中打开蓝牙") }
+                        }
                     }) { Text("蓝牙设置") }
                     if (allowed) TextButton({ reload++ }) { Text("刷新列表") }
                 }
@@ -327,12 +340,14 @@ private val LinkPath.prompt get() = when (this) {
                     if (!canPair && needsRadio) Text("请选择已配对的电脑，选择后无需重扫。",style=typography.bodySmall)
                 }
                 Action(if (scanned!=null) "核对电脑" else "扫描电脑配对码",Icons.Outlined.QrCodeScanner,true,
-                    scanned==null || canPair,Modifier.fillMaxWidth()) {
+                    scanned==null || canPair,Modifier.fillMaxWidth(),if (scanned == null) scanOrigin else null) {
                     if (scanned!=null) {
                         confirm(if (needsRadio) scanned.withRadio(device!!.address,path==PathChoice.RADIO) else scanned)
                         requestRadio=null
-                    } else runCatching { scanner.launch(scanOptions("扫描站点联动二维码")) }
-                        .onFailure { model.alert("无法打开相机，可改用配对串") }
+                    } else camera {
+                        runCatching { scanner.openScanner("扫描站点联动二维码",scanOrigin) }
+                            .onFailure { model.alert("无法打开相机，可改用配对串") }
+                    }
                 }
                 if (scanned!=null) TextButton({requestRadio=null}) { Text("换一个配对码") }
                 TextButton({ manual = !manual; requestRadio = null }) { Text(if (manual) "收起配对串" else "改用配对串") }
@@ -383,12 +398,16 @@ private val LinkPath.prompt get() = when (this) {
     var forget by remember { mutableStateOf(false) }
     var path by rememberSaveable(peer?.pin) { mutableStateOf(peer?.path ?: PathChoice.LAN) }
     var showScope by rememberSaveable { mutableStateOf(false) }
+    val guide = rememberPermissionGuide()
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (!granted) model.alert("可在系统设置中开启常驻通知，随时查看和停止连接")
     }
     fun notifyPermission() {
         if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED) permission.launch(Manifest.permission.POST_NOTIFICATIONS)
+            android.content.pm.PackageManager.PERMISSION_GRANTED) guide.explain(PermissionUse.Link) {
+            runCatching { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
+                .onFailure { model.alert("可在系统设置中开启联动通知") }
+        }
     }
     val connected = enabled && peer != null && status.startsWith("已连接")
     val controls: @Composable () -> Unit = {
@@ -401,7 +420,7 @@ private val LinkPath.prompt get() = when (this) {
                 Modifier.padding(bottom = 10.dp), style = typography.bodySmall,color = palette.onSurfaceVariant)
             Panel {
                 listOf(
-                    Triple(REPOS, "仓库", "补齐公共订阅，保留本机仓库和授权"),
+                    Triple(REPOS, "仓库", "分批补齐公共叶子订阅；集合入口需分别导入，保留本机授权"),
                     Triple(HISTORY, "播放记录", if (store.flag("private")) "无痕模式下暂停同步" else "按最近观看时间合并分集与进度"),
                     Triple(FAVORITES, "收藏", "合并点播收藏，删除只影响本机"),
                     Triple(PREFERENCES, "通用偏好", "主题、字号、动效、连播、续播、防息屏与自适应码率")
@@ -417,6 +436,9 @@ private val LinkPath.prompt get() = when (this) {
             Section("允许读取的站点", action = if (showScope) "收起" else "管理") { showScope = !showScope }
             val count = remember(generation,repositories) { model.catalog.sharedSites().size }
             Text("已允许 $count 个站点。搜索词会发送到对应站点，只向绑定的电脑返回目录和媒体信息。",
+                style = typography.bodySmall, color = palette.onSurfaceVariant)
+            if (count == 0 && repositories.isNotEmpty()) Text(
+                "设备配对成功不代表站点已就绪。请先在手机打开对应站点，按提示审查目录组件，再允许共享；电脑需使用同一订阅与配置。",
                 style = typography.bodySmall, color = palette.onSurfaceVariant)
             if (sites.isEmpty()) Hint("还没有可共享的站点。", "管理片源") { model.go(Screen.Sources) }
         }

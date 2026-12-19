@@ -32,7 +32,8 @@ import kotlin.math.abs
 
 @Composable fun Channels(model: CinemaModel) {
     val store = model.store
-    val library = remember(store) { WidgetEngine.installed(store) }
+    val installed = if (model.showing(Screen.Channel)) store.string("widgets") else null
+    val library = remember(store,installed) { if (installed == null) emptyList() else WidgetEngine.installed(store) }
     val layout = LocalLayout.current
     var boards by remember { mutableStateOf(Board.load(store)) }
     var current by remember { mutableStateOf(store.string("board.active")) }
@@ -115,7 +116,7 @@ import kotlin.math.abs
                 val state = key(board.id) { rememberLazyListState() }
                 LaunchedEffect(state) {
                     snapshotFlow { model.reselect }.drop(1).collect {
-                        if (board.shelves.isNotEmpty()) {
+                        if (model.showing(Screen.Channel) && board.shelves.isNotEmpty()) {
                             if (layout.reduce) state.scrollToItem(0) else state.animateScrollToItem(0)
                         }
                     }
@@ -268,7 +269,11 @@ import kotlin.math.abs
     var error by remember(shelf) { mutableStateOf("") }
     var category by remember { mutableStateOf<WidgetRow?>(null) }
     var target by remember { mutableStateOf<Pair<Module,Map<String,String>>?>(null) }
-    LaunchedEffect(shelf,revision,target) {
+    val shown = model.showing(Screen.Channel)
+    val local = shelf.widget.isEmpty()
+    val refresh = if (local && shelf.module !in listOf("history","favorites")) true else shown
+    LaunchedEffect(shelf,revision,target,refresh,widget) {
+        if (!refresh) return@LaunchedEffect
         error = ""
         try {
             rows = if (shelf.widget.isEmpty()) Shelf.offline(shelf.module,model.store)

@@ -53,7 +53,7 @@ import kotlinx.coroutines.delay
     }
 }
 
-@Composable internal fun TvBillboard(film: Film, saved: Resume, focus: TvFocus, modifier: Modifier,
+@Composable internal fun TvBillboard(film: Film, target: CatalogTarget, saved: Resume, focus: TvFocus, modifier: Modifier,
                                      play: () -> Unit, details: () -> Unit) {
     val layout = LocalLayout.current
     val scale = LocalDensity.current.fontScale
@@ -84,10 +84,20 @@ import kotlinx.coroutines.delay
                 if (tall) Spacer(Modifier.height(1.dp))
             }
             Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(13.dp)) {
-                TvCommand(if(resume) "继续观看" else "立即播放",Icons.Outlined.PlayArrow,
-                    Modifier.focusRequester(focus.primary).focusProperties { up=focus.tab },true,play)
-                TvCommand("详情",Icons.Outlined.Info,Modifier.focusProperties { up=focus.tab; down=focus.categories },action=details)
-                if(resume && !narrow) Text("上次看到 "+formatTime(saved.position),color=pearl.copy(.8f),style=typography.bodyMedium)
+                val primary = Modifier.focusRequester(focus.primary).focusProperties { up=focus.tab }
+                if (target == CatalogTarget.Video) {
+                    TvCommand(if(resume) "继续观看" else "立即播放",Icons.Outlined.PlayArrow,primary,true,play)
+                    TvCommand("详情",Icons.Outlined.Info,Modifier.focusProperties { up=focus.tab; down=focus.categories },action=details)
+                    if(resume && !narrow) Text("上次看到 "+formatTime(saved.position),color=pearl.copy(.8f),style=typography.bodyMedium)
+                } else {
+                    val icon = when (target) {
+                        CatalogTarget.Action -> Icons.Outlined.Tune
+                        CatalogTarget.Folder -> Icons.Outlined.Folder
+                        CatalogTarget.Wallpaper -> Icons.Outlined.Photo
+                        else -> Icons.Outlined.Info
+                    }
+                    TvCommand(target.label,icon,primary,true,details)
+                }
             }
         }
     }

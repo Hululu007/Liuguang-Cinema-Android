@@ -21,6 +21,17 @@ internal enum class LoginSite(val provider: Provider?, val clientName: String) {
 
     companion object {
         fun of(provider: Provider) = entries.single { it.provider == provider }
+        fun detect(text: String): LoginSite? {
+            val lower = text.lowercase()
+            return when {
+                "夸克" in text || "quark" in lower -> LoginSite.QUARK
+                Regex("(?<![a-z])uc(?![a-z])").containsMatchIn(lower) -> LoginSite.UC
+                "阿里" in text || "alipan" in lower || "aliyun" in lower -> LoginSite.ALI
+                "百度" in text || "baidu" in lower -> LoginSite.BAIDU
+                "哔哩" in text || "b站" in lower || "bilibili" in lower -> LoginSite.BILI
+                else -> null
+            }
+        }
     }
 }
 
@@ -32,6 +43,31 @@ internal class LoginCode private constructor(val site: LoginSite, val content: S
             val valid = matches(site,value,key)
             if (!valid && (png == null || site != LoginSite.BAIDU)) loginError()
             return LoginCode(site,if (valid) value else "",png)
+        }
+
+        /** Only a recognized provider challenge can be passed to its signed client.
+         * Never act on a repository's arbitrary URLs, intent strings, or redirects. */
+        internal fun fromSite(value: String, expected: LoginSite? = null): LoginCode? {
+            if (value.length !in 12..1600 || !value.startsWith("https://")) return null
+            val url = value.toHttpUrlOrNull() ?: return null
+            val site = LoginSite.entries.singleOrNull { it.owns(url.host) } ?: return null
+            if (expected != null && site != expected) return null
+            if (url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+                url.queryParameterNames.any { it in setOf("returnUrl","u","bizParams") } ||
+                url.queryParameter("callback")?.let { it != "close" } == true) return null
+            if (url.host == "b.quark.cn" && url.encodedPath != "/apps/DuJrlezmS/routes/EATJRLSvv" ||
+                url.host == "broccoli.uc.cn" && url.encodedPath != "/apps/ZY5qIZiK/routes/scan_confirm") return null
+            if (url.queryParameter("uc_biz_str")?.let { it != "S:custom|C:titlebar_fix" } == true) return null
+            val field = when (site) {
+                LoginSite.ALI -> "lgToken"
+                LoginSite.QUARK, LoginSite.UC -> "token"
+                LoginSite.BAIDU -> "sign"
+                LoginSite.BILI -> "qrcode_key"
+            }
+            val key = url.queryParameter(field) ?: return null
+            if (key.length !in 1..1024 || key.any { it !in '!'..'~' || it in "\\?#&:" } ||
+                !matches(site,value,key)) return null
+            return LoginCode(site,value,null)
         }
 
         internal fun matches(site: LoginSite, value: String, key: String): Boolean {
@@ -74,4 +110,5 @@ internal sealed interface LoginStep {
     class Drive(val account: Account) : LoginStep
     class Bili(val profile: BiliClient.Profile, val session: String) : LoginStep
 }
-internal fun codeExpired(): Nothing = throw UserProblem("二维码已失效，请刷新")
+internal class LoginExpired : UserProblem("二维码已失效，请刷新")
+internal fun codeExpired(): Nothing = throw LoginExpired()

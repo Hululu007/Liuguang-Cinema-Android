@@ -91,6 +91,7 @@ class LibraryTransferTest {
         ui.onNodeWithText("选择保存位置").performScrollTo().performClick()
         ui.onNodeWithText("两次输入的密码不同").assertExists()
         ui.onNodeWithContentDescription("关闭").performClick()
+        ui.onNodeWithTag("topic-Data-report").performClick()
         ui.onNodeWithText("预览并导出").performScrollTo().performClick()
         ui.waitUntil(10000) { ui.onAllNodesWithText("保存诊断文件").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithContentDescription("关闭").performClick()

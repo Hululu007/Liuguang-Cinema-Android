@@ -52,7 +52,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
     Row(Modifier.align(Alignment.TopCenter).fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,
         horizontalArrangement=Arrangement.spacedBy(13.dp)) {
         TvIcon(Icons.AutoMirrored.Outlined.ArrowBack,"返回",Modifier.focusRequester(top).focusProperties { down=if(hasTime) rail else focus }) { state.close() }
-        if(item.live) Text("直播",style=typography.labelLarge,color=tv.lightTrack)
+        if(item.live || engine.rollingWindow) Text("直播",style=typography.labelLarge,color=tv.lightTrack)
         Text(line,Modifier.weight(1f),color=pearl.copy(.92f),style=typography.titleMedium,
             maxLines=1,overflow=TextOverflow.Ellipsis)
         if (state.digits.isEmpty()) TvClock()
@@ -73,7 +73,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
                         }
                         true
                     }
-                }.focusProperties { up=top; down=focus }.focusRing(glassPill))
+                }.focusProperties { up=top; down=focus })
             Text(formatTime(state.duration),color=pearl,style=style)
         }
         Row(Modifier.fillMaxWidth().focusProperties { up=if(hasTime) rail else top; down=action },verticalAlignment=Alignment.CenterVertically,
@@ -104,7 +104,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
             verticalAlignment=Alignment.CenterVertically) {
             if (episodes)
                 TvAction(state,if(item.live) "频道" else "选集",Icons.AutoMirrored.Outlined.PlaylistPlay,choose) { state.drawer=Drawer.Episodes }
-            if (!item.live) TvAction(state,if(state.speed==1f) "倍速" else "${state.speed}×",Icons.Outlined.Speed,if(!episodes) choose else Modifier) { state.drawer=Drawer.Speed }
+            if (!item.live && !engine.rollingWindow) TvAction(state,if(state.speed==1f) "倍速" else "${state.speed}×",Icons.Outlined.Speed,if(!episodes) choose else Modifier) { state.drawer=Drawer.Speed }
             TvAction(state,if(item.audio) "音轨" else "画质",Icons.Outlined.Tune,if(!episodes && item.live) choose else Modifier) { state.drawer=Drawer.Tracks }
             if(state.canSwitch(item)) TvAction(state,"换源",Icons.Outlined.SwapHoriz) { state.drawer=Drawer.Sources }
             TvAction(state,if(item.audio) "歌词" else "字幕",Icons.Outlined.ClosedCaption) { state.captions() }

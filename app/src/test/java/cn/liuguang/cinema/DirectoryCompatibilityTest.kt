@@ -7,11 +7,99 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.runBlocking
+import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class DirectoryCompatibilityTest {
+    @Test fun proxyFallbackNeverRepeatsAnInheritedLocalHandler() {
+        val params = hashMapOf("do" to "seg")
+        val calls = mutableListOf<String>()
+        open class Legacy : com.github.catvod.crawler.Spider() {
+            override fun proxyLocal(query: MutableMap<String,String>): Array<Any?>? {
+                calls += "local"
+                return if (query["do"] == "ok") arrayOf(200,"text/plain","legacy") else null
+            }
+        }
+        class Both : Legacy() {
+            override fun proxy(query: MutableMap<String,String>): Array<Any?> {
+                calls += "proxy"
+                return arrayOf(200,"text/plain","new")
+            }
+        }
+        assertNull(Legacy().directoryProxy(params))
+        assertEquals(listOf("local"),calls)
+        calls.clear()
+        assertEquals("new",Both().directoryProxy(params)?.last())
+        assertEquals(listOf("local","proxy"),calls)
+        calls.clear()
+        assertEquals("legacy",Both().directoryProxy(hashMapOf("do" to "ok"))?.last())
+        assertEquals(listOf("local"),calls)
+    }
+
+    @Test fun nestedProxyKeepsExactSignedPayloadButCannotSelectAnotherSite() {
+        val raw = "proxy://do=seg&site=other&id=7+1&%73ite=wrong&p=site=inside&sig=z%2B4%3D#tag"
+        val expected = "http://127.0.0.1:18719/proxy?do=seg&id=7+1&p=site=inside&sig=z%2B4%3D&site=real"
+        assertEquals(expected,SpiderProxyServer.bound(raw,18719,"real"))
+        val output = SpiderProxyServer.rewriteM3u8("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"$raw\"\n$raw",
+            "https://example.org/live/index.m3u8",18719,"real")
+        assertTrue(output.contains("URI=\"$expected\""))
+        assertTrue(output.endsWith(expected))
+    }
+
+    @Test fun differentProvidersCanRunWhileSameAdapterWaitsAndCancellationReleasesItsLease() {
+        val count = java.util.concurrent.atomic.AtomicInteger()
+        val lru = RuntimeLru<String>(2) { count.incrementAndGet() }
+        val first = lru.acquire("jar","foo") { "archive" }
+        val other = java.util.concurrent.CompletableFuture<Boolean>()
+        val blocked = java.util.concurrent.CountDownLatch(1)
+        val canceled = java.util.concurrent.atomic.AtomicBoolean()
+        val waiter = Thread {
+            val parallel = lru.acquire("jar","bar") { error("second loader") }
+            try {
+                other.complete(parallel.value == first.value)
+                blocked.countDown()
+                val unexpected = lru.acquire("jar","foo") { error("stale loader") }
+                unexpected.release()
+                canceled.set(false)
+            } catch (_: InterruptedException) {
+                canceled.set(true)
+            } finally { parallel.release() }
+        }
+        waiter.start()
+        try {
+            assertTrue(other.get(3,java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue(blocked.await(1,java.util.concurrent.TimeUnit.SECONDS))
+            waiter.interrupt()
+            waiter.join(2000)
+            assertFalse(waiter.isAlive)
+            assertTrue(canceled.get())
+            lru.closeAll()
+            assertEquals(0,count.get())
+        } finally { first.release() }
+        assertEquals(1,count.get())
+    }
+
+    @Test fun concurrentNoticesNeverCrossSites() {
+        com.github.catvod.utils.Notify.show("first")
+        val other = java.util.concurrent.CompletableFuture.supplyAsync {
+            com.github.catvod.utils.Notify.show("second")
+            com.github.catvod.utils.Notify.consumeLast()
+        }
+        assertEquals("second",other.get(2,java.util.concurrent.TimeUnit.SECONDS))
+        assertEquals("first",com.github.catvod.utils.Notify.consumeLast())
+        assertEquals("",com.github.catvod.utils.Notify.consumeLast())
+    }
+
+    @Test fun spiderProxyRouteStaysBoundToCurrentSource() {
+        val base = com.github.catvod.spider.Proxy.getProxyUrlDo("play")
+        assertEquals("proxy://do=play",base)
+        assertEquals("http://127.0.0.1:18719/proxy?do=play&id=7",SpiderProxyServer.map("$base&id=7",18719))
+        val escaped = com.github.catvod.proxy.Proxy.getProxyUrlDo("片 库&site=another#")
+        assertTrue(escaped.endsWith("%26site%3Danother%23"))
+        assertFalse(escaped.contains("&site="))
+    }
     private val base = "https://example.org/box/root.json"
     private val site = Site(base,"book","频道",3,"csp_BiliGuard",ext=JSONObject()
         .put("json","https://example.org/bili.json").put("cookie","fixture-never-send"))
@@ -84,6 +172,46 @@ class DirectoryCompatibilityTest {
         assertEquals(3,count)
     }
 
+    @Test fun seasonAliasesShareOnlyOfficialSessionRequestsAndKeepDistinctSites() = runBlocking {
+        val queries = java.util.concurrent.atomic.AtomicInteger()
+        val directory = BiliDirectory { url, headers ->
+            assertTrue(url.startsWith("https://api.bilibili.com/"))
+            when {
+                "/spi" in url -> {
+                    assertFalse(headers.containsKey("Cookie"))
+                    """{"code":0,"data":{"b_3":"visitor123"}}"""
+                }
+                "/nav" in url -> """{"data":{"wbi_img":{"img_url":"https://example.com/${"a".repeat(32)}.jpg","sub_url":"https://example.com/${"b".repeat(32)}.jpg"}}}"""
+                "/pgc/view" in url -> {
+                    assertEquals("SESSDATA=local", headers["Cookie"])
+                    """{"code":0,"result":{"season_id":12,"title":"剧集","episodes":[{"aid":1,"cid":2,"id":3,"title":"01","badge":"会员"}]}}"""
+                }
+                else -> {
+                    queries.incrementAndGet()
+                    val guest = headers["Cookie"] == "buvid3=visitor123"
+                    if (!guest) assertEquals("SESSDATA=local; buvid3=visitor123",headers["Cookie"])
+                    if ("search_type=video" in url) """{"code":0,"data":{"result":[{"aid":8,"title":"投稿"}]}}"""
+                    else """{"code":0,"data":{"result":[{"season_id":${if (guest) 13 else 12},"title":"<em>剧集</em>"},{"season_id":"1?url","title":"无效"}]}}"""
+                }
+            }
+        }
+        val a = site.copy(api="csp_HBBiliYSCAT")
+        val b = site.copy(api="csp_BiliYsAmns", source="local-other")
+        assertTrue(a.bili && b.bili && !b.copy(api="csp_BiliYsAmnsOther").bili)
+        val query = CatalogRequest("search","剧集")
+        assertEquals(listOf("ss12","av8"),directory.query(a,query,userSession="local").films.map { it.id })
+        val other = directory.query(b,query,userSession="local")
+        assertTrue(other.films.all { it.site == b.hash })
+        assertEquals(3,queries.get())
+        assertEquals("bili:1:2:3",directory.query(b,CatalogRequest("detail","ss12"),userSession="local")
+            .films.single().lines.single().episodes.single().url)
+        assertEquals("ss13",directory.query(b,query,linked=true,userSession="local").films.first().id)
+        assertEquals(6,queries.get())
+        directory.clearSession()
+        directory.query(b,query,userSession="local")
+        assertEquals(9,queries.get())
+    }
+
     @Test fun verificationIsNotAnEmptySuccessfulSearch() = runBlocking {
         val directory = BiliDirectory { url, headers ->
             when {
@@ -101,6 +229,20 @@ class DirectoryCompatibilityTest {
         assertTrue(BiliDirectory.verificationUrl("1/{pg}").startsWith("https://space.bilibili.com/1/"))
     }
 
+    @Test fun searchKeepsOneSeriesQueryAlongsideRegularBiliVideo() {
+        val season = site.copy(key="series",api="csp_HBBiliYSCAT")
+        val mirror = site.copy(key="movie",api="csp_BiliYsAmns")
+        val sites = listOf(site,season,mirror,site.copy(key="video",api="csp_BiliCAT"))
+        assertEquals(listOf(mirror,site),searchOrder(sites,mirror,emptyList(),emptyMap()))
+        assertEquals(listOf(season),searchOrder(sites,site,emptyList(),emptyMap(),site))
+        assertEquals(listOf(site),searchOrder(sites,site,emptyList(),emptyMap(),season))
+    }
+    @Test fun nativeListAndSettingsRetainTheirOwnShelves() {
+        assertTrue(site.copy(api="csp_DouDouGuard").ownRecommendations)
+        assertTrue(site.copy(api="csp_PianDan").ownRecommendations)
+        assertTrue(site.copy(name="片单推荐",api="csp_Original").ownRecommendations)
+        assertFalse(site.copy(api="csp_Other").ownRecommendations)
+    }
     @Test fun aggregatePreservesSeparateSiteScopesAndInterleavesLargeShelves() {
         val v2 = site.copy(key="other",api="csp_BiliAmns")
         val a = (1..110).map { site.copy(key="s$it",api="csp_S$it") }
@@ -159,6 +301,22 @@ class DirectoryCompatibilityTest {
         assertFalse(Net.isPublicEndpoint("http://user:pass@example.org:25252/a.js"))
     }
 
+    @Test fun proxyDelegateCannotBorrowAHostOrSiblingArchive() {
+        val app = requireNotNull(JarFirstClassLoader::class.java.classLoader)
+        val host = object : ClassLoader(app) {}
+        val own = JarFirstClassLoader(host)
+        val other = JarFirstClassLoader(host)
+        assertFalse(own.permitsDelegate(app))
+        assertFalse(own.permitsDelegate(own))
+        assertFalse(own.permitsDelegate(host))
+        assertFalse(own.permitsDelegate(other))
+        assertFalse(own.permitsDelegate(object : ClassLoader(other) {}))
+        assertFalse(own.permitsDelegate(object : ClassLoader(null) {}))
+        assertTrue(own.permitsDelegate(object : ClassLoader(own) {}))
+        assertTrue(own.permitsDelegate(object : ClassLoader(host) {}))
+        assertTrue(own.permitsDelegate(object : ClassLoader(app) {}))
+    }
+
     @Test fun jarFirstClassLoaderKeepsFrameworkParentFirstAndTriesJarBeforeHost() {
         var lookups = 0
         val host = JarFirstClassLoader::class.java.classLoader ?: ClassLoader.getSystemClassLoader()
@@ -184,14 +342,141 @@ class DirectoryCompatibilityTest {
         assertFalse(loader.owns(String::class.java))
     }
 
-    @Test fun localImportRelaxesDeclaredDigestButDefaultVerifyStaysStrict() {
+    @Test fun localAutoApprovalStillRequiresTheDeclaredDigest() {
         val bytes = archive("classes.dex")
         val spec = DirectoryPackage.parse("https://example.org/local.jar;md5;${"0".repeat(32)}")
         assertThrows(UserProblem::class.java) { spec.verify(bytes) }
-        assertEquals(bytes.sha256(), spec.verify(bytes, strictChecksum = false))
+        assertEquals(bytes.sha256(), DirectoryPackage.parse("https://example.org/local.jar").verify(bytes))
         val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
         val zip = png + ByteArray(900_000) + bytes
         assertEquals(8 + 900_000, DirectoryPackage.zipOffset(zip))
+    }
+
+    @Test fun nativeCacheNeverCrossesSameSizeUpdatesAndRebuildsCorruptZip() {
+        val directory = java.nio.file.Files.createTempDirectory("cinema-component").toFile()
+        val lib = "libcatalog.so"
+        fun data(version: Int) = ByteArray(257) { (it + version).toByte() }
+        fun prepare(version: Int) = checkNotNull(DirectoryLibraries.prepareFile(
+            mapOf(lib to data(version)),directory,matched=true))
+        fun contents(file: java.io.File) = java.util.zip.ZipFile(file).use { zip ->
+            val entry = zip.getEntry("lib/$lib")
+            assertEquals(ZipEntry.STORED,entry.method)
+            zip.getInputStream(entry).use { it.readBytes() }
+        }
+        try {
+            val old = prepare(1)
+            val current = prepare(2)
+            assertArrayEquals(data(2),contents(current))
+            assertArrayEquals(data(1),contents(old))
+            assertEquals(current,prepare(2))
+            val damaged = current.readBytes()
+            damaged[16384] = (damaged[16384].toInt() xor 1).toByte()
+            assertTrue(current.setWritable(true,true))
+            current.writeBytes(damaged)
+            assertArrayEquals(data(2),contents(prepare(2)))
+            assertEquals(2,directory.listFiles()!!.size)
+        } finally {
+            directory.listFiles()?.forEach { it.setWritable(true,true) }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun extractedLibrariesOnlyReuseVerifiedNamesAndContents() {
+        val directory = java.nio.file.Files.createTempDirectory("cinema-native").toFile()
+        val files = mapOf("libdir.so" to byteArrayOf(3,4), "asset-v8.so" to byteArrayOf(8))
+        try {
+            assertNotEquals(DirectoryLibraries.cacheId(files),DirectoryLibraries.cacheId(files + ("libdir.so" to byteArrayOf(4,3))))
+            assertEquals(DirectoryLibraries.cacheId(files),DirectoryLibraries.cacheId(files.entries.reversed().associate { it.toPair() }))
+            assertNull(DirectoryLibraries.extractFiles(mapOf("../other.so" to byteArrayOf(8)),directory))
+            assertNull(DirectoryLibraries.prepareFile(mapOf("lib/name.so" to byteArrayOf(8)),directory,matched=true))
+            assertEquals(directory,DirectoryLibraries.extractFiles(files,directory))
+            val first = directory.resolve("libdir.so")
+            assertTrue(first.setWritable(true,true))
+            first.writeBytes(byteArrayOf(0,0))
+            assertEquals(directory,DirectoryLibraries.extractFiles(files,directory))
+            assertArrayEquals(files["libdir.so"],first.readBytes())
+        } finally {
+            directory.listFiles()?.forEach { it.setWritable(true,true) }
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun providerNoticesDoNotReplaceRealCategoriesOrBecomeFilms() {
+        val home = """{"class":[{"type_id":"own","type_name":"原站分类"}],"filters":{"own":[]},"data":{"list":[]}}"""
+        val loading = """{"vod_id":"1","vod_name":"爬虫组件加载中"}"""
+        val failed = """{"vod_id":"error","vod_name":"爬虫组件加载失败","vod_remarks":"检查组件更新并重启"}"""
+        for (notice in listOf(loading,failed)) {
+            val extra = """{"list":[$notice]}"""
+            val primary = home.replace("\"list\":[]","\"list\":[$notice]")
+            for (result in listOf(DirectoryHome.merge(home) { extra },DirectoryHome.merge(primary) { error("no duplicate query") })) {
+                val parsed = CatalogCodec.parse(result,site.hash)
+                assertEquals("own",parsed.categories.single().id)
+                assertTrue(parsed.films.isEmpty())
+                assertTrue(JSONObject(result).getJSONObject("filters").has("own"))
+            }
+        }
+        assertFalse(DirectoryPlaceholder.isPlaceholder("""{"list":[$loading,{"vod_id":"7","vod_name":"真实影片"}]}"""))
+        assertFalse(DirectoryPlaceholder.isPlaceholder("""{"list":[{"vod_id":"7","vod_name":"真实影片","vod_remarks":"字幕加载中"}]}"""))
+    }
+
+    @Test fun onlyUnambiguousLoadFailuresSurfaceWithoutAnotherBusyWait() {
+        val title = "组件加载失败"
+        val row = JSONObject().put("vod_name",title).put("vod_id","error")
+        fun result(data: JSONObject) = """{"data":{"result":[$data]}}"""
+        for (response in listOf(result(row),"[$row]",title)) {
+            assertEquals(DirectoryFault.UPDATE,DirectoryPlaceholder.status(response))
+            assertFalse(DirectoryPlaceholder.isPlaceholder(response))
+        }
+        for ((field,value) in listOf("vod_pic" to "poster","vod_id" to "https://example.org/item",
+            "vod_play_url" to "正片","vod_tag" to "action","action" to "open","vod_name" to "组件加载失败，点击登录")) {
+            assertNull(DirectoryPlaceholder.status(result(JSONObject(row.toString()).put(field,value))))
+        }
+        val home = """{"class":[{"type_id":"a","type_name":"目录"}]}"""
+        assertThrows(InterruptedException::class.java) { DirectoryHome.merge(home) { throw InterruptedException() } }
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            DirectoryHome.merge(home) { throw java.util.concurrent.CancellationException() }
+        }
+    }
+
+    @Test fun optionalRecommendationsMayLackANativeDependencyButRequiredCallsStillFail() {
+        val home = """{"class":[{"type_id":"15","type_name":"原始片单"}],"list":[]}"""
+        assertEquals(home,DirectoryHome.merge(home) { throw UnsatisfiedLinkError() })
+        assertThrows(NoClassDefFoundError::class.java) {
+            DirectoryHome.merge("{}") { throw NoClassDefFoundError() }
+        }
+        assertThrows(AssertionError::class.java) {
+            DirectoryHome.merge(home) { throw AssertionError() }
+        }
+        for (text in listOf("请稍候，正在加载中…","正在初始化，请稍等","应用正在加载...","…组件加载中…")) {
+            assertTrue(text,DirectoryPlaceholder.isPlaceholder(text))
+        }
+        for (text in listOf("加载","正在加载《电影》","正在加载中，点击登录","初始化","请稍候，加载已失败")) {
+            assertNull(text,DirectoryPlaceholder.status(text))
+        }
+    }
+
+    @Test fun networkVerificationStatusCannotMasqueradeAsAPosterOrEatAnAction() {
+        val row = JSONObject().put("vod_name","站点验证").put("vod_id","notice").put("vod_remarks","请稍后再刷新")
+        fun source(entry: JSONObject) = JSONObject().put("list",JSONArray().put(entry)).toString()
+        assertEquals("VERIFICATION",DirectoryPlaceholder.status(source(row))?.name)
+        val retry = JSONObject(row.toString()).put("vod_name","验证请求，请稍等…").put("vod_remarks","请稍后手动刷新！")
+        assertEquals("VERIFICATION",DirectoryPlaceholder.status(source(retry))?.name)
+        assertEquals("VERIFICATION",DirectoryPlaceholder.status(source(retry.put("vod_remarks","请稍后手动刷新当前页")))?.name)
+        assertNull(DirectoryPlaceholder.status(source(retry.put("vod_remarks","请稍后手动刷新并登录"))))
+        assertNull(DirectoryPlaceholder.status(source(retry.put("vod_remarks","请稍后手动刷新").put("vod_name","请扫码验证"))))
+        val home = """{"class":[{"type_id":"a","type_name":"片单"}]}"""
+        assertEquals(home,DirectoryHome.merge(home) { source(row) })
+        for (field in listOf("vod_tag","vod_play_url","action","vod_pic","url","qr","qrcode","link","type_id")) {
+            assertNull(field,DirectoryPlaceholder.status(source(JSONObject(row.toString()).put(field,"target"))))
+        }
+        for (text in listOf("扫码验证","点击验证","登录验证","验证，进入绑定","人机验证，点此搜索",
+            "验证授权","安全验证，打开浏览器","验证之路","验证！请先通过验证码")) {
+            assertNull(text,DirectoryPlaceholder.status(source(JSONObject(row.toString()).put("vod_name",text))))
+        }
+        assertNull(DirectoryPlaceholder.status(source(JSONObject(row.toString()).put("vod_remarks","验证中，点击重试"))))
+        assertNull(DirectoryPlaceholder.status(source(JSONObject(row.toString()).put("vod_id","https://example.org/login"))))
+        assertNull(DirectoryPlaceholder.status(source(JSONObject(row.toString()).put("vod_remarks","请稍后刷新或扫码验证"))))
+        assertNull(DirectoryPlaceholder.status("""{"list":[$row,{"vod_id":"movie","vod_name":"影片"}]}"""))
     }
 
     @Test fun placeholderLoadingListsAreDetectedButNormalCataloguesAreNot() {
@@ -207,7 +492,13 @@ class DirectoryCompatibilityTest {
         assertTrue(DirectoryInitPolicy.isWritableDclFailure(
             java.lang.reflect.InvocationTargetException(SecurityException("Writable dex file is not allowed")), 34))
         assertTrue(DirectoryInitPolicy.isWritableDclFailure(UnsatisfiedLinkError("writable"), 35))
-        assertFalse(DirectoryInitPolicy.isWritableDclFailure(SecurityException("x"), 33))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(SecurityException("Writable dex file"), 33))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(SecurityException("Permission denied"), 35))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(UnsatisfiedLinkError("Test optional entry only"), 35))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(UnsatisfiedLinkError("dlopen failed: wrong ELF class"), 35))
+        assertFalse(DirectoryInitPolicy.isWritableDclFailure(UnsatisfiedLinkError("not writable"), 35))
+        assertTrue(DirectoryInitPolicy.isWritableDclFailure(
+            java.lang.reflect.InvocationTargetException(UnsatisfiedLinkError("dlopen failed: writable file is not permitted")), 35))
         assertFalse(DirectoryInitPolicy.isWritableDclFailure(IllegalArgumentException("x"), 36))
     }
 
@@ -244,6 +535,53 @@ class DirectoryCompatibilityTest {
         assertEquals(LocalDirectoryPolicy.autoKey(local), LocalDirectoryPolicy.autoKey(otherSource))
         assertNotEquals(LocalDirectoryPolicy.autoKey(local),
             LocalDirectoryPolicy.autoKey(local.copy(jar = "https://example.org/other.jar")))
+    }
+
+    @Test fun localScriptAutoKeysIncludeRulesLanguageAndDigest() {
+        val script = Site(base,"js","脚本",3,"https://example.org/drpy.js",ext="https://example.org/a.js")
+        assertTrue(LocalDirectoryPolicy.needsAuto(script))
+        assertEquals(LocalDirectoryPolicy.autoKey(script),LocalDirectoryPolicy.autoKey(script.copy(source=base+"?b")))
+        assertNotEquals(LocalDirectoryPolicy.autoKey(script),LocalDirectoryPolicy.autoKey(script.copy(ext="https://example.org/b.js")))
+        assertNotEquals(LocalDirectoryPolicy.autoKey(script),LocalDirectoryPolicy.autoKey(script.copy(api="https://example.org/drpy.py")))
+        assertFalse(LocalDirectoryPolicy.needsAuto(script.copy(fromPeer=true)))
+        val jar = site.copy(api="csp_Test",jar="https://example.org/app.jar;md5;${"a".repeat(32)}")
+        assertNotEquals(LocalDirectoryPolicy.autoKey(jar),LocalDirectoryPolicy.autoKey(jar.copy(jar="https://example.org/app.jar")))
+        assertEquals(LocalDirectoryPolicy.autoKey(jar),LocalDirectoryPolicy.autoKey(jar.copy(jar="https://example.org/app.jar;MD5;${"A".repeat(32)}")))
+    }
+
+    @Test fun declaredCuratedComponentsKeepTheirRealDirectoryAndRefresh() {
+        val plain = Site(base,"douban","豆瓣",3,"csp_Douban")
+        assertTrue(plain.curated)
+        for (api in listOf("csp_Piandan","csp_PiandanGuard","csp_Doudou","csp_DoudouGuard",
+            "csp_Douban","csp_DoubanGuard","csp_DoubanAmns","csp_DoubanCat")) {
+            val original = plain.copy(api=api,jar="https://example.org/real.jar",ext=JSONObject().put("url","https://example.org/own-list.json"))
+            assertFalse("$api was redirected to Douban",original.curated)
+            assertTrue(original.requiresDirectory)
+            assertFalse(original.builtIn)
+        }
+        assertFalse(plain.copy(api="csp_Piandan").curated)
+        assertFalse(plain.copy(ext="https://example.org/custom.json").curated)
+        assertFalse(plain.copy(ext=JSONObject()).curated)
+    }
+
+    @Test fun homePreservesNativeListsAndOnlyRequestsFallbackForEmptyLists() {
+        for (raw in listOf("""[{"vod_id":"a","vod_name":"真实片单"}]""",
+            """{"data":{"result":[{"vod_id":"a","vod_name":"真实片单"}]},"pagecount":3}""")) {
+            assertEquals(raw,DirectoryHome.merge(raw) { error("unexpected homeVideoContent") })
+            assertEquals("真实片单",CatalogCodec.parse(DirectoryHome.merge(raw) { error("duplicate") },site.hash).films.single().name)
+        }
+        val home = """{"class":[{"type_id":"own","type_name":"原站分类"}],"data":{"list":[]}}"""
+        var calls = 0
+        val merged = DirectoryHome.merge(home) { calls++; """[{"vod_id":"fresh","vod_name":"原站新片"}]""" }
+        val page = CatalogCodec.parse(merged,site.hash)
+        assertEquals(1,calls)
+        assertEquals("own",page.categories.single().id)
+        assertEquals("fresh",page.films.single().id)
+        val offline = CatalogCodec.parse(DirectoryHome.merge(home) { error("offline") },site.hash)
+        assertEquals("own",offline.categories.single().id)
+        assertTrue(offline.films.isEmpty())
+        val denied = DirectoryHome.merge(home) { """{"code":403,"list":[{"vod_id":"ad","vod_name":"不应显示"}]}""" }
+        assertTrue(CatalogCodec.parse(denied,site.hash).films.isEmpty())
     }
 
     @Test fun biliVerificationStoresSessionAndTriggersOnRiskControl() = runBlocking {

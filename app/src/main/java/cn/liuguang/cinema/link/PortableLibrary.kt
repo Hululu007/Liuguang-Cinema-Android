@@ -101,24 +101,32 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             "dm.outline","dm.bold","dm.scroll","dm.top","dm.bottom","dm.colorful")
         private val values = mapOf(
             "size" to setOf("小","中","大"), "optics" to setOf("auto","rest","off"),
-            "theme" to setOf("system","classicLight","classicDark","summerLight","summerNight"),
+            "theme" to Appearance.fixed + "system",
+            Appearance.LIGHT to Appearance.lightKeys, Appearance.DARK to Appearance.darkKeys,
             "engine" to setOf("exo","ijk"), "decoder" to setOf("hardware","soft","auto"),
             "render" to setOf("surface","texture"), "aspect" to setOf("0","1","2","3"),
             "routes" to setOf("auto","retry","manual"), "color" to setOf("auto","hdr"),
             "backgroundMode" to setOf("pause","pip","audio"), "buffer" to setOf("1","2","3","4"),
             "speed" to setOf("0.5","0.75","1.0","1.25","1.5","1.75","2.0","2.5","3.0"),
-            "seek" to setOf("5","10","15","30"), "subSize" to setOf("14","16","19","22","26","30"),
-            "danmakuSize" to ((14..36 step 2).map { it.toString() } + "21").toSet(),
-            "danmakuAlpha" to ((20..100 step 5).map { ((it*255+50)/100).toString() } + "224").toSet(),
+            "seek" to setOf("5","10","15","30"),
             "dm.speed" to setOf("0.6","0.8","1.0","1.25","1.5"),
             "dm.area" to setOf("25","50","75","100"), "dm.density" to setOf("0","1","2","3"),
-            "dm.color" to setOf("0","1","2","3"), "dm.advance" to (-15000..15000 step 500).map { it.toString() }.toSet()
+            "dm.color" to setOf("0","1","2","3")
         )
-        private val fields = booleans + values.keys + setOf("intro","outro","scale")
+        private val fields = booleans + values.keys + setOf("intro","outro","scale","danmakuSize","danmakuAlpha","subSize","dm.advance")
         private fun valid(key: String, value: String) = when (key) {
             in booleans -> value == "true" || value == "false"
             "intro","outro" -> value.length in 1..3 && value.toIntOrNull() in 0..600
-            "scale" -> value.length in 1..12 && value.toDoubleOrNull()?.let { it in .9..1.25 } == true
+            "scale","subSize","danmakuSize" -> {
+                val range = when (key) {
+                    "scale" -> TextSizes.scale
+                    "subSize" -> TextSizes.subtitles
+                    else -> TextSizes.comments
+                }
+                value.length in 1..12 && value.toFloatOrNull()?.let { it.isFinite() && it in range } == true
+            }
+            "danmakuAlpha" -> value.length in 2..3 && value.toIntOrNull() in 51..255
+            "dm.advance" -> value.length in 1..6 && value.toIntOrNull() in -15000..15000
             else -> values[key]?.contains(value) == true
         }
         fun capture(store: Vault, catalog: Catalog): PortableLibrary {

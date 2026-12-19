@@ -115,10 +115,8 @@ val controlRadius = RoundedCornerShape(12.dp)
 fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
     val context = LocalContext.current
     val system = isSystemInDarkTheme()
-    val theme = when (model.appearance) {
-        "classicLight", "classicDark", "summerNight", "summerLight" -> model.appearance
-        else -> if (system) "classicDark" else "classicLight"
-    }
+    val theme = cn.liuguang.cinema.data.Appearance.resolve(
+        model.appearance,model.systemLight,model.systemDark,system)
     val tokens = remember { context.assets.open("tokens.json").bufferedReader().use { JSONObject(it.readText()) } }
     val source = tokens.getJSONObject("themes").getJSONObject(theme)
     val sunlight = remember(theme) { Daylight(source,theme) }
@@ -128,16 +126,18 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
     fun c(key: String) = Color(color.getString(key).toColorInt())
     val dark = theme in setOf("classicDark", "summerNight")
     val highContrast = runCatching { Settings.Secure.getInt(context.contentResolver, "high_text_contrast_enabled", 0) == 1 }.getOrDefault(false)
-    val colors = (if (dark) darkColorScheme() else lightColorScheme()).copy(
-        primary = c("AccentFill"), onPrimary = c("AccentInk"), secondary = c("Link"), onSecondary = c("AppBackground"),
-        primaryContainer = c("LinkSoft"), onPrimaryContainer = c("Link"), secondaryContainer = c("SurfaceHover"),
-        onSecondaryContainer = c("PrimaryText"), background = c("AppBackground"), onBackground = c("PrimaryText"),
-        surface = c("Surface"), surfaceVariant = c("SurfaceAlt"), onSurface = c("PrimaryText"),
-        onSurfaceVariant = if (highContrast) c("PrimaryText") else c("SecondaryText"),
-        surfaceContainer = c("Card"), surfaceContainerHigh = c("SurfaceElevated"), surfaceContainerHighest = c("SurfaceHover"),
-        surfaceContainerLow = c("Surface"), surfaceContainerLowest = c("AppBackground"), surfaceTint = Color.Transparent,
-        outline = c("TertiaryText"), outlineVariant = c("Divider"), error = c("Danger"), tertiary = c("ActionRed")
-    )
+    val colors = remember(theme,highContrast) {
+        (if (dark) darkColorScheme() else lightColorScheme()).copy(
+            primary = c("AccentFill"), onPrimary = c("AccentInk"), secondary = c("Link"), onSecondary = c("AppBackground"),
+            primaryContainer = c("LinkSoft"), onPrimaryContainer = c("Link"), secondaryContainer = c("SurfaceHover"),
+            onSecondaryContainer = c("PrimaryText"), background = c("AppBackground"), onBackground = c("PrimaryText"),
+            surface = c("Surface"), surfaceVariant = c("SurfaceAlt"), onSurface = c("PrimaryText"),
+            onSurfaceVariant = if (highContrast) c("PrimaryText") else c("SecondaryText"),
+            surfaceContainer = c("Card"), surfaceContainerHigh = c("SurfaceElevated"), surfaceContainerHighest = c("SurfaceHover"),
+            surfaceContainerLow = c("Surface"), surfaceContainerLowest = c("AppBackground"), surfaceTint = Color.Transparent,
+            outline = c("TertiaryText"), outlineVariant = c("Divider"), error = c("Danger"), tertiary = c("ActionRed")
+        )
+    }
     val gradient = remember(theme) { Brush.verticalGradient(*source.objects("canvasGradient").map { it.getDouble("offset").toFloat() to Color(it.text("color").toColorInt()) }.toTypedArray()) }
     val television = systemTelevision()
     val tv = model.layoutMode == LayoutMode.Tv || model.layoutMode == LayoutMode.Auto && television
@@ -145,7 +145,7 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
     val font = remember(model.textScale, density) { Density(density.density, density.fontScale * model.textScale) }
     val systemReduce = runCatching { Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) == 0f }.getOrDefault(false)
     val fonts = rememberSceneFonts(model)
-    val isPlayer = model.screen == cn.liuguang.cinema.Screen.Player
+    val isPlayer = model.showing(cn.liuguang.cinema.Screen.Player)
     val styles = remember(tv,fonts,isPlayer) {
         fun style(n: Int, h: Int, weight: FontWeight = FontWeight.Normal) = TextStyle(
             fontFamily = fonts.family(when { isPlayer -> "player"; n >= 20 -> "title"; else -> "body" }),
@@ -158,8 +158,9 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
             bodyLarge = style(16,24), bodyMedium = style(15,22), bodySmall = style(14,20),
             labelLarge = style(16,24,FontWeight.SemiBold), labelMedium = style(14,20,FontWeight.Medium))
     }
+    val interactive = rememberInteractiveFrames(!tv && !economy,isPlayer)
     MaterialTheme(colorScheme = colors, typography = styles) {
-        BoxWithConstraints(Modifier.fillMaxSize().background(gradient)) {
+        BoxWithConstraints(Modifier.fillMaxSize().interactiveFrames(interactive && !isPlayer).background(gradient)) {
             val mode = model.layoutMode.resolve(maxWidth.value,maxHeight.value,television,font.fontScale)
             val layout = Layout(maxWidth, maxHeight, mode, model.reduced || systemReduce, model.zoom)
             val enabled = !highContrast && model.optics != "off"
@@ -167,6 +168,7 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
             val movable = model.tilt && glass.dynamic && !layout.tv && !isPlayer && model.ready
             val tilt = rememberTilt(movable)
             CompositionLocalProvider(LocalLayout provides layout, LocalDensity provides font, LocalGlass provides glass,
+                LocalInteractiveFrames provides interactive,
                 LocalDaylight provides sunlight, LocalThemeTokens provides tokens.getJSONObject("themes"),
                 LocalTilt provides tilt, LocalFonts provides fonts,
                 LocalPositive provides c("Positive"), LocalCanvas provides gradient, LocalContentColor provides colors.onSurface) {
@@ -178,7 +180,8 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
 }
 
 @Composable
-internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radius, profile: Optic = Optic.Control): Modifier {
+internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radius, profile: Optic = Optic.Control,
+                                stationary: Boolean = false): Modifier {
     var ownsFocus by remember { mutableStateOf(false) }
     val layout = LocalLayout.current
     val day = LocalDaylight.current
@@ -187,17 +190,14 @@ internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radi
     val touch = LocalInputModeManager.current.inputMode == androidx.compose.ui.input.InputMode.Touch
     val focused = ownsFocus && (layout.tv || !touch)
     val kind = if (LocalCinema.current) Optic.Cinema else profile
-    val targetScale = when {
-        !focused || layout.reduce -> 1f
-        layout.tv && profile == Optic.Card -> 1.045f
-        layout.tv -> 1.032f
-        else -> 1f
-    }
-    val scale by animateFloatAsState(
-        targetScale,
-        if (layout.reduce) tween(0) else androidx.compose.animation.core.spring(dampingRatio = 0.78f, stiffness = 560f),
-        label = "焦点"
-    )
+    // Keyboard focus needs an outline everywhere. Allocate a zoom animation
+    // only on TV, and never let it change the coordinates of a continuous control.
+    val zoom = if (layout.tv && !layout.reduce && !stationary) {
+        val scale = animateFloatAsState(
+            if (!focused) 1f else if (profile == Optic.Card) 1.045f else 1.032f,
+            androidx.compose.animation.core.spring(dampingRatio=.78f,stiffness=560f),label="焦点")
+        Modifier.graphicsLayer { scaleX = scale.value; scaleY = scale.value }
+    } else Modifier
     val outerColor = when {
         kind == Optic.Cinema -> pearl
         layout.tv -> if (day.light) palette.primary else day.brightTrack
@@ -217,11 +217,11 @@ internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radi
     } else if (focused) {
         Modifier.border(2.dp, outerColor, shape)
     } else Modifier
-    return this.onFocusChanged { ownsFocus = it.hasFocus }
+    val ring = this.onFocusChanged { ownsFocus = it.hasFocus }
         .then(if (focused && layout.tv) Modifier.zIndex(2f) else Modifier)
-        .graphicsLayer { scaleX = scale; scaleY = scale }
+        .then(zoom)
         .then(tvGlow)
-        .opticalTouch(shape,kind,focused)
+    return if (stationary || profile == Optic.Rail) ring else ring.opticalTouch(shape,kind,focused)
 }
 
 @Composable
@@ -235,16 +235,25 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
         actions()
     }
 }
-@Composable fun Tool(icon: ImageVector, label: String, action: () -> Unit) {
-    IconButton(action, Modifier.size(48.dp).focusRing(CircleShape)) { Icon(icon, label, Modifier.size(25.dp)) }
+@Composable fun Tool(icon: ImageVector, label: String, action: () -> Unit) =
+    Tool(icon,label,null,action)
+
+@Composable internal fun Tool(icon: ImageVector, label: String, origin: ScanAnchor?, action: () -> Unit) {
+    IconButton(action, Modifier.size(48.dp).focusRing(CircleShape)) {
+        ScanSourceIcon(origin,icon,label,Modifier.size(25.dp))
+    }
 }
 @Composable fun Action(title: String, icon: ImageVector? = null, primary: Boolean = false, enabled: Boolean = true,
-                       modifier: Modifier = Modifier, onClick: () -> Unit) {
+                       modifier: Modifier = Modifier, onClick: () -> Unit) =
+    Action(title,icon,primary,enabled,modifier,null,onClick)
+
+@Composable internal fun Action(title: String,icon: ImageVector?,primary: Boolean,enabled: Boolean,
+                               modifier: Modifier,origin: ScanAnchor?,onClick: () -> Unit) {
     val colors = if (primary) ButtonDefaults.buttonColors() else ButtonDefaults.buttonColors(
         containerColor = Color.Transparent, contentColor = palette.onSurface)
     Button(onClick, modifier.heightIn(min = 48.dp).focusRing(controlRadius).then(if (primary || !enabled) Modifier else Modifier.glass(controlRadius,Optic.Control,palette.surfaceVariant.copy(.80f))), enabled, shape = controlRadius,
         colors = colors, contentPadding = PaddingValues(horizontal = 16.dp, vertical = 9.dp)) {
-        if (icon != null) { Icon(icon, null, Modifier.size(20.dp)); Spacer(Modifier.width(7.dp)) }
+        if (icon != null) { ScanSourceIcon(origin,icon,null,Modifier.size(20.dp)); Spacer(Modifier.width(7.dp)) }
         Text(title, style = typography.labelLarge, maxLines = 2, overflow = TextOverflow.Ellipsis)
     }
 }
@@ -256,12 +265,15 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
     }
 }
 
-@Composable fun Entry(title: String, subtitle: String, icon: ImageVector, action: () -> Unit) {
-    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).focusRing().clip(radius).clickable(role = Role.Button, onClick = action)
+@Composable fun Entry(title: String, subtitle: String, icon: ImageVector, action: () -> Unit) =
+    Entry(title,subtitle,icon,null,action)
+
+@Composable internal fun Entry(title: String, subtitle: String, icon: ImageVector, origin: ScanAnchor?, action: () -> Unit) {
+    Row(Modifier.fillMaxWidth().heightIn(min = 64.dp).focusRing(stationary=true).clip(radius).menuAction(action)
         .padding(vertical = 10.dp, horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Box(Modifier.size(40.dp).clip(controlRadius).background(palette.primaryContainer), contentAlignment = Alignment.Center) {
-            Icon(icon, null, tint = palette.secondary)
+            ScanSourceIcon(origin,icon,null,tint = palette.secondary)
         }
         Column(Modifier.weight(1f)) {
             Text(title, style = typography.titleMedium)
@@ -294,7 +306,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 }
 @Composable fun Tag(label: String, selected: Boolean, onClick: () -> Unit) {
     Box(Modifier.heightIn(min = 48.dp).focusRing(RoundedCornerShape(18.dp)).clip(RoundedCornerShape(18.dp))
-        .semantics { this.selected = selected }.clickable(role = Role.Tab, onClick = onClick).padding(vertical = 5.dp), contentAlignment = Alignment.Center) {
+        .semantics { this.selected = selected }.pressFeedback().clickable(role = Role.Tab, onClick = onClick).padding(vertical = 5.dp), contentAlignment = Alignment.Center) {
         Row(Modifier.glass(RoundedCornerShape(18.dp), Optic.Control, if (selected) LocalDaylight.current.choice else palette.surfaceContainerHigh.copy(.68f))
             .padding(horizontal = 15.dp, vertical = 8.dp), verticalAlignment = Alignment.CenterVertically) {
             if (selected) { Icon(Icons.Outlined.Check, null, Modifier.size(16.dp), tint = LocalDaylight.current.onChoice); Spacer(Modifier.width(5.dp)) }
@@ -319,46 +331,66 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 }
 
 @Composable fun Artwork(film: Film, wide: Boolean, modifier: Modifier = Modifier, edge: Boolean = false, alignment: Alignment = Alignment.Center) {
+    val icon = film.directoryIcon
+    if (icon != null && (!wide || film.wide.isEmpty())) {
+        val context = androidx.compose.ui.platform.LocalContext.current
+        val graphic = remember(icon,context) {
+            coil3.request.ImageRequest.Builder(context).data(icon.bytes)
+                .memoryCachePolicy(coil3.request.CachePolicy.DISABLED).diskCachePolicy(coil3.request.CachePolicy.DISABLED)
+                .size(512,512).build()
+        }
+        AsyncImage(graphic,null,modifier.then(if (edge) Modifier else Modifier.clip(radius))
+            .background(palette.surfaceVariant).padding(8.dp),alignment=alignment,contentScale=ContentScale.Fit)
+        return
+    }
     val fallback = listOf("coast", "grove", "lagoon", "metro", "orbit", "ridge")[Math.floorMod(film.name.hashCode(), 6)]
     val primaryRaw = if (wide) film.wide.ifBlank { film.picture } else film.picture.ifBlank { film.wide }
-    val secondaryRaw = if (wide) film.picture else film.wide
-    val candidates = remember(primaryRaw, secondaryRaw, film.site, wide) {
-        listOf(primaryRaw, secondaryRaw)
-            .map { raw -> if (film.site == "local" && raw.startsWith("content://")) raw else CoverArt.normalizeUrl(raw) }
-            .map { url -> if (film.site == "local" && url.startsWith("content://")) url else CoverArt.optimizeBiliCover(url, wide) }
-            .filter { url -> url.isNotBlank() && (url.web() || (film.site == "local" && url.startsWith("content://"))) }
-            .distinct()
+    val restricted = film.publicOnly || film.site == "widget"
+    val candidates = remember(film.picture,film.wide,film.site,film.artHints,restricted,wide) {
+        CoverArt.candidates(film,wide).map { it to it.key(restricted) }
     }
-    var attempt by remember(film.identity, primaryRaw, secondaryRaw) {
-        mutableIntStateOf(candidates.indexOfFirst { !CoverArt.isKnownFailed(it) }.let { if (it < 0) candidates.size else it })
-    }
-    var doubanUrl by remember(film.identity, film.name, film.year) { mutableStateOf("") }
-    var doubanFailed by remember(film.identity, film.name, film.year) { mutableStateOf(false) }
-
     val tile = if (film.site == "widget" && primaryRaw.startsWith("cinema:"))
         primaryRaw.substringAfter(':').toIntOrNull()?.takeIf { it in 0..8 } else null
-    val available = candidates.withIndex().firstOrNull { it.index >= attempt && !CoverArt.isKnownFailed(it.value) }
-    val needsBackfill = tile == null && available == null && doubanUrl.isEmpty() && !doubanFailed
-
-    LaunchedEffect(needsBackfill, film.identity, film.name, film.year) {
-        if (!needsBackfill || !CinemaData.ready) return@LaunchedEffect
-        val resolved = CoverArt.doubanCover(film, CinemaData.vault)
-        if (resolved.isNotEmpty()) doubanUrl = resolved else doubanFailed = true
+    var attempt by remember(film.identity,candidates) { mutableIntStateOf(0) }
+    var retry by remember(film.identity,candidates) { mutableIntStateOf(-1) }
+    var retried by remember(film.identity,candidates) { mutableStateOf(false) }
+    var doubanUrl by remember(film.identity,film.name,film.year,candidates) { mutableStateOf("") }
+    var doubanFailed by remember(film.identity,film.name,film.year,candidates) { mutableStateOf(false) }
+    // Once a cover is visible, failures on a neighbouring cell must not replace it.
+    val selected = remember(film.identity,candidates,attempt) {
+        (attempt until candidates.size).firstOrNull { !CoverArt.blocked(candidates[it].second) }
+    }
+    val waiting = selected == null && retry >= 0 && !retried
+    val needsBackfill = tile == null && selected == null && doubanUrl.isEmpty() && !doubanFailed
+    if (needsBackfill) LaunchedEffect(waiting,film.identity,film.name,film.year,candidates) {
+        if (waiting) {
+            // One delayed retry for a visible item after a brief network failure.
+            // Leaving composition, switching sources or obtaining another image cancels it.
+            kotlinx.coroutines.delay(1950)
+            retried = true
+            attempt = retry
+        } else if (CinemaData.ready) {
+            val resolved = CoverArt.doubanCover(film,CinemaData.vault)
+            if (resolved.isNotEmpty()) doubanUrl = resolved else doubanFailed = true
+        }
     }
 
-    val activeUrl = available?.value ?: if (doubanUrl.isNotEmpty() && !doubanFailed) doubanUrl else ""
-    val usingDouban = available == null && doubanUrl.isNotEmpty() && !doubanFailed
+    val usingDouban = selected == null && doubanUrl.isNotEmpty() && !doubanFailed
+    val source = if (selected != null) candidates[selected].first
+        else if (usingDouban) remember(doubanUrl) { CoverArt.parse(doubanUrl) } else null
+    val sky = LocalDaylight.current
+    val light = remember(sky,fallback) { CoverLight(sky,fallback.hashCode()) }
 
     Box(modifier.then(if (edge) Modifier else Modifier.clip(radius)).background(palette.surfaceVariant)) {
         if (tile != null) {
             CinemaArtwork(tile, wide, Modifier.fillMaxSize(), alignment)
-        } else if (activeUrl.isEmpty()) {
-            Scene(fallback, Modifier.fillMaxSize())
+        } else if (source == null) {
+            if (waiting || needsBackfill) androidx.compose.foundation.Image(light,null,Modifier.fillMaxSize(),contentScale=ContentScale.FillBounds)
+            else Scene(fallback, Modifier.fillMaxSize())
         } else {
-            val publicOnly = usingDouban || film.publicOnly || film.site == "widget"
-            val model = artworkModel(activeUrl, publicOnly)
-            val sky = LocalDaylight.current
-            val light = remember(sky, fallback) { CoverLight(sky, fallback.hashCode()) }
+            val publicOnly = usingDouban || restricted
+            val context = LocalContext.current
+            val model = remember(context,source,publicOnly) { CoverArt.request(context,source,publicOnly) }
             if (model == null) {
                 Scene(fallback, Modifier.fillMaxSize())
             } else {
@@ -372,10 +404,15 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
                     error = light,
                     fallback = light,
                     onError = {
-                        // Network failures are already counted by the image interceptor.
-                        CoverArt.markFailed(activeUrl, countHost = false)
-                        if (usingDouban) doubanFailed = true
-                        else attempt = (available?.index ?: candidates.size - 1) + 1
+                        val error = it.result.throwable
+                        if (error !is kotlinx.coroutines.CancellationException) {
+                            val transient = CoverArt.artworkFailed(source.key(publicOnly),error)
+                            if (usingDouban) doubanFailed = true
+                            else if (selected != null) {
+                                if (transient && !retried && retry < 0) retry = selected
+                                attempt = selected+1
+                            }
+                        }
                     }
                 )
             }
@@ -384,7 +421,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 }
 @Composable fun Poster(film: Film, modifier: Modifier = Modifier, wide: Boolean = false, progress: Float = 0f,
                        site: String = "", onClick: () -> Unit) {
-    Column(modifier.focusRing(radius,Optic.Card).clip(radius).clickable(role = Role.Button, onClick = onClick)) {
+    Column(modifier.focusRing(radius,Optic.Card).clip(radius).menuAction(onClick)) {
         Box(Modifier.fillMaxWidth().aspectRatio(if (wide) 16f / 9f else 2f / 3f).clip(radius)
             .border(.8.dp, palette.onSurface.copy(alpha = .08f), radius)) {
             Artwork(film, wide, Modifier.fillMaxSize())
@@ -403,7 +440,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
     }
 }
 @Composable fun Hero(film: Film, modifier: Modifier = Modifier, action: String = "查看详情", onClick: () -> Unit) {
-    Box(modifier.fillMaxWidth().height(206.dp).focusRing(largeRadius,Optic.Card).clip(largeRadius).clickable(role = Role.Button, onClick = onClick)) {
+    Box(modifier.fillMaxWidth().height(206.dp).focusRing(largeRadius,Optic.Card).clip(largeRadius).menuAction(onClick)) {
         Artwork(film, true, Modifier.fillMaxSize())
         Box(Modifier.fillMaxSize().background(Brush.verticalGradient(listOf(Color.Transparent, Color.Black.copy(alpha = .86f)))))
         Column(Modifier.align(Alignment.BottomStart).padding(18.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

@@ -2,7 +2,6 @@ package cn.liuguang.cinema.platform
 
 import android.Manifest
 import android.app.NotificationManager
-import android.app.PendingIntent
 import android.appwidget.AppWidgetManager
 import android.content.ComponentName
 import android.content.Context
@@ -89,7 +88,7 @@ object SystemIntegration {
                 "小米澎湃OS ${version.ifBlank { "HyperOS" }}"
             }
             miui -> "MIUI $miuiVersion"
-            else -> "原生 Android $android"
+            else -> "Android $android"
         }
         return DeviceProfile(brand.ifBlank { manufacturer }, manufacturer, model, android, sdk, hyperOs, miui, label)
     }
@@ -160,6 +159,20 @@ object SystemIntegration {
         }.getOrNull()
     }
 
+    fun focusCapabilityDetail(xiaomi: Boolean, allowed: Boolean?): String = when {
+        !xiaomi -> "非小米设备，不适用澎湃OS 焦点协议；使用系统通知"
+        allowed == true -> "焦点接口返回允许；是否展示超级岛仍由系统版本、机型与通知条件决定"
+        allowed == false -> "焦点接口返回未允许；可在系统通知设置中检查"
+        else -> "未能读取焦点许可，不能据此判断超级岛支持；请在系统设置中核对"
+    }
+
+    fun promotedCapabilityDetail(sdk: Int, allowed: Boolean?): String = when {
+        sdk < 36 -> "当前低于 Android 16（API 36），使用标准通知"
+        allowed == true -> "系统允许申请实时通知；每条通知能否提升及其样式由系统决定"
+        allowed == false -> "系统未允许实时通知；可检查通知设置，标准通知不受此项替代"
+        else -> "未能读取实时通知许可，请在系统通知设置中核对"
+    }
+
     fun batteryUnrestricted(context: Context): Boolean = runCatching {
         val power = context.getSystemService(PowerManager::class.java)
         power?.isIgnoringBatteryOptimizations(context.packageName) == true
@@ -175,19 +188,11 @@ object SystemIntegration {
             Manifest.permission.READ_MEDIA_VIDEO,
             Manifest.permission.READ_MEDIA_IMAGES
         )
-        Build.VERSION.SDK_INT <= 29 -> arrayOf(
-            Manifest.permission.READ_EXTERNAL_STORAGE,
-            Manifest.permission.WRITE_EXTERNAL_STORAGE
-        )
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
     fun mediaAudioPermissions(): Array<String> = when {
         Build.VERSION.SDK_INT >= 33 -> arrayOf(Manifest.permission.READ_MEDIA_AUDIO)
-        Build.VERSION.SDK_INT <= 29 -> arrayOf(
-            Manifest.permission.READ_EXTERNAL_STORAGE,
-            Manifest.permission.WRITE_EXTERNAL_STORAGE
-        )
         else -> arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE)
     }
 
@@ -225,10 +230,11 @@ object SystemIntegration {
     fun runtimePermissionsFor(key: String): Array<String> = when (key) {
         PERM_NOTIFICATION -> if (Build.VERSION.SDK_INT >= 33) arrayOf(Manifest.permission.POST_NOTIFICATIONS) else emptyArray()
         PERM_CAMERA -> arrayOf(Manifest.permission.CAMERA)
+        PERM_LOCAL_NETWORK -> if (Build.VERSION.SDK_INT >= 37) arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK) else emptyArray()
         PERM_BLUETOOTH -> if (Build.VERSION.SDK_INT >= 31) arrayOf(Manifest.permission.BLUETOOTH_CONNECT) else emptyArray()
         PERM_MEDIA_VISUAL -> mediaVisualPermissions()
         PERM_MEDIA_AUDIO -> mediaAudioPermissions()
-        PERM_FILES -> allMediaPermissions()
+        PERM_FILES -> emptyArray() // Persist only a folder selected through OpenDocumentTree.
         else -> emptyArray()
     }
 
@@ -252,17 +258,9 @@ object SystemIntegration {
         return listOf(
             PermissionStatus(PERM_NOTIFICATION, "通知权限", notifications,
                 if (notifications) "已允许发送播放、下载与更新通知" else "未允许，播放控制与下载进度无法显示"),
-            PermissionStatus(PERM_FOCUS, "超级岛 / 焦点通知", focus == true || promoted == true, when {
-                promoted == true && profile(context).hyperOs -> "澎湃OS 已允许 Android 16+ 超级岛实况通知"
-                focus == true -> "澎湃OS 已允许展示焦点通知"
-                focus == false -> "澎湃OS 尚未允许，请在通知权限中开启"
-                else -> if (isXiaomi(context)) "可在通知设置与权限编辑中检查超级岛开关" else "当前非小米设备，使用标准实时通知"
-            }),
-            PermissionStatus(PERM_PROMOTED, "Android 16+ 实时通知", promoted == true, when {
-                promoted == true -> "系统已允许发布 Promoted Ongoing 实时通知"
-                promoted == false -> "Android 16+ 未允许实时通知，可在通知设置中开启"
-                else -> "需要 Android 16（API 36）及以上"
-            }),
+            PermissionStatus(PERM_FOCUS, "超级岛 / 焦点通知", focus == true, focusCapabilityDetail(isXiaomi(context), focus)),
+            PermissionStatus(PERM_PROMOTED, "Android 16+ 实时通知", promoted == true,
+                promotedCapabilityDetail(Build.VERSION.SDK_INT, promoted)),
             PermissionStatus(PERM_MEDIA_VISUAL, "照片和视频权限", visual, when {
                 fullVisual -> "已允许访问照片和视频，用于离线缓存、相册二维码与本地播放"
                 visual -> "已允许部分照片和视频，可点击补充完整授权"
@@ -295,23 +293,33 @@ object SystemIntegration {
         if (Build.VERSION.SDK_INT >= 33) granted(context, Manifest.permission.POST_NOTIFICATIONS) else true
 
     /** Best-effort bring-back after a first-party client confirms authorization in the background. */
-    fun returnToApp(context: Context): Boolean {
+    fun returnToApp(context: Context, host: android.app.Activity? = null): Boolean {
         val app = context.applicationContext ?: context
+        // Ask Android to resume this specific task if the client opened a separate task.
+        // Never foreground another client, a stale task or the lock screen.
+        if (host != null && !host.isFinishing && !host.isDestroyed) {
+            if (app.getSystemService(android.app.KeyguardManager::class.java)?.isKeyguardLocked == true) return false
+            val task = runCatching {
+                app.getSystemService(android.app.ActivityManager::class.java)?.appTasks?.firstOrNull { task ->
+                    val info = task.taskInfo ?: return@firstOrNull false
+                    @Suppress("DEPRECATION")
+                    val id = if (Build.VERSION.SDK_INT >= 29) info.taskId else info.id
+                    id == host.taskId && info.topActivity?.packageName == app.packageName
+                }
+            }.getOrNull()
+            if (task != null) return runCatching {
+                task.moveToFront()
+                AuthorizationService.trace(context,"resume_task")
+                true
+            }.getOrDefault(false)
+        }
         val intent = Intent(app, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP)
         }
-        val viaPending = runCatching {
-            val pending = PendingIntent.getActivity(app, AUTH_RETURN_REQUEST, Intent(intent),
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
-            pending.send()
-            true
-        }.getOrDefault(false)
-        val viaActivity = runCatching {
-            app.startActivity(Intent(intent))
-            true
-        }.getOrDefault(false)
-        return viaPending || viaActivity
+        // Android can silently defer a background launch. A successfully sent
+        // intent is not proof that the app is visible. Keep the notification until onResume.
+        return runCatching { app.startActivity(intent); true }.getOrDefault(false)
     }
 
     /** Light haptic cue for completed authorization; safely ignored on devices without a vibrator. */
@@ -328,7 +336,6 @@ object SystemIntegration {
         }
     }
 
-    private const val AUTH_RETURN_REQUEST = 41770
 
     private fun launch(context: Context, intent: Intent): Boolean = runCatching {
         if (context !is android.app.Activity) intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -387,7 +394,8 @@ object SystemIntegration {
     }
 
     fun openNotificationSettings(context: Context, channel: String? = null): Boolean {
-        val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+        val intent = Intent(if (channel != null) Settings.ACTION_CHANNEL_NOTIFICATION_SETTINGS
+            else Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
             putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
             putExtra("android.provider.extra.APP_PACKAGE", context.packageName)
             if (channel != null) putExtra(Settings.EXTRA_CHANNEL_ID, channel)
@@ -423,7 +431,6 @@ object SystemIntegration {
 
     /** One-tap widget pinning; returns provider simple names that were accepted by the launcher. */
     fun pinWidgets(context: Context, both: Boolean = true): List<Pair<String, Boolean>> {
-        if (Build.VERSION.SDK_INT < 26) return emptyList()
         val manager = AppWidgetManager.getInstance(context) ?: return emptyList()
         val supported = runCatching { manager.isRequestPinAppWidgetSupported }.getOrDefault(false)
         if (!supported) return listOf(
@@ -443,7 +450,6 @@ object SystemIntegration {
     fun pinContinueWidget(context: Context): Boolean = pinWidgets(context, both = false).firstOrNull()?.second == true
 
     fun pinHubWidget(context: Context): Boolean {
-        if (Build.VERSION.SDK_INT < 26) return false
         val manager = AppWidgetManager.getInstance(context) ?: return false
         return runCatching {
             if (!manager.isRequestPinAppWidgetSupported) false

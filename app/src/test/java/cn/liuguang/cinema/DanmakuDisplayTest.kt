@@ -29,7 +29,7 @@ class DanmakuDisplayTest {
         val style=DanmakuStyle.read { k -> mapOf("danmakuSize" to "21","danmakuAlpha" to "224",
             "dm.speed" to "NaN","dm.advance" to "50000","dm.area" to "-200","dm.color" to "12",
             "dm.density" to "4")[k].orEmpty() }
-        assertEquals(DanmakuStyle(size=21,alpha=224),style)
+        assertEquals(DanmakuStyle(size=21f,alpha=224),style)
         assertEquals(128,DanmakuStyle.opacity(50))
         assertEquals(255,DanmakuStyle.opacity(100))
         assertEquals(1000L,style.copy(advanceMs=500).stamp(500))

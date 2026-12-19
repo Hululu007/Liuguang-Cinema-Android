@@ -97,7 +97,14 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
         } else Hint(page.problem,label,retry)
     } else if (site != null && page.current.films.isEmpty() && !page.loading) {
         val filtered = page.filters.isNotEmpty()
-        Hint(if (filtered) "没有符合条件的影片" else "这个分类暂时没有影片",
+        val settings = if (!filtered) model.driveSettings(site) else null
+        if (settings != null) {
+            Hint("当前目录为空。如需登录，请打开同一仓库的「${settings.name}」，完成后返回刷新。","打开仓内设置") {
+                model.openDriveSettings(site,settings)
+            }
+            return
+        }
+        Hint(if (filtered) "没有符合条件的影片" else "这个分类暂时没有内容",
             if (filtered) "清空筛选" else "切换站点") {
             if (filtered) model.load(page.category,emptyMap()) else model.picker = true
         }
@@ -109,10 +116,11 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     val layout = LocalLayout.current
     val scale = LocalDensity.current.fontScale
     val sky = LocalDaylight.current
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.libraryRevision.collectAsState()
     val saved = remember(revision,film.identity) { model.store.resume(film) }
     val resume = saved.position > 0 && !saved.finished && model.store.flag("resume",true)
-    val title = if (resume) "继续播放" else "播放"
+    val metadata = film.target(model.catalog.find(film.site)) == CatalogTarget.Title
+    val title = if (metadata) "查看详情" else if (resume) "继续播放" else "播放"
     val height = (if (compact) 144.dp else if (layout.tv) 189.dp else 220.dp) +
         ((scale-1f).coerceAtLeast(0f) * (if (compact) 85f else 112f)).dp
     Box(modifier.fillMaxWidth().testTag("vod-featured").heightIn(min = height).clip(largeRadius).background(ink)) {
@@ -138,9 +146,13 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
             if (!compact && film.description.isNotBlank() && !layout.tv) Text(film.description, style = typography.bodyMedium,
                 color = pearl.copy(.89f),maxLines = 2,overflow = TextOverflow.Ellipsis)
             Row(verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-                CinemaButton(title,Icons.Outlined.PlayArrow,Modifier.weight(1f,false)) { model.open(film,playNow = true) }
-                if (!compact) CinemaButton("详情",Icons.Outlined.Info,Modifier.weight(1f,false),false) { model.open(film) }
-                else LensButton(Icons.Outlined.Info,"影片详情") { model.open(film) }
+                CinemaButton(title,if (metadata) Icons.Outlined.Info else Icons.Outlined.PlayArrow,Modifier.weight(1f,false)) {
+                    model.open(film,playNow = !metadata)
+                }
+                if (!metadata) {
+                    if (!compact) CinemaButton("详情",Icons.Outlined.Info,Modifier.weight(1f,false),false) { model.open(film) }
+                    else LensButton(Icons.Outlined.Info,"影片详情") { model.open(film) }
+                }
             }
         }
         if (resume) LinearProgressIndicator({ saved.progress },Modifier.align(Alignment.BottomStart).fillMaxWidth()
@@ -161,13 +173,17 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
 
 @Composable internal fun NextCatalog(model: CinemaModel, state: LazyGridState, posters: Int) {
     val page = model.page
-    NextPage(state,model.screen == Screen.Home && !model.picker && page.more && !page.loading && page.problem.isBlank(),
+    NextPage(state,model.showing(Screen.Home) && !model.picker && page.more && !page.loading && page.problem.isBlank(),
         awaitScroll = page.recovered, rows = posters) {
         if (model.screen == Screen.Home && model.page === page && !model.picker) model.load(more = true)
     }
     val reduce = LocalLayout.current.reduce
     LaunchedEffect(state,reduce) {
-        snapshotFlow { model.reselect }.drop(1).collect { if(reduce) state.scrollToItem(0) else state.animateScrollToItem(0) }
+        snapshotFlow { model.reselect }.drop(1).collect {
+            if (model.screen == Screen.Home) {
+                if (reduce) state.scrollToItem(0) else state.animateScrollToItem(0)
+            }
+        }
     }
 }
 
@@ -178,7 +194,7 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
     val site = model.selected
     val repositories by model.catalog.entries.collectAsState()
     val films = page.current.films
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.libraryRevision.collectAsState()
     val recent = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(4) }
     val density = LocalDensity.current
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }
@@ -225,8 +241,9 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
                 full("computer") { LinkCard(model) }
             } else {
                 if (!pinTabs) full("tabs") { tabs() }
-                val banner = page.category.isBlank() && films.size > 2 && !horizontal
-                val last = if (page.category.isBlank() && model.store.flag("resume",true)) recent.firstOrNull { candidate ->
+                val landing = page.category.isBlank() && !site.toolPage(films)
+                val banner = landing && films.size > 2 && !horizontal && !films.first().target(site).tool
+                val last = if (landing && model.store.flag("resume",true)) recent.firstOrNull { candidate ->
                     (!banner || candidate.identity!=films.first().identity) &&
                         model.store.resume(candidate).let { it.position>0 && !it.finished }
                 } else null

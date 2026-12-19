@@ -61,7 +61,7 @@ internal val LocalFold = compositionLocalOf<Fold?> { null }
 
 @Composable internal fun WindowStage(model: CinemaModel, fold: Fold?, content: @Composable () -> Unit) {
     val full = LocalLayout.current
-    val split = fold?.takeIf { model.screen != Screen.Player && model.ready }
+    val split = fold?.takeIf { !model.showing(Screen.Player) && model.ready }
     val pane = split?.area(full) ?: full
     CompositionLocalProvider(LocalFold provides fold) {
         Box(Modifier.fillMaxSize()) {
@@ -80,7 +80,7 @@ internal val LocalFold = compositionLocalOf<Fold?> { null }
 
 @Composable private fun CompanionPane(model: CinemaModel,fold: Fold) {
     val revision by model.store.revision.collectAsState()
-    val preview = model.detail?.film?.takeIf { model.screen == Screen.Detail }
+    val preview = model.detail?.film?.takeIf { model.showing(Screen.Detail) }
     val recent = remember(revision,preview) {
         if (model.store.flag("private")) null else model.store.bookmarked("history").firstOrNull {
             it.identity != preview?.identity && it.site != "local" && !it.site.startsWith("ephemeral:")

@@ -100,13 +100,19 @@
         if(path.startsWith('//'))return prefix[1]+path;
         let dir=base.split(/[?#]/)[0].slice(prefix[0].length)||'/';
         if (path.startsWith('?'))return prefix[0]+dir+path;
+        if (path.startsWith('#'))return String(base).split('#')[0]+path;
+        // Resolve only the path. Nested URLs, signed query values and form
+        // payloads after the fragment separator must not lose any slashes.
+        const end=path.search(/[?#]/);
+        const suffix=end<0?'':path.slice(end);
+        if (end>=0) path=path.slice(0,end);
         if(path.startsWith('/'))dir='/';else dir=dir.slice(0,dir.lastIndexOf('/')+1);
         const out=[];
         for(const part of (dir+path).split('/')) {
             if(part==='..')out.pop();
             else if(part && part!=='.')out.push(part);
         }
-        return prefix[0]+'/'+out.join('/');
+        return prefix[0]+'/'+out.join('/')+suffix;
     }
     function pdfh(fragment,rule) {
         if(!rule)return '';

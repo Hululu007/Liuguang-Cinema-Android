@@ -91,29 +91,29 @@ class LiveCaptions : TeeAudioProcessor.AudioBufferSink {
                     .put("sample_rate",16000).put("input_audio_transcription", input).put("turn_detection",vad)
                 if (!run.send("session.update","session",payload)) finish(run,"实时字幕连接失败")
             }
-            override fun onMessage(webSocket: WebSocket, value: String) {
+            override fun onMessage(webSocket: WebSocket, text: String) {
                 if (current !== run) return
-                val data = runCatching { JSONObject(value) }.getOrNull() ?: return
+                val data = runCatching { JSONObject(text) }.getOrNull() ?: return
                 val kind = data.text("type")
                 when {
                     kind == "error" -> finish(run, "转写出错，请检查模型、区域和账号")
-                    kind == "session.updated" -> { if (current === run) { run.ready = true; text.value = "正在识别播放音轨" } }
+                    kind == "session.updated" -> { if (current === run) { run.ready = true; this@LiveCaptions.text.value = "正在识别播放音轨" } }
                     kind.endsWith("input_audio_transcription.completed") || kind.endsWith("input_audio_transcription.text") ||
                         kind.endsWith("input_audio_transcription.delta") -> {
                         val line = data.text("transcript").ifBlank { data.text("text") + data.text("stash") }.ifBlank { data.text("delta") }
                         if (line.isBlank() || current !== run) return
                         val token = run.revision.incrementAndGet()
-                        text.value = line
+                        this@LiveCaptions.text.value = line
                         val end = kind.endsWith(".completed")
                         if (end && config.liveTranslation) run.scope.launch {
                             try {
                                 val translated = SubtitleCloud.translate(line, config)
-                                if (current === run && token == run.revision.get()) text.value = if (config.dual) "$line\n$translated" else translated
+                                if (current === run && token == run.revision.get()) this@LiveCaptions.text.value = if (config.dual) "$line\n$translated" else translated
                             } catch (ex: Exception) {
-                                if (ex !is CancellationException && current === run && token == run.revision.get()) text.value = "$line\n翻译暂不可用"
+                                if (ex !is CancellationException && current === run && token == run.revision.get()) this@LiveCaptions.text.value = "$line\n翻译暂不可用"
                             }
                         }
-                        if (end) run.scope.launch { delay(6000); if (current === run && token == run.revision.get()) text.value = "" }
+                        if (end) run.scope.launch { delay(6000); if (current === run && token == run.revision.get()) this@LiveCaptions.text.value = "" }
                     }
                 }
             }

@@ -41,7 +41,7 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
     val ep = line?.episodes?.getOrNull(state.index)
     val revision by model.store.revision.collectAsState()
     val saved = remember(revision,ep?.name,state.handoff) { model.resumeFor(state,ep?.name.orEmpty()) }
-    val fav = remember(revision,film.identity) { model.store.array("favorites").objects().any { it.text("identity")==film.identity } }
+    val fav = remember(revision,film.identity) { model.store.savedFilms("favorites").contains(film.identity) }
     val related = remember(model.page.current,film.identity) {
         model.page.current.films.filter { it.site==film.site && it.id!=film.id }.take(16)
     }

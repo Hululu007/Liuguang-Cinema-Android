@@ -8,9 +8,10 @@ import kotlinx.coroutines.*
  * between a paired caller and the local UI.
  */
 internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_000_000L }) {
-    data class Key(val site: String,val generation: Long,val request: CatalogRequest)
+    data class Key(val site: String,val generation: Long,val request: CatalogRequest,val account: Long = 0, val card: Film? = null)
     private data class Hit(val page: CatalogPage,val until: Long,val weight: Int)
-    private class Flight(val work: Deferred<CatalogPage>,var users: Int = 0)
+    private data class Measured(val page: CatalogPage, val cost: Int)
+    private class Flight(val reload: Boolean, val work: Deferred<Measured>,var users: Int = 0)
     private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = HashMap<Key,Flight>()
     private val ready = LinkedHashMap<Key,Hit>(32,.75f,true)
@@ -24,12 +25,25 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
         weight = 0
     }
 
+    /** Take only references to fresh catalog pages. This view neither extends their
+     * lifetime nor changes LRU order. Never expose a detail, search, or pending fetch. */
+    @Synchronized fun visiblePages(generation: Long, accounts: Map<String,Long>): List<List<Film>> {
+        val stamp = now()
+        return ready.entries.mapNotNull { (key,hit) ->
+            if (key.request.op != "home" && key.request.op != "category" ||
+                key.generation != generation || accounts[key.site] != key.account ||
+                stamp >= hit.until || hit.page.films.isEmpty()) null else hit.page.films
+        }.asReversed()
+    }
+
     private fun estimate(page: CatalogPage): Int {
-        var cost = 0
-        if (page.films.isEmpty() || page.films.size > 160 || page.categories.size > 128) return 0
+        if (page.films.isEmpty() && page.categories.isEmpty() || page.films.size > 160 || page.categories.size > 128) return 0
+        var cost = page.categories.sumOf { 70 + it.id.length + it.name.length } + (page.filters?.toString()?.length ?: 0)
+        if (cost > 1_500_000) return 0
         for (f in page.films) {
             cost += 350 + f.id.length + f.name.length + f.actor.length + f.director.length + f.description.length +
                 f.picture.length + f.wide.length + f.lyrics.length + f.webPage.length + f.remark.length + f.sidecar.length
+            cost += (f.catalogAction?.payload?.length ?: 0) + (f.directoryIcon?.bytes?.size ?: 0)
             for (line in f.lines) for (ep in line.episodes) {
                 cost += 70 + ep.name.length + ep.url.length
                 if (cost > 1_500_000) return 0
@@ -48,19 +62,22 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
                 ready.remove(key)
                 weight -= hit.weight
             }
-            running.getOrPut(key) {
-                Flight(workers.async(start = CoroutineStart.LAZY) {
-                    val fetched = fetch()
-                    if (key.request.op == "home" || key.request.op == "category") fetched
-                    // Search/detail never consume the optional home filter tree.
+            // An explicit refresh supersedes a stale prefetch. Its original callers may
+            // still finish, but only the newest request can publish into this cache.
+            val prior = running[key]?.takeUnless { reload && !it.reload }
+            val next = prior ?: Flight(reload, workers.async(start = CoroutineStart.LAZY) {
+                val fetched = fetch()
+                ensureActive()
+                val page = if (key.request.op == "home" || key.request.op == "category") fetched
                     else fetched.copy(filters = null,categories = emptyList())
-                })
-            }.also { it.users++ }
+                // Traverse a large episode list only once, and never on a UI waiter.
+                Measured(page, estimate(page))
+            }).also { running[key] = it }
+            next.also { it.users++ }
         }
         try {
-            val result = flight.work.await()
+            val (result,cost) = flight.work.await()
             currentCoroutineContext().ensureActive()
-            val cost = estimate(result)
             val ttl = if (key.request.op in setOf("home", "category", "detail")) 120_000L else 35_000L
             if (cost > 0) synchronized(this) {
                 if (running[key] === flight && !ready.containsKey(key)) {

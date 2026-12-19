@@ -7,7 +7,7 @@ import java.util.Map;
 import okhttp3.Dns;
 import okhttp3.OkHttpClient;
 
-/** Binary directory contract. The host never dispatches player or proxy operations. */
+/** Shared CatVod contract. A UI handle exists only during a foreground site interaction. */
 public abstract class Spider implements AutoCloseable {
     public String siteKey;
     public String ext;
@@ -20,7 +20,9 @@ public abstract class Spider implements AutoCloseable {
     public void setExt(String value) { ext = value; }
     public Context getContext() { return context; }
     public void setContext(Context value) { context = value; }
-    public android.app.Activity getActivity() { return null; }
+    public android.app.Activity getActivity() {
+        return cn.liuguang.cinema.catalog.DirectoryWindow.currentActivity();
+    }
     private static volatile OkHttpClient transport;
     private static final ThreadLocal<OkHttpClient> LOCAL = new ThreadLocal<>();
 
@@ -35,7 +37,11 @@ public abstract class Spider implements AutoCloseable {
         if (transport == null) throw new IllegalStateException("No active directory request");
         return transport;
     }
-    public static Dns safeDns() { return Dns.SYSTEM; }
+    public static Dns safeDns() {
+        OkHttpClient current = LOCAL.get();
+        if (current == null) current = transport;
+        return current == null ? Dns.SYSTEM : current.dns();
+    }
     public void init(Context context) throws Exception {}
     public void init(Context context, String extend) throws Exception { init(context); }
     public String homeContent(boolean filters) throws Exception { return ""; }
@@ -47,8 +53,7 @@ public abstract class Spider implements AutoCloseable {
         return searchContent(keyword, quick);
     }
     public String detailContent(List<String> ids) throws Exception { return ""; }
-    // Signatures referenced by older and newer spiders. DirectoryService only
-    // exposes home, category, search and detail to the caller.
+    // Signatures referenced by older and newer spiders.
     public String playerContent(String flag, String id, List<String> vipFlags) throws Exception { return ""; }
     public String liveContent(String url) throws Exception { return ""; }
     public boolean manualVideoCheck() throws Exception { return false; }

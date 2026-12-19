@@ -59,21 +59,28 @@ internal class CloudShare private constructor(val provider: Provider, val id: St
     }
 }
 
-internal class SharedItem(val file: RemoteFile, val token: String = "", val path: String = "")
+internal class SharedItem(val file: RemoteFile, val token: String = "", val path: String = "", val parent: String = "0")
 internal class SharedPage(val items: List<SharedItem>, val next: String)
+internal class ShareLanding(val root: SharedPage, val selection: SharedItem? = null)
 internal fun interface ShareTransport {
     suspend fun request(url: String, headers: Map<String,String>, body: RequestBody?): WebResult
 }
 
 /** Only fixed official HTTPS endpoints receive share codes. The source site never receives an account. */
 internal class ShareBrowser(private val link: CloudShare, private val account: Account?,
+    private val current: () -> Boolean = { true },
     private val http: ShareTransport = ShareTransport { url,headers,body ->
-        Net.read(url,headers,limit = 3 * 1024 * 1024,publicOnly = true,follow = false,
+        if (body == null && url.startsWith("https://pan.baidu.com/s/")) {
+            // Inspect a verification redirect locally. Never forward account headers.
+            Net.exchange(url,headers=headers,limit=3*1024*1024,publicOnly=true,follow=false)
+        } else Net.read(url,headers,limit = 3 * 1024 * 1024,publicOnly = true,follow = false,
             method = if (body == null) "GET" else "POST",body = body,singleAttempt = body != null)
     }) {
     init { require(account == null || account.type == link.provider) }
     private val provider = link.provider
-    private val referer = mapOf("Referer" to provider.web)
+    private val referer = if (provider == Provider.BAIDU)
+        mapOf("Referer" to provider.web,"User-Agent" to Servers.BAIDU_DLINK_UA)
+    else mapOf("Referer" to provider.web)
     private val credentials get() = referer + ("Cookie" to (account?.secret ?: throw UserProblem("请先连接${provider.label}")))
     private var token = ""
     private var baiduCookie = ""
@@ -83,14 +90,31 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
     private val saved = java.util.concurrent.ConcurrentHashMap<String,RemoteFile>()
     private val offered = mutableSetOf<SharedItem>()
     private val submitted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val preparing = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private suspend fun checkSession() {
+        currentCoroutineContext().ensureActive()
+        if (!current()) throw UserProblem("账号已变更，请重新打开分享")
+    }
+
+    // Guard each request, including folder creation and polling, even when an
+    // earlier transport ignored cancellation. Only the transfer itself is final.
+    private suspend fun send(url: String, headers: Map<String,String>, body: RequestBody?,
+                             submit: String? = null): WebResult {
+        checkSession()
+        if (submit != null && !submitted.add(submit)) throw UserProblem("已提交过此文件，请到网盘查看结果")
+        val result = http.request(url,headers,body)
+        checkSession()
+        return result
+    }
     private fun drive(action: String): String = when (provider) {
         Provider.UC -> "https://pc-api.uc.cn/1/clouddrive/$action?pr=UCBrowser&fr=pc"
         Provider.QUARK -> "https://drive-pc.quark.cn/1/clouddrive/$action?pr=ucpro&fr=pc"
         else -> error("Unexpected provider")
     }
     private fun baidu(action: String) = "https://pan.baidu.com/$action?channel=chunlei&web=1&app_id=250528"
-    private suspend fun json(url: String, headers: Map<String,String> = referer, body: RequestBody? = null): JSONObject {
-        val value = JSONObject(http.request(url,headers,body).text())
+    private suspend fun json(url: String, headers: Map<String,String> = referer, body: RequestBody? = null,
+                             submit: String? = null): JSONObject {
+        val value = JSONObject(send(url,headers,body,submit).text())
         if (value.optInt("status",200) !in 200..299 || value.optInt("code",0) != 0 || value.optInt("errno",0) != 0)
             throw UserProblem("网盘未接受请求，请核对提取码、登录状态和分享权限")
         return value
@@ -106,16 +130,27 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
             Provider.ALI -> token = json("https://api.alipan.com/v2/share_link/get_share_token",
                 body = JSONObject().put("share_id",link.id).put("share_pwd",code).body()).text("share_token")
             Provider.BAIDU -> {
-                var cookie = credentials.getValue("Cookie")
+                var cookie = credentials.getValue("Cookie").split(';').map(String::trim)
+                    .filterNot { it.startsWith("BDCLND=",true) || it.isEmpty() }.joinToString("; ")
+                if (cookie.isEmpty()) throw UserProblem("请先登录百度网盘")
                 if (code.isNotEmpty()) {
                     val url = urlParams(baidu("share/verify"),"surl" to link.id.removePrefix("1"),"t" to System.currentTimeMillis())
-                    val data = http.request(url,credentials,FormBody.Builder().add("pwd",code).add("vcode","").add("vcode_str","").build())
+                    val data = send(url,referer + ("Cookie" to cookie),FormBody.Builder().add("pwd",code).add("vcode","").add("vcode_str","").build())
                     if (JSONObject(data.text()).optInt("errno",-1) != 0) throw UserProblem("分享验证未通过，请在百度网盘确认")
                     val key = Cookie.parseAll(url.toHttpUrl(),data.headers).firstOrNull { it.name == "BDCLND" }?.value
                         ?: throw UserProblem("需要在百度网盘验证分享")
-                    cookie = (cookie.split(';').map(String::trim).filterNot { it.startsWith("BDCLND=") } + "BDCLND=$key").joinToString("; ")
+                    cookie += "; BDCLND=$key"
                 }
-                val page = http.request(link.official,referer + ("Cookie" to cookie),null).text()
+                val response = send(link.official,referer + ("Cookie" to cookie),null)
+                if (response.code in 300..399) {
+                    val next = response.headers["Location"]?.let { link.official.toHttpUrl().resolve(it) }
+                    if (next != null && next.isHttps && next.host == "pan.baidu.com" && next.port == 443 &&
+                        next.encodedPath in setOf("/share/init","/wap/init"))
+                        throw UserProblem("百度网盘要求验证此分享，请填写提取码或在官网确认")
+                    throw UserProblem("百度网盘要求跳转，请在官网确认分享")
+                }
+                if (response.code != 200) throw UserProblem("百度网盘未返回分享页，请稍后重试")
+                val page = response.text()
                 owner = baiduField(page,"share_uk").ifEmpty { baiduField(page,"uk") }
                 share = baiduField(page,"shareid")
                 bds = baiduField(page,"bdstoken")
@@ -134,9 +169,54 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
 
     suspend fun list(parent: SharedItem? = null, marker: String = ""): SharedPage {
         require(parent == null || parent in offered && parent.file.directory)
+        return directory(parent?.file?.id.orEmpty(), parent?.path, marker)
+    }
+
+    /**
+     * Resolve an exact advertised episode inside this share. A folder hint from
+     * the component belongs only to a token-scoped public listing, never to the
+     * user's personal drive. For services using paths, traverse official rows.
+     * Stop early on broad shares and let the user navigate manually.
+     */
+    suspend fun open(episode: CloudEpisode?): ShareLanding {
+        require(episode == null || episode.link === link)
+        val root = list()
+        if (episode == null) return ShareLanding(root)
+        fun match(page: SharedPage) = page.items.singleOrNull(episode::matches)?.let { ShareLanding(root,it) }
+        match(root)?.let { return it }
+        val hint = episode.parent
+        if (hint.isNotEmpty() && hint != "0" && hint != "root" && hint != link.folder &&
+            provider in setOf(Provider.QUARK,Provider.UC,Provider.ALI)) {
+            match(directory(hint,null,""))?.let { return it }
+            return ShareLanding(root)
+        }
+        var budget = 4
+        val folders = ArrayDeque<SharedItem>()
+        val seen = mutableSetOf<String>()
+        fun enqueue(page: SharedPage) {
+            for (item in page.items) {
+                if (item.file.directory && seen.add(item.file.id)) folders.addLast(item)
+            }
+        }
+        enqueue(root)
+        var parent: SharedItem? = null
+        var marker = root.next
+        while (budget-- > 0) {
+            if (marker.isBlank()) {
+                if (folders.size > budget + 1) break
+                parent = folders.removeFirstOrNull() ?: break
+            }
+            val page = list(parent,marker)
+            match(page)?.let { return it }
+            enqueue(page)
+            marker = page.next
+        }
+        return ShareLanding(root)
+    }
+
+    private suspend fun directory(id: String, path: String?, marker: String): SharedPage {
         require(marker.length < 4096)
         val page = (marker.toIntOrNull() ?: 1).coerceIn(1,100)
-        val id = parent?.file?.id.orEmpty()
         val rows: List<JSONObject>
         val next: String
         when (provider) {
@@ -158,7 +238,7 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
                 next = data.text("next_marker").takeUnless { it == marker }.orEmpty()
             }
             Provider.BAIDU -> {
-                val url = urlParams(baidu("share/list"),"uk" to owner,"shareid" to share,"dir" to (parent?.path ?: "/"),
+                val url = urlParams(baidu("share/list"),"uk" to owner,"shareid" to share,"dir" to (path ?: "/"),
                     "order" to "name","desc" to 0,"num" to 200,"page" to page)
                 rows = json(url,referer + ("Cookie" to baiduCookie)).getJSONArray("list").objects()
                 next = if (page < 100 && rows.size == 200) (page+1).toString() else ""
@@ -174,7 +254,7 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
             }
             if (!file.id.matches(if (provider == Provider.BAIDU) numericId else cloudId) ||
                 file.name.isBlank() || file.name.length > 512 || file.name.any(Char::isISOControl)) return@mapNotNull null
-            SharedItem(file,row.text("share_fid_token"),row.text("path"))
+            SharedItem(file,row.text("share_fid_token"),row.text("path"),id.ifBlank { "0" })
         }.distinctBy { it.file.id }
         if (offered.size + items.size > 10_000) throw UserProblem("本次浏览的分享文件过多，请重新打开分享")
         offered.addAll(items)
@@ -190,16 +270,22 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
         require(item in offered && !item.file.directory && account != null)
         val file = item.file
         if (!file.playable() || file.name.any { it == '/' || it == '\\' }) throw UserProblem("请选择视频或音频文件")
-        saved[file.id]?.let { return it }
-        if (!submitted.add(file.id)) throw UserProblem("已提交过此文件，请到网盘查看结果")
-        val id = when (provider) {
-            Provider.UC,Provider.QUARK -> saveDrive(item)
-            Provider.BAIDU -> saveBaidu(file)
-            else -> throw UserProblem("请在网盘官方页面保存此文件")
+        checkSession()
+        if (!preparing.add(file.id)) throw UserProblem("正在准备此文件，请稍候")
+        try {
+            saved[file.id]?.let { return it }
+            if (file.id in submitted) throw UserProblem("已提交过此文件，请到网盘查看结果")
+            val id = when (provider) {
+                Provider.UC,Provider.QUARK -> saveDrive(item)
+                Provider.BAIDU -> saveBaidu(file)
+                else -> throw UserProblem("请在网盘官方页面保存此文件")
+            }
+            if (!id.matches(if (provider == Provider.BAIDU) numericId else cloudId))
+                throw UserProblem("未能确认转存结果，请到个人网盘查看")
+            return file.copy(id = id).also { saved[file.id] = it }
+        } finally {
+            preparing.remove(file.id)
         }
-        if (!id.matches(if (provider == Provider.BAIDU) numericId else cloudId))
-            throw UserProblem("未能确认转存结果，请到个人网盘查看")
-        return file.copy(id = id).also { saved[file.id] = it }
     }
 
     private suspend fun saveDrive(item: SharedItem): String {
@@ -213,8 +299,8 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
                 .put("dir_path","").put("dir_init_lock",false).body()).getJSONObject("data").text("fid")
         if (!dir.matches(cloudId) || dir == "0") throw UserProblem("请先在个人网盘中创建「流光影院」目录")
         val body = JSONObject().put("fid_list",JSONArray().put(item.file.id)).put("fid_token_list",JSONArray().put(item.token))
-            .put("to_pdir_fid",dir).put("pwd_id",link.id).put("stoken",token).put("pdir_fid","0").put("scene","link")
-        val result = json(drive("share/sharepage/save"),credentials,body.body()).getJSONObject("data")
+            .put("to_pdir_fid",dir).put("pwd_id",link.id).put("stoken",token).put("pdir_fid",item.parent).put("scene","link")
+        val result = json(drive("share/sharepage/save"),credentials,body.body(),submit=item.file.id).getJSONObject("data")
         val task = result.text("task_id")
         fun value(data: JSONObject) = data.optJSONObject("save_as")?.optJSONArray("save_as_top_fids")?.optString(0).orEmpty()
         value(result).takeIf { it.isNotEmpty() }?.let { return it }
@@ -230,14 +316,14 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
         if (bds.isBlank()) throw UserProblem("请在百度网盘确认分享")
         val target = "/流光影院"
         val create = FormBody.Builder().add("path",target).add("isdir","1").add("block_list","[]").build()
-        val folder = JSONObject(http.request(baidu("api/create"),credentials,create).text())
+        val folder = JSONObject(send(baidu("api/create"),credentials,create).text())
         if (folder.optInt("errno",-1) !in listOf(0,-8)) throw UserProblem("请先在个人网盘中创建「流光影院」目录")
         val items = urlParams(baidu("api/list"),"dir" to target,"order" to "time","desc" to 1,"page" to 1,"num" to 200)
         suspend fun matches() = json(items,credentials).getJSONArray("list").objects().filter { it.text("server_filename") == file.name }
         if (matches().isNotEmpty()) throw UserProblem("目标目录内已有同名文件，请在个人网盘查看")
         val save = FormBody.Builder().add("fsidlist","[${file.id}]").add("path",target).build()
         val url = urlParams(baidu("share/transfer"),"shareid" to share,"from" to owner,"bdstoken" to bds,"ondup" to "newcopy")
-        val result = json(url, referer + ("Cookie" to baiduCookie),save)
+        val result = json(url, referer + ("Cookie" to baiduCookie),save,submit=file.id)
         if (result.optInt("errno",-1) != 0) throw UserProblem("网盘尚未确认转存")
         repeat(4) {
             delay(550)

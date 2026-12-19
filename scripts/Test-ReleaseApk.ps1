@@ -5,7 +5,7 @@ param(
     [switch]$Signed,
     [string]$UpgradeFrom,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedCertificate,
-    [string]$Tag = 'v3.0.3',
+    [string]$Tag = 'v3.0.4',
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )
 $ErrorActionPreference = 'Stop'
@@ -65,6 +65,18 @@ try {
         'assets/legal/免责声明.md','assets/legal/用户协议.md','assets/legal/第三方许可原文.md',
         'assets/cinema/Collection.jpg','assets/cinema/Spotlight.jpg','assets/tokens.json') {
         if (!$zip.GetEntry($name)) { throw "Missing $name" }
+    }
+    # The TV keyboard loads this UTF-8 table through the application class loader.
+    # Verify the packaged bytes independently of the source/JVM test classpath.
+    if ($code -ge 30004) {
+        $index = $zip.GetEntry('cinema/mandarin.tsv')
+        if (!$index -or $index.Length -ne 158653) { throw 'Missing or incomplete TV pronunciation table' }
+        $stream = $index.Open()
+        try {
+            if ((Get-FileHash -InputStream $stream -Algorithm SHA256).Hash -ne '2365745493BC9944BF12D0A8541A6B6D1A9460D3ECE5633B9AC5942591D66AF1') {
+                throw 'Unexpected TV pronunciation table. Check the pinned Unihan data and generator.'
+            }
+        } finally { $stream.Dispose() }
     }
     $abis = @('arm64-v8a','armeabi-v7a','x86_64')
     foreach ($abi in $abis) {

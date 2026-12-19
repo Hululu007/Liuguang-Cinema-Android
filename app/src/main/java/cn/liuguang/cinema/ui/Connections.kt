@@ -64,6 +64,8 @@ import kotlinx.coroutines.withContext
             }
         }
     }
+    val camera = rememberCameraAccess()
+    val scanOrigin = rememberScanAnchor()
     val scan = rememberLauncherForActivityResult(ScanContract()) { result -> result.contents?.let { input = it.trim() } }
     val tv = LocalLayout.current.tv
     Column(Modifier.fillMaxSize()) {
@@ -71,7 +73,10 @@ import kotlinx.coroutines.withContext
             if (tv) Tool(Icons.Outlined.QrCode2, "手机扫码推送仓库与资源") { model.promptTvPush = true }
             else {
                 Tool(Icons.Outlined.QrCode2, "局域网扫码推送") { model.promptTvPush = true }
-                Tool(Icons.Outlined.QrCodeScanner, "扫码填写仓库地址") { scan.launch(scanOptions("扫描仓库地址")) }
+                Tool(Icons.Outlined.QrCodeScanner, "扫码填写仓库地址", scanOrigin) { camera {
+                    runCatching { scan.openScanner("扫描仓库地址",scanOrigin) }
+                        .onFailure { model.alert("未能打开相机，可直接输入仓库地址") }
+                } }
             }
         })
         LazyColumn(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 820.dp).fillMaxSize().testTag("source-manager"), contentPadding = PaddingValues(LocalLayout.current.edge),
@@ -102,14 +107,19 @@ import kotlinx.coroutines.withContext
                         Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
                         if (tv) Action("扫码推送", Icons.Outlined.QrCode2, modifier = Modifier.weight(1f), enabled = !model.busy) { model.promptTvPush = true }
                     }
-                    Text("每行一条仓库链接。内置目录可直接使用，其他组件在导入后集中确认。", color = palette.onSurfaceVariant, style = typography.bodySmall)
+                    Text("每行一条仓库链接。本机站点组件自动校验并启用；电脑同步的组件需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
                     if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (model.busy) TextButton({ model.cancelImport() }) { Text("取消") }
                 }
             }
             if (pending.isNotEmpty()) item {
                 Panel {
-                    Entry("批量启用站点","${pending.size} 个组件 · 涵盖 ${pending.sumOf { it.count }} 个站点",Icons.Outlined.VerifiedUser) {
+                    val peer = pending.filter { it.first.fromPeer }
+                    val local = pending.filterNot { it.first.fromPeer }
+                    if (local.isNotEmpty()) Entry("本机组件准备","${local.size} 个组件自动启用 · 点击重试准备",Icons.Outlined.Refresh) {
+                        if (!model.busy) model.prepareDirectories()
+                    }
+                    if (peer.isNotEmpty()) Entry("核对电脑同步组件","${peer.size} 个组件 · 涵盖 ${peer.sumOf { it.count }} 个站点",Icons.Outlined.VerifiedUser) {
                         if (!model.busy) model.prepareDirectories()
                     }
                 }
@@ -133,8 +143,9 @@ import kotlinx.coroutines.withContext
                             site.curated -> "内置片单 · 可搜索其他来源"
                             authorized && site.script -> "已启用 · ${site.scriptSource?.typeName}"
                             authorized && site.requiresDirectory -> "已启用 · Android 目录"
-                            authorized -> if (site.searchable) "可浏览与搜索" else "仅浏览"
-                            site.requiresDirectory -> "点按启用共用组件"
+                            authorized -> if (site.offersSearch) "可浏览与搜索" else "仅浏览"
+                            LocalDirectoryPolicy.needsAuto(site) -> "打开时自动启用共用组件"
+                            site.requiresDirectory -> "确认后启用共用组件"
                             else -> "没有可用的原生目录"
                         }, if (model.selected?.hash == site.hash) Icons.Outlined.CheckCircle else Icons.Outlined.Movie) {
                             model.chooseSite(site)

@@ -5,11 +5,14 @@ import { extname, resolve } from "node:path";
 import { setTimeout as pause } from "node:timers/promises";
 
 const root = resolve(process.argv[2]);
-const port = 41791;
+const hfr = process.argv[3] === "--hfr";
+const port = hfr ? 41793 : 41791;
 const mime = {".mp4":"video/mp4",".mp3":"audio/mpeg",".m3u8":"application/vnd.apple.mpegurl",".ts":"video/mp2t",
               ".mpd":"application/dash+xml",".m4s":"video/iso.segment"};
 const sessions = new Map();
-const format = /^\/(normal|drop|deny|hold|shape|offline)\/([a-z0-9]{1,24})\/(cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
+const format = hfr
+    ? /^\/(normal|burst|scarce)\/([a-z0-9]{1,24})\/(hfr\.m3u8|v(?:480|720|1080|1440)(?:\.m3u8|_\d{3}\.ts))$/
+    : /^\/(normal|drop|deny|hold|shape|offline|radio|window)\/([a-z0-9]{1,24})\/(cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
 
 async function respond(req,res) {
     const parsed = new URL(req.url,"http://localhost/");
@@ -24,6 +27,38 @@ async function respond(req,res) {
     const time = () => (Date.now()-session.start)/1000;
     const info = statSync(resolve(root,file));
     const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);
+    if (mode === "window") {
+        // A catalog labels this rolling playlist as a movie. The oldest
+        // advertised chunk already expired at the CDN when we got the index.
+        const first = Math.floor(time()/4);
+        if (file === "long.m3u8") {
+            const slots = Array.from({length:7},(_,i)=>"#EXTINF:4,\nlong_"+String(first+i).padStart(3,"0")+".ts");
+            const playlist = ["#EXTM3U","#EXT-X-VERSION:3","#EXT-X-TARGETDURATION:4",
+                "#EXT-X-MEDIA-SEQUENCE:"+first,...slots,""].join("\n");
+            res.writeHead(200,{"Content-Type":mime[".m3u8"],"Cache-Control":"no-store"});
+            return res.end(req.method === "HEAD" ? "" : playlist);
+        }
+        const chunk = file.match(/^long_(\d+)\.ts$/);
+        if (!chunk) return res.writeHead(404).end();
+        if (Number(chunk[1]) <= first) return res.writeHead(410).end();
+    }
+    if (mode === "radio") {
+        if (file !== "song.mp3" || range) return res.writeHead(416).end();
+        res.writeHead(200,{"Content-Type":"audio/mpeg","icy-br":"128","icy-name":"test","Cache-Control":"no-store"});
+        if (req.method === "HEAD") return res.end();
+        const audio = createReadStream(resolve(root,file),{highWaterMark:40960});
+        res.on("close",()=>audio.destroy());
+        let count = 0;
+        for await (const block of audio) {
+            if (res.destroyed) break;
+            res.write(block);
+            // Later chunks arrive ahead of playback. Only the first pause
+            // is longer than the audio delivered before it.
+            await pause(count++ === 0 ? 3950 : 1250);
+        }
+        if (!res.destroyed) res.end();
+        return;
+    }
     const start = range ? Number(range[1]) : 0;
     const end = range && range[2] ? Math.min(Number(range[2]),info.size-1) : info.size-1;
     const refused = mode === "deny" || mode === "offline" && time() > 10;
@@ -40,9 +75,9 @@ async function respond(req,res) {
     res.setHeader("Content-Length",end-start+1);
     res.writeHead(status);
     if (req.method === "HEAD") return res.end();
-    const data = createReadStream(resolve(root,file),{start,end,highWaterMark:8192});
+    const data = createReadStream(resolve(root,file),{start,end,highWaterMark:hfr ? 32768 : 8192});
     res.on("close",()=>data.destroy());
-    if (mode !== "shape" || !file.endsWith(".ts")) {
+    if (!["shape","burst","scarce"].includes(mode) || !file.endsWith(".ts")) {
         data.on("error",()=>res.destroy());
         return data.pipe(res);
     }
@@ -50,8 +85,18 @@ async function respond(req,res) {
         if (res.destroyed) break;
         // 550 kbps for 14 s, 5 Mbps for 16 s, then 520 kbps and recovery.
         const t = time();
-        const bits = t < 14 ? 550000 : t < 30 ? 5000000 : t < 52 ? 520000 : 4000000;
-        await pause(chunk.length*8000/bits);
+        // Burst mode has sufficient mean throughput with repeated shallow outages.
+        // Scarce mode forces a real downshift and later recovers. Account for
+        // elapsed I/O and timer rounding without crediting idle time as traffic.
+        const bits = mode === "burst" ? (t % 9 < 2.2 ? 1200000 : 22500000) :
+            mode === "scarce" ? (t < 4 ? 15800000 : t < 21 ? 600000 : 20400000) :
+            t < 14 ? 550000 : t < 30 ? 5000000 : t < 52 ? 520000 : 4000000;
+        if (hfr) {
+            const now = Date.now();
+            session.due = Math.max(session.due ?? now, now-5) + chunk.length*8000/bits;
+            const delay = session.due-now;
+            if (delay >= 1) await pause(delay);
+        } else await pause(chunk.length*8000/bits);
         res.write(chunk);
     }
     res.end();

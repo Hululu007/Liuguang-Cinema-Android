@@ -97,7 +97,7 @@ import cn.liuguang.cinema.platform.CinemaShare
     val tools = 2 + (if(change == null) 0 else 1) + (if(download == null) 0 else 1)
     val compressed = compact || layout.width.value < 118f + 72f * scale + 56f * tools || scale > 1.35f
     val poster = if (compact) (layout.width * .24f).coerceIn(59.dp,91.dp) else (layout.width * .29f).coerceIn(78.dp,147.dp)
-    Box(Modifier.fillMaxWidth().background(lerp(light.skyTop, ink, if (light.light) .35f else .15f))) {
+    Box(Modifier.fillMaxWidth().stageEdge().background(lerp(light.skyTop, ink, if (light.light) .35f else .15f))) {
         val haze = if (android.os.Build.VERSION.SDK_INT >= 31 && LocalGlass.current.enabled)
             Modifier.blur(36.dp) else Modifier
         Artwork(film,true,Modifier.matchParentSize().then(haze),edge = true)
@@ -110,7 +110,7 @@ import cn.liuguang.cinema.platform.CinemaShare
             verticalArrangement = Arrangement.spacedBy(if (compact) 7.dp else 14.dp)) {
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 17.dp)) {
                 val shape = RoundedCornerShape(12.dp)
-                Box(Modifier.width(poster).aspectRatio(.695f).coverFlight(film,destination = true).shadow(13.dp,shape).border(1.dp,pearl.copy(.22f),shape).clip(shape)) {
+                Box(Modifier.width(poster).aspectRatio(.695f).shadow(13.dp,shape).border(1.dp,pearl.copy(.22f),shape).clip(shape)) {
                     Artwork(film,false,Modifier.matchParentSize(),edge = true)
                     if (showResume && resume.duration > 0) Box(Modifier.align(Alignment.BottomStart).fillMaxWidth().height(4.dp).background(ink.copy(.64f))) {
                         Box(Modifier.fillMaxWidth(resume.progress).fillMaxHeight().background(signal))
@@ -169,6 +169,11 @@ import cn.liuguang.cinema.platform.CinemaShare
             }
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 when {
+                    model.preparingPlayback -> Row(Modifier.heightIn(min = 56.dp).weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp,Alignment.CenterHorizontally),verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(24.dp),color = pearl,strokeWidth = 2.dp)
+                        Text("正在解析分集…",color = pearl,style = typography.titleSmall)
+                    }
                     state.loading -> Box(Modifier.height(48.dp).weight(1f),contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(24.dp),color = pearl,strokeWidth = 2.dp)
                     }
@@ -194,7 +199,6 @@ import cn.liuguang.cinema.platform.CinemaShare
             }
             if (compressed) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.SpaceEvenly,content = controls)
         }
-        StageEdge(Modifier.align(Alignment.BottomCenter))
     }
 }
 
@@ -227,7 +231,7 @@ import cn.liuguang.cinema.platform.CinemaShare
     var download by remember { mutableStateOf(false) }
     var showSources by remember { mutableStateOf(false) }
     val revision by model.store.revision.collectAsState()
-    val favorite = remember(revision,film.identity) { model.store.array("favorites").objects().any { it.text("identity") == film.identity } }
+    val favorite = remember(revision,film.identity) { model.store.savedFilms("favorites").contains(film.identity) }
     val downloadable = remember(film,state.line,site) { model.canDownload(state) }
     val others = remember(film.identity,model.page.current) {
         model.page.current.films.filter { it.site == film.site && it.id != film.id }.take(12)
@@ -244,6 +248,7 @@ import cn.liuguang.cinema.platform.CinemaShare
             item("about") {
                 Column(Modifier.padding(horizontal = LocalLayout.current.edge)) {
                     if (state.error.isNotEmpty()) Hint(state.error)
+                    if (model.playbackIssue.isNotBlank()) Hint(model.playbackIssue,"重试播放") { model.play(model.currentPlayback()) }
                     Credits(model,film)
                     if (film.lines.size > 1) Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                         Text("线路",Modifier.padding(end = 10.dp),style = typography.labelLarge,color = palette.onSurfaceVariant)

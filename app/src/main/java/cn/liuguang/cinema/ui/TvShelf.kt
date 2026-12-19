@@ -74,12 +74,15 @@ import kotlin.math.roundToInt
                         .onPreviewKeyEvent {
                             when (it.nativeKeyEvent.keyCode) {
                                 NativeKey.KEYCODE_MEDIA_PLAY, NativeKey.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                                    if (it.type == KeyEventType.KeyDown && it.nativeKeyEvent.repeatCount == 0) open(movie, true)
+                                    if (it.type == KeyEventType.KeyDown && it.nativeKeyEvent.repeatCount == 0 &&
+                                        movie.target(model.selected)==CatalogTarget.Video) open(movie, true)
                                     true
                                 }
                                 else -> false
                             }
-                        }.clickable(role = Role.Button, onClickLabel = "打开详情") { choose(index); open(movie, false) }) {
+                        }.clickable(role = Role.Button, onClickLabel = movie.target(model.selected).let {
+                            if (it==CatalogTarget.Video) "打开详情" else it.label
+                        }) { choose(index); open(movie, false) }) {
                         Artwork(movie, true, Modifier.fillMaxSize(), edge = true, alignment = BiasAlignment(0f, -.39f))
                         Box(Modifier.matchParentSize().background(Brush.verticalGradient(0f to Color.Transparent,
                             .46f to ink.copy(.06f), 1f to ink.copy(if (on) .92f else .86f))))

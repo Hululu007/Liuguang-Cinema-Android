@@ -23,6 +23,45 @@ class CatalogCompatibilityTest {
         assertEquals("44",videos.films.single().id)
     }
 
+    @Test fun nestedResultArraysKeepEnclosingMetadataAndFailures() {
+        val page = catalog("""{"page_size":2,"data":{"total":5,"class":[{"type_id":"own","type_name":"片单"}],
+            "result":{"page":2,"result":[{"vod_id":"original","vod_name":"原站作品"}]}}}""")
+        assertEquals("original",page.films.single().id)
+        assertEquals("own",page.categories.single().id)
+        assertEquals(2,page.page)
+        assertEquals(3,page.pages)
+        assertThrows(UserProblem::class.java) {
+            catalog("""{"data":{"code":403,"result":{"list":[]}}}""")
+        }
+    }
+
+    @Test fun specialCategoriesAndActionIdsAreNeverRewrittenAsMovieIds() {
+        val page = catalog("""{"class":[{"type_id":"{\"actionId\":\"refresh\"}","type_name":"刷新片单"},
+            {"type_id":"自选/2026","type_name":"自选"}],"list":[
+            {"vod_id":{"actionId":"scan","value":"quark"},"vod_name":"扫码配置","vod_tag":"action"},
+            {"vod_id":"folder:own","vod_name":"原站片单","vod_tag":"folder"}]}""")
+        assertEquals("{\"actionId\":\"refresh\"}",page.categories.first().id)
+        assertEquals("自选/2026",page.categories.last().id)
+        assertEquals("scan",org.json.JSONObject(page.films.first().id).getString("actionId"))
+        assertEquals(listOf("action","folder"),page.films.map { it.vodTag })
+        assertTrue(page.films.all { it.lines.isEmpty() })
+    }
+
+    @Test fun readOnlyDetailAndSingleOuterPlaylistKeepExplicitIdentity() {
+        val detail = CatalogCodec.parse("""{"result":{"id":"original","name":"原站片单详情"}}""",
+            site.hash,fallbackId="requested")
+        assertEquals("original",detail.films.single().id)
+        assertTrue(detail.films.single().lines.isEmpty())
+        val page = CatalogCodec.parse("""{"list":[{"id":"original","name":"原站作品"}],
+            "vod_play_list":[{"from":"原线路","urls":[{"name":"第2集","url":"episode-2"}]}]}""",
+            site.hash,fallbackId="requested")
+        assertEquals("original",page.films.single().id)
+        assertEquals("episode-2",page.films.single().lines.single().episodes.single().url)
+        assertThrows(UserProblem::class.java) {
+            CatalogCodec.parse("""{"list":[{"name":"广告"},{"name":"推荐"}]}""",site.hash,fallbackId="requested")
+        }
+    }
+
     @Test fun nestedDetailAndEpisodesKeepSourceAndMovieIdentity() {
         val film=catalog("""{"data":{"vod":{"vod_id":"4","vod_name":"星云"},"vod_play_list":[
             {"player_info":{"show":"路线一"},"urls":[{"name":"上","url":"../a.mp4"},{"title":"下","play_url":"./b.mp4"}]},

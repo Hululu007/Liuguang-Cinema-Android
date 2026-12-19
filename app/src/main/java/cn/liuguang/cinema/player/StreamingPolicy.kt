@@ -59,7 +59,7 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
             .setBufferDurationsMsForLocalPlayback(2500, 16000, 180, 380)
             .setTargetBufferBytes(ceiling).setPrioritizeTimeOverSizeThresholds(false)
             .setBackBuffer(back,false).build()
-        return if (live || ceiling == bytes) base else StreamLoadControl(this,base)
+        return if (live) base else StreamLoadControl(this,base)
     }
     fun selector(context: Context, options: PlaybackOptions): DefaultTrackSelector {
         val selector = DefaultTrackSelector(context, AdaptiveVideo.Factory(this))
@@ -116,7 +116,7 @@ object WarmCache {
     private lateinit var cache: SimpleCache
     private val process = UUID.randomUUID().toString()
     private val extensions = Regex("""(?i)\.(mp4|mkv|webm|mov|mp3|m4a|flac|ogg|aac|wav|m4v)$""")
-    fun eligible(item: Playback) = !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
+    fun eligible(item: Playback) = item.manifestMime() == null && !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
         !item.film.site.startsWith("server:") && !item.episode.url.contains('@') &&
         item.headers.isEmpty() && !item.film.site.startsWith("ephemeral:") && !item.episode.url.contains('?') &&
         !item.episode.url.contains('#') && extensions.containsMatchIn(item.episode.url)
@@ -138,13 +138,35 @@ object WarmCache {
         }
         target.cacheSpace
     }
-    fun source(context: Context, play: Playback, userAgent: String): CacheDataSource.Factory =
+    internal fun source(context: Context, play: Playback, userAgent: String, probe: ManifestProbe?): CacheDataSource.Factory =
         CacheDataSource.Factory().setCache(disk(context))
             .setCacheKeyFactory { spec ->
                 listOf(process,play.film.site,play.publicOnly.toString(),spec.uri.toString(),userAgent)
                     .joinToString("\u0000").sha256()
             }
-            .setUpstreamDataSourceFactory(MediaNetwork.source(play,userAgent))
+            .setUpstreamDataSourceFactory(MediaNetwork.source(play,userAgent,probe=probe))
+            // A progressive-looking redirect may carry expiring segment URLs. The
+            // interceptor has already seen the response when the cache opens its sink.
+            .apply {
+                if (probe != null) {
+                    val sink = CacheDataSink.Factory().setCache(disk(context))
+                    setCacheWriteDataSinkFactory {
+                        object : DataSink {
+                            private var target: DataSink? = null
+                            override fun open(spec: DataSpec) {
+                                if (!probe.transientBody) {
+                                    target = sink.createDataSink()
+                                    target!!.open(spec)
+                                }
+                            }
+                            override fun write(buffer: ByteArray,offset: Int,length: Int) {
+                                target?.write(buffer,offset,length)
+                            }
+                            override fun close() { try { target?.close() } finally { target=null } }
+                        }
+                    }
+                }
+            }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     internal fun unmetered(context: Context): Boolean {
         val network = context.getSystemService(ConnectivityManager::class.java)
@@ -155,7 +177,8 @@ object WarmCache {
     suspend fun preload(context: Context, play: Playback, options: PlaybackOptions, bytes: Long) = withContext(Dispatchers.IO) {
         if (!eligible(play) || !options.preload || options.weakNetwork || bytes !in 1..8L * 1024 * 1024 ||
             !unmetered(context) || context.cacheDir.usableSpace < 512L * 1024 * 1024) return@withContext false
-        val data = source(context,play,options.agent).createDataSource()
+        val probe = ManifestProbe.forItem(play)
+        val data = source(context,play,options.agent,probe).createDataSource()
         val spec = DataSpec.Builder().setUri(play.episode.url.toUri()).setPosition(0)
             .setLength(bytes).build()
         val owner = currentCoroutineContext()
@@ -166,6 +189,7 @@ object WarmCache {
             var left = bytes
             try {
                 data.open(spec)
+                if (probe?.transientBody == true) return@runInterruptible false
                 while (left > 0) {
                     owner.ensureActive()
                     val read = data.read(block,0,minOf(left,block.size.toLong()).toInt())

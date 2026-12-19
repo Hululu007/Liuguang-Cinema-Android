@@ -80,7 +80,7 @@ import kotlinx.coroutines.*
             }
         }
         if (site == null || layout.width >= 345.dp && LocalDensity.current.fontScale < 1.42f)
-            LensButton(Icons.Outlined.History,"观看记录",onCanvas=onCanvas) { model.libraryTab = 0;model.go(Screen.Library) }
+            LensButton(Icons.Outlined.History,"观看记录",onCanvas=onCanvas) { model.go(Screen.History) }
         LensButton(Icons.Outlined.Layers,"片源管理",onCanvas=onCanvas) { model.go(Screen.Sources) }
     }
 }
@@ -91,7 +91,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val layout = LocalLayout.current
     val inset = layout.rail || layout.compactCatalog || layout.tv
     val compact = layout.small || layout.height < 465.dp
-    Box(modifier.background(ink)) {
+    Box(modifier.stageEdge(!inset).background(ink)) {
         Backdrop(if (liveOnly) "television" else LocalDaylight.current.landing, Modifier.matchParentSize(),if (liveOnly) Alignment.CenterEnd else Alignment.Center)
         StageShade(Modifier.matchParentSize())
         Column(Modifier.align(Alignment.BottomStart).fillMaxWidth().padding(start = if (compact) 15.dp else 21.dp,end = 16.dp,top = if (inset) 18.dp else 0.dp,
@@ -118,7 +118,6 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) { actions(Modifier.weight(1f,false)) }
             else actions(Modifier)
         }
-        if (!inset) StageEdge(Modifier.align(Alignment.BottomCenter))
     }
 }
 
@@ -227,7 +226,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
         items(labels.size) { i ->
             val chosen = i == selected
             Column(Modifier.heightIn(min = 48.dp).widthIn(min = 54.dp,max = 200.dp).focusRing().clip(radius).semantics { this.selected = chosen }
-                .clickable(role = Role.Tab) { onSelect(i) }.padding(horizontal = 10.dp),
+                .pressFeedback().clickable(role = Role.Tab) { onSelect(i) }.padding(horizontal = 10.dp),
                 verticalArrangement = Arrangement.Center,horizontalAlignment = Alignment.CenterHorizontally) {
                 Text(labels[i],color = if (chosen) palette.onSurface else palette.onSurfaceVariant,
                     style = typography.titleMedium, fontWeight = if (chosen) FontWeight.Bold else FontWeight.Normal,maxLines = 1,overflow = TextOverflow.Ellipsis)
@@ -267,19 +266,23 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val layout = LocalLayout.current
     val scale = LocalDensity.current.fontScale
     val inset = WindowInsets.safeDrawing.asPaddingValues().calculateTopPadding()
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.libraryRevision.collectAsState()
     val films = page.current.films
     val history = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(14) }
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }
     var showFilter by rememberSaveable(site?.hash,page.category) { mutableStateOf(false) }
-    val landing = page.category.isBlank()
-    val featured = if (landing && site != null && films.isNotEmpty()) films.take(if (page.home.films.size >= 8) 5 else 1) else emptyList()
+    val tools = remember(site,films) { site.toolPage(films) }
+    val landing = page.category.isBlank() && !tools
+    val featured = if (landing && site != null && films.isNotEmpty())
+        films.take(if (page.home.films.size >= 8) 5 else 1).takeWhile { !it.target(site).tool } else emptyList()
     val remaining = films.drop(featured.size)
     val duplicate = history.size == 1 && featured.firstOrNull()?.identity == history[0].identity &&
         model.store.resume(history[0]).let { !it.finished && it.position > 0 } && model.store.flag("resume",true)
     val filters = page.home.filtersFor(page.category).filter { site?.filterable == true && it.options.isNotEmpty() }
     val menu = if (page.home.films.isEmpty()) page.home.categories else listOf(Category("", "推荐")) + page.home.categories
-    var presentation by remember(site?.hash) { mutableStateOf(CatalogLayout.saved(model.store,site?.hash)) }
+    var presentation by remember(site?.hash,tools) {
+        mutableStateOf(CatalogLayout.saved(model.store,site?.hash,CatalogLayout.default(site,tools)))
+    }
     val columns = when {
         presentation == CatalogLayout.List -> 1
         presentation == CatalogLayout.Wide -> if (layout.width < 328.dp || scale > 1.35f) 1 else if (layout.width >= 570.dp) 3 else 2
@@ -351,7 +354,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
             }
             if (remaining.isNotEmpty() && (landing || !showMenu)) full("picks") {
                 Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
-                    Box(Modifier.weight(1f)) { HomeSection("精选片单") }
+                    Box(Modifier.weight(1f)) { HomeSection(if (tools) site?.name.orEmpty() else "精选片单") }
                     if (!showMenu) LayoutSelector(presentation) { presentation = it; model.store.put("catalogLayout."+site?.hash,it.name) }
                 }
             }
@@ -363,7 +366,12 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
             }
             if (site != null && !page.loading && page.problem.isBlank() && films.isEmpty()) full("empty") {
                 val filtered = page.filters.isNotEmpty()
-                CatalogNotice(if(filtered) "没有符合条件的影片" else "这个分类暂时没有影片",
+                val settings = if (!filtered) model.driveSettings(site) else null
+                if (settings != null) CatalogNotice("当前目录为空",
+                    "如需登录，请打开同一仓库的「${settings.name}」。返回后会自动刷新。",Icons.Outlined.Tune,
+                    "打开仓内设置",{ model.openDriveSettings(site,settings) },{ model.picker = true },
+                    refresh={ model.load() })
+                else CatalogNotice(if(filtered) "没有符合条件的影片" else "这个分类暂时没有内容",
                     if(filtered) "试试减少几个筛选条件。" else "可以刷新这个分类，或看看其他站点。",
                     Icons.Outlined.MovieFilter,if (filtered) "清空筛选" else "刷新",
                     { model.load(page.category,emptyMap()) },{ model.picker = true })
@@ -459,7 +467,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
 }
 
 @Composable private fun CatalogNotice(title: String, explanation: String, image: ImageVector,
-                                      action: String, retry: () -> Unit, change: () -> Unit) {
+                                      action: String, retry: () -> Unit, change: () -> Unit, refresh: (() -> Unit)? = null) {
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp,vertical = 12.dp)
         .glass(largeRadius,Optic.Card).padding(20.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Icon(image,null,Modifier.size(36.dp),tint = palette.secondary)
@@ -467,6 +475,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
         Text(explanation,style = typography.bodyMedium,color = palette.onSurfaceVariant)
         FlowRow(horizontalArrangement = Arrangement.spacedBy(9.dp),verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Action(action,primary = true,onClick = retry)
+            if (refresh != null) Action("刷新",Icons.Outlined.Refresh,onClick=refresh)
             Action("切换站点",Icons.Outlined.Layers,onClick = change)
         }
     }

@@ -83,7 +83,24 @@ class VideoMenuDeviceTest {
             wait { !player.playWhenReady && !buffering }
             val before = ui.runOnIdle { service.player }
             val mark = ui.runOnIdle { before.currentPosition }
+            ui.onNodeWithTag("cast-devices").assertDoesNotExist()
             ui.onNodeWithContentDescription("更多播放选项").assertIsDisplayed().performClick()
+            if (kind=="exo" && !hdr) {
+                ui.onNodeWithTag("shortcut-Cast").performScrollTo().assertIsDisplayed().performClick()
+                ui.onNodeWithTag("cast-devices").assertIsDisplayed()
+                ui.runOnIdle { assertEquals(Screen.Player,model.screen) }
+                ui.onNodeWithContentDescription("返回更多选项").performClick()
+                ui.onNodeWithTag("cast-devices").assertDoesNotExist()
+                ui.onNodeWithTag("shortcut-Tools").performScrollTo().assertIsDisplayed().performClick()
+                ui.onNodeWithText("片头片尾").performScrollTo().assertIsDisplayed().performClick()
+                ui.onNodeWithContentDescription("返回播放工具").performClick()
+                ui.onNodeWithText("片头片尾").assertIsDisplayed()
+                ui.onNodeWithContentDescription("返回更多选项").performClick()
+                checkPosition(kind,mark)
+                ui.runOnIdle { assertSame(before,service.player) }
+                report("cast=inline tools=return paused=ok")
+            }
+            ui.onNodeWithTag("shortcut-Video").performScrollTo().assertIsDisplayed().performClick()
             ui.onNodeWithText("解码方式").assertIsDisplayed()
             ui.onNodeWithText("渲染方式").assertIsDisplayed()
             ui.onNodeWithTag("play-decoder-soft").assertIsSelected()
@@ -139,6 +156,7 @@ class VideoMenuDeviceTest {
                 options.decoder=="auto" && !options.surface && before!==player }
             ui.runOnIdle { assertTrue(output(ui.activity.window.decorView) is TextureView) }
             ui.onNodeWithContentDescription("更多播放选项").assertIsDisplayed().performClick()
+            ui.onNodeWithTag("shortcut-Video").performScrollTo().assertIsDisplayed().performClick()
             expectChart("$kind resumed Texture")
             click("decoder-soft")
             wait { player.isPlaying && options.decoder=="soft" && frames()>0 }

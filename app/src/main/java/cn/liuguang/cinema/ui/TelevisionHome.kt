@@ -41,7 +41,7 @@ import android.view.KeyEvent as NativeKey
     val repos by model.catalog.entries.collectAsState()
     val live = repos.onlyLive()
     val page = model.page
-    val books by model.store.revision.collectAsState()
+    val books by model.store.libraryRevision.collectAsState()
     val recent = remember(books) { if(model.store.flag("private")) emptyList() else
         model.store.bookmarked("history").filter { model.store.resume(it).let { r -> r.position>0 && !r.finished } }
             .distinctBy(Film::identity).take(25) }
@@ -91,7 +91,7 @@ import android.view.KeyEvent as NativeKey
     fun open(film: Film, play: Boolean) {
         if(model.screen!=Screen.Home) return
         focus.restoreShelf = true
-        model.open(film,playNow=play)
+        model.open(film,playNow=play && film.target(site)==CatalogTarget.Video)
     }
     LaunchedEffect(model.screen,site?.hash,films.isEmpty(),page.loading,moving,menu,filter) {
         if(model.screen!=Screen.Home || menu || filter || !moving && !focus.restoreShelf) return@LaunchedEffect
@@ -107,7 +107,7 @@ import android.view.KeyEvent as NativeKey
     // Only cycle a few highlights while the user is still in the navigation bar.
     // Media previews, clicks and directory requests are always explicit.
     val browse = focus.inHeader && !menu && !filter && !model.picker && !layout.reduce &&
-        model.screen == Screen.Home && !resume && films.size>1 && index<6 && !page.loading
+        model.screen == Screen.Home && !resume && films.size>1 && index<6 && !page.loading && !site.toolPage(films)
     LaunchedEffect(browse,index,films) {
         if (browse) {
             delay(9300)
@@ -148,7 +148,7 @@ import android.view.KeyEvent as NativeKey
             if (full) Box(Modifier.weight(1f).padding(horizontal=edge).fillMaxWidth()) {
                 if(movie!=null) {
                     val last = remember(books,movie.identity) { model.store.resume(movie) }
-                    TvBillboard(movie,last,focus,Modifier.fillMaxSize().focusProperties { down=request },
+                    TvBillboard(movie,movie.target(site),last,focus,Modifier.fillMaxSize().focusProperties { down=request },
                         {open(movie,true)},{open(movie,false)})
                 } else if (page.loading) CircularProgressIndicator(Modifier.align(Alignment.CenterStart),color=pearl)
                 else Box(Modifier.align(Alignment.CenterStart)) { CatalogProblem(model) }

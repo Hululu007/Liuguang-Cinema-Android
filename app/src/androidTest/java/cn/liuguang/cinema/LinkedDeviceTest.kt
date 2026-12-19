@@ -79,6 +79,34 @@ class LinkedDeviceTest {
         }
     }
 
+    @Test fun sameKeyDoesNotExposeAnotherDirectorySession() {
+        check(BuildConfig.DEBUG)
+        val first = object : android.content.ContextWrapper(app) {
+            override fun getApplicationContext() = this
+        }
+        val second = object : android.content.ContextWrapper(app) {
+            override fun getApplicationContext() = this
+        }
+        val previous = com.github.catvod.Init.context()
+        try {
+            com.github.catvod.Init.init(first)
+            val original = com.github.catvod.utils.Local("repeated")
+            original.set("fixture","first")
+            assertEquals("first",com.github.catvod.utils.Local("repeated").get("fixture"))
+            com.github.catvod.Init.init(second)
+            val separate = com.github.catvod.utils.Local("repeated")
+            assertNull(separate.get("fixture"))
+            separate.set("fixture","second")
+            com.github.catvod.utils.Local.clearAll()
+            assertNull(separate.get("fixture"))
+            com.github.catvod.Init.init(first)
+            assertEquals("first",com.github.catvod.utils.Local("repeated").get("fixture"))
+            com.github.catvod.utils.Local.clearAll()
+        } finally {
+            com.github.catvod.Init.init(previous)
+        }
+    }
+
     @Test fun directorySessionBoundaries() {
         check(BuildConfig.DEBUG)
         CinemaData.initialize(app)
@@ -93,11 +121,16 @@ class LinkedDeviceTest {
             try {
                 catalog.trust(first,catalog.review(first,testArchive(optional=true)))
                 suspend fun home(site: Site = first, peer: Boolean = false) =
-                    catalog.query(site,CatalogRequest("home"),peer).films.single().id
+                    catalog.query(site,CatalogRequest("home"),peer,reload=true).films.single().id
                 val pid = home().substringBefore('-')
+                // A normal second read hits the in-memory home cache. Count actual
+                // invocations through explicit refreshes and distinct category keys.
+                assertEquals("$pid-a-1",catalog.query(first,CatalogRequest("home")).films.single().id)
                 assertEquals("$pid-a-2",home())
                 assertEquals("$pid-b-1",home(repo.sites.last()))
-                val pages = (1..3).map { async { home() } }.awaitAll().sorted()
+                val pages = (1..3).map { number ->
+                    async { catalog.query(first,CatalogRequest("category","row-$number")).films.single().id }
+                }.awaitAll().sorted()
                 assertEquals(listOf("$pid-a-3","$pid-a-4","$pid-a-5"),pages)
                 val remote = home(peer=true)
                 assertNotEquals(pid,remote.substringBefore('-'))
@@ -125,7 +158,8 @@ class LinkedDeviceTest {
             val repo = fixture(catalog)
             val site = repo.sites.single()
             try {
-                val home = catalog.query(site,CatalogRequest("home"))
+                // This fixture checks the isolated UID on every initialization.
+                val home = catalog.query(site,CatalogRequest("home"),linked = true)
                 assertEquals("cinema",home.categories.single().id)
                 catalog.share(site,false)
                 assertFalse(catalog.sharedSites().contains(site))
@@ -143,18 +177,111 @@ class LinkedDeviceTest {
         }
     }
 
+    @Test fun synchronizationVisitsAllLocalBookmarksAcrossSessionRecreation() {
+        check(BuildConfig.DEBUG && app.packageName.endsWith(".debug"))
+        CinemaData.initialize(app)
+        runBlocking {
+            val store = CinemaData.vault
+            val catalog = CinemaData.catalog
+            val keys = listOf("private","link.enabled","link.peer","link.scopes","link.seen","link.sendCursor",
+                "link.importCursor","history","favorites","progress")
+            val before = keys.associateWith { store.string(it) }
+            val origin = "https://example.org/sync-pages.json"
+            check(catalog.entries.value.none { it.origin == origin })
+            val repo = catalog.import(origin, """{"sites":[{"key":"sync-pages","name":"同步回归","type":1,"api":"https://catalog.example.org/api"}]}""",
+                "同步回归").entries.single()
+            val site = repo.sites.single()
+            try {
+                val peer = Peer("192.168.1.2","b".repeat(64),"同步回归","c".repeat(64))
+                store.put("private",false)
+                store.put("link.enabled",true)
+                store.put("link.peer",peer.json())
+                store.put("link.scopes",HISTORY or FAVORITES)
+                store.put("link.seen",null)
+                store.put("link.sendCursor",null)
+                store.put("progress",null)
+                fun bookmarks(kind: String, count: Int) = JSONArray((1..count).map { index ->
+                    val film = Film(site.hash,"$kind:$index=part+1","作品$index")
+                    film.bookmark().put("identity",film.identity).put("updated",1)
+                })
+                store.put("history",bookmarks("history",300))
+                store.put("favorites",bookmarks("favorite",700))
+                val visited = mutableSetOf<String>()
+                repeat(3) { round ->
+                    // Recreate the endpoint like catalog-triggered reconnects, retaining only
+                    // the device's persisted digest cursor, not a live in-memory position.
+                    val sync = DeviceSync(store,catalog,peer,kotlinx.coroutines.flow.MutableStateFlow(""))
+                    val frame = JSONObject().put("rows",JSONArray()).put("clock",System.currentTimeMillis())
+                    val oldCursor = store.string("link.sendCursor")
+                    if (round == 1) {
+                        val skipped = sync.accept(frame.put("skipReplyRows",true),HISTORY or FAVORITES)
+                        assertEquals(0, skipped.getJSONArray("rows").length())
+                        sync.delivered()
+                        assertEquals(oldCursor, store.string("link.sendCursor"))
+                        frame.remove("skipReplyRows")
+                    }
+                    val response = sync.accept(frame,HISTORY or FAVORITES)
+                    assertTrue(response.getBoolean("paged"))
+                    assertEquals(oldCursor, store.string("link.sendCursor"))
+                    if (round == 0) {
+                        val retry = sync.accept(frame,HISTORY or FAVORITES)
+                        assertEquals(response.getJSONArray("rows").toString(), retry.getJSONArray("rows").toString())
+                    }
+                    val rows = response.getJSONArray("rows").objects().map(SyncRow::read)
+                    assertTrue(rows.size <= MAX_ROWS)
+                    assertTrue(response.toString().toByteArray().size < LinkFrames.MAX)
+                    assertTrue(rows.none { it.key in visited })
+                    visited += rows.map { it.key }
+                    assertEquals(1000 - visited.size,response.getInt("remaining"))
+                    sync.delivered()
+                }
+                assertEquals("",store.string("link.sendCursor"))
+                assertEquals(1000,visited.size)
+                assertEquals(300,store.array("history").length())
+                assertEquals(700,store.array("favorites").length())
+            } finally {
+                catalog.remove(repo)
+                before.forEach { (key,value) -> store.put(key,value) }
+                store.flush()
+            }
+        }
+    }
+
+    @Test fun parsesBluetoothOnlyAndDualRouteInvitationsOnAndroid() {
+        val addr = "02:00:00:BB:BB:BB"
+        val binding = "pin=${"a".repeat(64)}&code=${"b".repeat(64)}&name=TEST-PC-ABC"
+        val raw = "liuguang://site/v1?host=10.0.2.2&$binding"
+        assertEquals(LinkPath.LAN,Invitation.parse(raw).peer.path)
+        val direct = Invitation.parse(raw.replace("host=10.0.2.2","host=") + "&bt=1")
+        assertEquals(listOf(LinkPath.RADIO),direct.withRadio(addr,true).peer.routes())
+        val combined = Invitation.parse("$raw&bt=1")
+        assertEquals(listOf(LinkPath.LAN,LinkPath.RADIO),combined.withRadio(addr,false).peer.routes())
+        assertThrows(UserProblem::class.java) { Invitation.parse("$raw&bt=1&bt=1") }
+    }
+
     @Test fun windowsService() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("windows") == "1")
         check(BuildConfig.DEBUG && app.packageName.endsWith(".debug"))
         val invite = File(app.filesDir,"invite.tmp")
         val usb = InstrumentationRegistry.getArguments().getString("cable")=="1"
+        val pages = InstrumentationRegistry.getArguments().getString("pages")=="1"
+        if (pages) check(android.os.Build.HARDWARE == "ranchu" && app.packageName == "cn.liuguang.cinema.qa.debug")
         val radio = InstrumentationRegistry.getArguments().getString("radioAddress").orEmpty()
         val invitation = try {
             val raw = invite.readText().trim()
             if (radio.isEmpty()) Invitation.parse(raw) else {
                 check(android.os.Build.HARDWARE in setOf("ranchu","goldfish") && radio.matches(Regex("[0-9A-F]{2}:00:00:BB:BB:BB")))
                 check(BluetoothRoute.choices(app).any { it.address == radio })
-                Invitation.parse(raw.replace("host=10.0.2.2","host=") + "&bt=1").withRadio(radio, true)
+                // The relay is deliberately radio-only. Validate the desktop fixture
+                // before changing transport, and never include the QR payload in logs.
+                check(raw.startsWith("liuguang://site/v1?host=10.0.2.2&")) {
+                    "Expected emulator LAN invitation (length=${raw.length},scheme=${raw.startsWith("liuguang://site/")},lan=${"host=10.0.2.2" in raw},cable=${"cable=1" in raw})"
+                }
+                val desktop = Invitation.parse(raw)
+                check(!desktop.offersRadio && desktop.peer.path == LinkPath.LAN)
+                val bridged = Invitation.parse(raw.replace("host=10.0.2.2","host=") + "&bt=1")
+                check(bridged.peer.pin == desktop.peer.pin && bridged.code == desktop.code)
+                bridged.withRadio(radio, true)
             }
         } finally { invite.delete() }
         if (usb) check(invitation.peer.path==LinkPath.USB && invitation.peer.host.isEmpty() && !invitation.offersRadio)
@@ -169,7 +296,15 @@ class LinkedDeviceTest {
             runBlocking {
                 val repo = fixture(catalog)
                 val site = repo.sites.single()
-                val movie = catalog.query(site,CatalogRequest("detail","42")).films.single()
+                // Seed from the same account-free isolated path that the desktop requests.
+                val movie = catalog.query(site,CatalogRequest("detail","42"),linked = true).films.single()
+                if (pages) {
+                    check(store.bookmarked("favorites").isEmpty())
+                    store.put("favorites",JSONArray((1..1020).map { n ->
+                        val item = Film(site.hash,"mobile-$n","安卓批量$n")
+                        item.bookmark().put("identity",item.identity).put("updated",1)
+                    }))
+                }
                 store.record(Playback(movie,line=1,index=1),41412,100000)
                 assertEquals(41412L,store.resume(movie).position)
                 if (store.bookmarked("favorites").none { it.identity == movie.identity }) store.toggleFavorite(movie)
@@ -200,8 +335,13 @@ class LinkedDeviceTest {
                             }
                         } finally { image.recycle() }
                     }
-                    withTimeout(100000) {
-                        while (connections.get() < 2 || !LinkService.syncStatus.value.contains("本机更新")) delay(100)
+                    val rejoined = withTimeoutOrNull(100000) {
+                        while (connections.get() < 2 || !LinkService.syncStatus.value.contains("本机更新")) delay(50)
+                        true
+                    }
+                    check(rejoined == true) {
+                        "Sessions=${connections.get()} synced=${LinkService.syncStatus.value.contains("本机更新")} " +
+                            "pending=${LinkService.syncStatus.value.contains("分批")} favorites=${store.array("favorites").length()}"
                     }
                     if (usb) {
                         assertEquals(listOf(LinkPath.USB),Peer.read(store.json("link.peer"))?.routes())
@@ -218,7 +358,12 @@ class LinkedDeviceTest {
                     assertTrue(store.flag("resume"))
                     val received = store.bookmarked("history").single { it.id == "pc-17" }
                     assertEquals(24120L,store.resume(received,"第1集").position)
-                    assertTrue(store.bookmarked("favorites").any { it.id == "pc-17" })
+                    val favorites = store.bookmarked("favorites")
+                    assertTrue(favorites.any { it.id == "pc-17" })
+                    if (pages) {
+                        assertEquals(580,favorites.count { it.id.startsWith("desktop-") })
+                        assertEquals(1020,favorites.count { it.id.startsWith("mobile-") })
+                    }
                     assertFalse(store.string("history").contains("private=fixture"))
                     assertNotNull(Peer.read(store.json("link.peer")))
                     // The desktop performs a final real directory read on the rejoined session, then revokes it.

@@ -33,8 +33,8 @@ import cn.liuguang.cinema.data.*
             Spacer(Modifier.weight(1f))
             Tool(Icons.Outlined.LockOpen,"锁定画面") { state.locked=true; state.touch() }
             if (!limited) {
-                if (item.cast!=null) Tool(Icons.Outlined.CastConnected,"断开电脑投屏") { state.model.receiver.cancel() }
-                else Tool(Icons.Outlined.Cast,"投屏") { state.model.go(Screen.Cast) }
+                if (item.cast != null) Tool(Icons.Outlined.CastConnected,"管理投屏") { state.drawer = Drawer.Cast }
+                else Tool(Icons.Outlined.Cast,"投屏") { state.drawer = Drawer.Cast }
                 Tool(Icons.Outlined.PictureInPictureAlt,"画中画") { activity.pip() }
             }
             Tool(Icons.Outlined.MoreHoriz,"更多播放选项") { state.drawer=Drawer.More }
@@ -55,7 +55,7 @@ import cn.liuguang.cinema.data.*
                 val label=typography.labelSmall.copy(fontFamily=LocalFonts.current.family("time"))
                 if (!short || !limited) Text(formatTime(state.preview ?: state.pos),Modifier.padding(start=6.dp),
                     style=label,color=Color.White,maxLines=1)
-                TimeRail(state,Modifier.weight(1f).padding(horizontal=5.dp).focusRing())
+                TimeRail(state,Modifier.weight(1f).padding(horizontal=5.dp))
                 if(!narrow) Text(formatTime(state.duration),style=label,color=Color.White,maxLines=1)
             } else {
                 if(item.live) Text("直播",Modifier.padding(start=8.dp),color=signal,style=typography.labelMedium)
@@ -82,7 +82,7 @@ import cn.liuguang.cinema.data.*
     val film = item.film
     val note = service.viewing
     val revision by state.store.revision.collectAsState()
-    val saved = remember(revision,film.identity) { state.store.array("favorites").objects().any { it.text("identity") == film.identity } }
+    val saved = remember(revision,film.identity) { state.store.savedFilms("favorites").contains(film.identity) }
     val canSave = !item.live && !film.site.startsWith("ephemeral:") && item.cacheId.isBlank()
     val site = model.catalog.find(film.site)?.name
     var about by remember(item.film.identity) { mutableStateOf(false) }

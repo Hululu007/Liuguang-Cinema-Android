@@ -75,7 +75,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
     val episode = line?.episodes?.getOrNull(state.index)
     val site = model.catalog.find(film.site)
     val revision by model.store.revision.collectAsState()
-    val favorite = remember(revision,film.identity) { model.store.array("favorites").objects().any { it.text("identity") == film.identity } }
+    val favorite = remember(revision,film.identity) { model.store.savedFilms("favorites").contains(film.identity) }
     val resume = remember(revision,episode?.name,state.handoff) { model.resumeFor(state,episode?.name.orEmpty()) }
     val short = layout.height < 620.dp
     val downloadable = remember(film,state.line,site) { model.canDownload(state) }
@@ -93,7 +93,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
     val metadata: @Composable () -> Unit = {
         Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(if(short) 8.dp else 14.dp)) {
             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(16.dp)) {
-                Artwork(film,false,Modifier.fillMaxWidth(.35f).aspectRatio(.7f).coverFlight(film,destination=true))
+                Artwork(film,false,Modifier.fillMaxWidth(.35f).aspectRatio(.7f))
                 Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(6.dp)) {
                     Text(film.name,style=typography.headlineMedium,maxLines=4,overflow=TextOverflow.Ellipsis)
                     ScoreLabel(film.score,false)

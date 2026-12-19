@@ -16,6 +16,7 @@ import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -86,21 +87,28 @@ import cn.liuguang.cinema.data.*
 }
 
 @Composable private fun TvMatch(film:Film,origin:String,count:Int) {
-    Box(Modifier.fillMaxWidth().heightIn(min=190.dp)) {
+    BoxWithConstraints(Modifier.fillMaxWidth().heightIn(min=190.dp)) {
+        val compact = maxWidth / LocalDensity.current.fontScale < 470.dp
+        val artworkWidth = if (compact) .4f else .45f
         Row(Modifier.matchParentSize()) {
-            Box(Modifier.fillMaxWidth(.45f).fillMaxHeight()) {
+            Box(Modifier.fillMaxWidth(artworkWidth).fillMaxHeight()) {
                 Artwork(film,true,Modifier.matchParentSize(),edge=true,alignment=BiasAlignment(0f,-.28f))
             }
         }
         Row(Modifier.fillMaxWidth().align(Alignment.Center)) {
-            Spacer(Modifier.fillMaxWidth(.45f))
-            Column(Modifier.padding(17.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
+            Spacer(Modifier.fillMaxWidth(artworkWidth))
+            Column(Modifier.padding(if(compact) 13.dp else 17.dp),verticalArrangement=Arrangement.spacedBy(9.dp)) {
                 MatchHeading(film,Modifier.fillMaxWidth(),false)
                 val note=film.actor.ifBlank { film.description }
                 if(note.isNotBlank()) Text(note,style=typography.bodyMedium,color=palette.onSurfaceVariant,
                     maxLines=2,overflow=TextOverflow.Ellipsis)
-                Text(if(count>1) "$count 个源  ·  菜单键选源" else origin,
-                    Modifier.glass(glassPill,Optic.Control).padding(horizontal=13.dp,vertical=7.dp),
+                val source = when {
+                    count <= 1 -> origin
+                    compact -> "菜单选源 · $count 个"
+                    else -> "$count 个源  ·  菜单键选源"
+                }
+                Text(source,
+                    Modifier.testTag("tv-source-hint").glass(glassPill,Optic.Control).padding(horizontal=13.dp,vertical=7.dp),
                     style=typography.labelLarge,maxLines=1,overflow=TextOverflow.Ellipsis)
             }
         }
@@ -131,10 +139,10 @@ import cn.liuguang.cinema.data.*
     val tv=LocalLayout.current.tv
     CinemaSheet(group.film.name,close) {
         val first = remember { FocusRequester() }
+        if (tv) TvInitialFocus(first)
         LazyColumn(Modifier.fillMaxWidth().weight(1f,false).testTag("search-choices"),contentPadding=PaddingValues(5.dp)) {
             itemsIndexed(group.choices,key={_,it->it.identity}) { index,choice ->
                 Box(if(index==0) Modifier.focusRequester(first) else Modifier) {
-                    if (index==0 && tv) LaunchedEffect(first) { withFrameNanos {}; first.requestFocus() }
                     Entry(model.catalog.find(choice.site)?.name.orEmpty(),choice.subtitle,Icons.Outlined.Movie) {
                         close()
                         model.open(choice)

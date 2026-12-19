@@ -6,6 +6,8 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.VolumeUp
+import androidx.compose.material.icons.automirrored.outlined.VolumeOff
 import androidx.compose.material.icons.automirrored.outlined.ArrowBack
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material.icons.automirrored.outlined.PlaylistPlay
@@ -81,7 +83,7 @@ private val shadow = Shadow(Color.Black.copy(.8f), Offset(0f,1.5f),4f)
     val activeSite = model.catalog.find(item.film.site)?.name
     val info = listOfNotNull(if (item.cast != null) model.receiver.status else activeSite,item.currentLine.name.takeIf { item.film.lines.size > 1 },
         state.pictureHeight.takeIf { it > 0 }?.let { "${it}P" },
-        if (item.live) "直播" else null).filter(String::isNotBlank).distinct().joinToString("  ·  ")
+        if (item.live || state.engine.rollingWindow) "直播" else null).filter(String::isNotBlank).distinct().joinToString("  ·  ")
     val brightness = LocalDaylight.current
     fun tune(step: Int) = state.tune(item,step)
     @Composable fun Sources() {
@@ -102,8 +104,8 @@ private val shadow = Shadow(Color.Black.copy(.8f), Offset(0f,1.5f),4f)
         }
         if (!short) ClockText()
         if (small) LensButton(Icons.Outlined.LockOpen,"锁定画面") { state.locked = true; state.touch() }
-        if (item.cast != null) LensButton(Icons.Outlined.CastConnected,"断开电脑投屏",true) { model.receiver.cancel() }
-        else if (!portrait) LensButton(Icons.Outlined.Cast,"投屏") { model.go(cn.liuguang.cinema.Screen.Cast) }
+        if (item.cast != null) LensButton(Icons.Outlined.CastConnected,"管理投屏",true) { state.drawer = Drawer.Cast }
+        else if (!portrait || layout.width >= 360.dp) LensButton(Icons.Outlined.Cast,"投屏") { state.drawer = Drawer.Cast }
         if (layout.width > 328.dp) LensButton(Icons.Outlined.PictureInPictureAlt,"画中画") { state.activity.pip() }
         LensButton(Icons.Outlined.MoreHoriz,"更多播放选项") { state.drawer = Drawer.More }
     }
@@ -111,8 +113,8 @@ private val shadow = Shadow(Color.Black.copy(.8f), Offset(0f,1.5f),4f)
         Box(Modifier.align(Alignment.CenterStart)) {
             LensButton(Icons.Outlined.LockOpen,"锁定画面") { state.locked = true; state.touch() }
         }
-        if (!portrait && !item.live) Box(Modifier.align(Alignment.CenterEnd)) {
-            LensButton(if (state.muted) Icons.Outlined.VolumeOff else Icons.Outlined.VolumeUp,
+        if (!portrait && !item.live && !state.engine.rollingWindow) Box(Modifier.align(Alignment.CenterEnd)) {
+            LensButton(if (state.muted) Icons.AutoMirrored.Outlined.VolumeOff else Icons.AutoMirrored.Outlined.VolumeUp,
                 if (state.muted) "恢复声音" else "静音",state.muted) { state.mute() }
         }
         if (!service.buffering && service.failure.isBlank()) Row(Modifier.align(Alignment.Center).absoluteOffset(x = centerX, y = (-9).dp),
@@ -133,7 +135,7 @@ private val shadow = Shadow(Color.Black.copy(.8f), Offset(0f,1.5f),4f)
             verticalAlignment = Alignment.CenterVertically) {
             val label = typography.labelMedium.copy(shadow = shadow,fontFamily = LocalFonts.current.family("time"))
             Text(formatTime(state.preview ?: state.pos),color = Color.White,style = label,maxLines = 1)
-            TimeRail(state,Modifier.weight(1f).padding(horizontal = 10.dp).focusRing())
+            TimeRail(state,Modifier.weight(1f).padding(horizontal = 10.dp))
             Text(formatTime(state.duration),color = Color.White,style = label,maxLines = 1)
         }
         Row(Modifier.fillMaxWidth().glass(glassPill,Optic.Cinema,brightness.cinemaFill)

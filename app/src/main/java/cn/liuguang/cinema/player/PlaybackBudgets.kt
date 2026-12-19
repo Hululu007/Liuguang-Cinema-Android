@@ -16,6 +16,7 @@ private const val MIB = 1024 * 1024
 /** Media3 has already deducted audio, playback speed and time to first byte. Adjust just
  * the remaining video margin. Never interpolate a rendition missing from the playlist. */
 internal class QualityMargin(private val weak: Boolean, private val live: Boolean) {
+    private val pressure = BufferPressure()
     private var mean = 0.0
     private var jitter = 0.0
     private var cooldown = 0L
@@ -26,10 +27,11 @@ internal class QualityMargin(private val weak: Boolean, private val live: Boolea
         cooldown = now + if (weak) 28_000 else 16_000
     }
 
-    fun factor(now: Long, rate: Long, reserveMs: Long): Float {
+    @JvmOverloads fun factor(now: Long, rate: Long, reserveMs: Long, ttfbUs: Long = 0): Float {
         if (rate <= 0) return .6f
         if (mean == 0.0 || now - last > 32_000) {
             mean = rate.toDouble()
+            pressure.reset()
             jitter = 0.0
         } else if (lastRate != rate || now - last >= 1000) {
             val change = (rate - mean) / mean
@@ -41,12 +43,16 @@ internal class QualityMargin(private val weak: Boolean, private val live: Boolea
             last = now
             lastRate = rate
         }
-        val full = if (live) 6000 else if (weak) 20_000 else 14_000
-        val health = (reserveMs.toDouble() / full).coerceIn(0.0, 1.0)
-        val ramp = (mean / rate).coerceIn(.46, 1.0)
-        val stability = (1 - jitter * .55).coerceIn(.68, 1.0)
-        val margin = if (now < cooldown) .70 else .84 + .32 * health
-        return (margin * stability * ramp).coerceIn(.35, 1.16).toFloat()
+        val ramp = (mean/rate).coerceIn(.46,1.0)
+        val stability = (1-jitter*.55).coerceIn(.68,1.0)
+        val latency = if (ttfbUs in 1..30_000_000L) ttfbUs / 1000.0 else 0.0
+        val reserve = reserveMs.coerceAtLeast(0) / (if (live) 400.0 else 1000.0)
+        val safe = pressure.safety(now,reserve,stability,latency,now < cooldown && reserve < 3)
+        // AdaptiveTrackSelection has already applied the plan's bandwidth fraction,
+        // checkpoint allocation, live edge and playback speed. Replace the fraction once.
+        val baseline = if (weak) .57 else .76
+        val factor = safe * stability * ramp / baseline
+        return (if (now < cooldown) minOf(.70,factor) else factor).coerceAtLeast(.35).toFloat()
     }
 }
 
@@ -59,9 +65,23 @@ internal fun BufferPlan.targetBytes(bitsPerSecond: Int, speed: Float, depleted: 
     return (payload + 2L * MIB).coerceIn(bytes.toLong(),ceiling.toLong()).toInt()
 }
 
-/** Only used for VOD. Owned by one ExoPlayer and accessed on its playback thread. */
+/** Some directories expose an unbounded ICY radio as a regular music track.
+ * Wait for playable audio, never a fixed timer. Leave the existing ceiling and
+ * the finite VOD and explicitly live TV policies intact. */
+internal fun BufferPlan.radioReserveUs(speed: Float, rebuffering: Boolean): Long {
+    val ms = when {
+        rebuffering -> if (weak) 9_000 else 6_800
+        weak -> 5_800
+        else -> 4_100
+    }
+    return minOf(min * 1_000L,(ms * 1_000L * speed.coerceIn(.25f,3f)).toLong())
+}
+
+/** Owned by one ExoPlayer and accessed on its playback thread. */
 internal class StreamLoadControl(private val plan: BufferPlan, private val base: LoadControl) : LoadControl {
     private var video: ExoTrackSelection? = null
+    @Volatile var radio = false
+        private set
     private var allocator: Allocator? = null
     private var held = false
     private var bufferedBytes = 0
@@ -83,6 +103,7 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
         base.onPrepared(playerId)
         allocator = base.getAllocator(playerId)
         video = null
+        radio = false
         held = false
         target = plan.bytes
     }
@@ -91,6 +112,11 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
                                   trackSelections: Array<out ExoTrackSelection?>) {
         base.onTracksSelected(parameters, trackGroups, trackSelections)
         video = trackSelections.firstOrNull { it?.trackGroup?.type == C.TRACK_TYPE_VIDEO }
+        radio = video == null && trackSelections.any { selection ->
+            if (selection?.trackGroup?.type != C.TRACK_TYPE_AUDIO) return@any false
+            val metadata = selection.selectedFormat.metadata ?: return@any false
+            (0 until metadata.length()).any { metadata[it] is androidx.media3.extractor.metadata.icy.IcyHeaders }
+        }
         held = false
     }
 
@@ -107,6 +133,7 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
     }
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
+        if (plan.ceiling == plan.bytes) return base.shouldContinueLoading(parameters)
         if (!base.shouldContinueLoading(parameters)) return false
         update(parameters)
         // Leave room for segment granularity. Never wait for a byte drop if little playable
@@ -122,7 +149,10 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
 
     override fun shouldStartPlayback(parameters: LoadControl.Parameters): Boolean {
         update(parameters)
-        if (base.shouldStartPlayback(parameters)) return true
+        val ready = base.shouldStartPlayback(parameters)
+        if (radio && bufferedBytes < target && !held)
+            return ready && parameters.bufferedDurationUs >= plan.radioReserveUs(parameters.playbackSpeed,parameters.rebuffering)
+        if (ready || plan.ceiling == plan.bytes) return ready
         // If the soft limit has stopped loading, waiting for a duration larger than the
         // bytes can hold would deadlock startup. A rebuffer may have raised that limit.
         return (held || bufferedBytes >= target) &&

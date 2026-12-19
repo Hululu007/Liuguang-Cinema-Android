@@ -28,8 +28,11 @@ class PlayerDeviceTest {
     private fun report(message: String) {
         runner.sendStatus(0,Bundle().apply { putString("stream","\nQA $message\n") })
     }
-    private fun uri(file: String, mode: String = "normal") =
-        "http://10.0.2.2:41791/$mode/${UUID.randomUUID().toString().take(8)}/$file"
+    private fun uri(file: String, mode: String = "normal"): String {
+        val physical = InstrumentationRegistry.getArguments().getString("physicalQa") == "1"
+        val host = if (physical) "127.0.0.1" else "10.0.2.2"
+        return "http://$host:41791/$mode/${UUID.randomUUID().toString().take(8)}/$file"
+    }
     private fun movie(file: String, mode: String = "normal", site: String = "ephemeral:test") =
         Playback(singleFilm(file,uri(file,mode),site),audio = file.endsWith(".mp3"))
     private suspend fun await(label: String, timeout: Long = 18000, predicate: () -> Boolean) {
@@ -45,6 +48,7 @@ class PlayerDeviceTest {
     private suspend fun start(item: Playback) {
         activity.model.play(item)
         await("open ${item.title}") { PlaybackService.instance.value?.current?.episode?.url == item.episode.url }
+        if (InstrumentationRegistry.getArguments().getString("physicalQa") == "1") service.player.volume = 0f
     }
     private suspend fun rendered(label: String, offset: Long = 850L, timeout: Long = 18000) {
         await(label,timeout) {
@@ -66,8 +70,7 @@ class PlayerDeviceTest {
         val before = settings.keys.associateWith { store.string(it) }
         settings.forEach { (k,v) -> store.put(k,v) }
         try {
-            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                scenario.onActivity { activity = it }
+            fun exercise() {
                 runBlocking(Dispatchers.Main) {
                     await("ready") { activity.model.ready }
                     try { block() } finally {
@@ -83,9 +86,67 @@ class PlayerDeviceTest {
                     }
                 }
             }
+            if (InstrumentationRegistry.getArguments().getString("physicalQa") == "1") {
+                check(context.packageName == "cn.liuguang.cinema.qa.debug")
+                report("foreground-request")
+                context.startActivity(android.content.Intent(context,MainActivity::class.java)
+                    .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+                val monitor = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+                runBlocking(Dispatchers.Main) {
+                    await("resumed guest",25_000) {
+                        val host = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+                            .filterIsInstance<MainActivity>().firstOrNull { it.hasWindowFocus() && it.model.ready }
+                        if (host != null) activity = host
+                        host != null
+                    }
+                }
+                report("foreground-ready")
+                exercise()
+            } else ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                scenario.onActivity { activity = it }
+                exercise()
+            }
         } finally {
             before.forEach { (k,v) -> store.put(k,v) }
             runBlocking { store.flush() }
+        }
+    }
+
+    @Test fun castInPlayer() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("hfr") == "1")
+        check(context.packageName == "cn.liuguang.cinema.qa.debug")
+        runPlayer {
+            val uri = "http://127.0.0.1:41793/normal/casttest/v720.m3u8"
+            start(Playback(singleFilm("投屏测试",uri,"ephemeral:test")))
+            val engine = requireNotNull(service.exo)
+            engine.volume = 0f
+            rendered("cast",150L)
+            val start = engine.currentPosition
+            suspend fun press(label: String) = withContext(Dispatchers.IO) {
+                val ui = runner.uiAutomation
+                fun click(node: android.view.accessibility.AccessibilityNodeInfo): Boolean {
+                    if (node.packageName != context.packageName) return false
+                    if (node.contentDescription?.toString() == label && node.isVisibleToUser) {
+                        var parent: android.view.accessibility.AccessibilityNodeInfo? = node
+                        while (parent != null && parent.packageName == context.packageName) {
+                            if (parent.isClickable) return parent.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                            parent = parent.parent
+                        }
+                    }
+                    return (0 until node.childCount).any { node.getChild(it)?.let(::click) == true }
+                }
+                await("open $label",3500) { ui.rootInActiveWindow?.let(::click) == true }
+            }
+            press("投屏")
+            delay(1050)
+            check(activity.model.screen == Screen.Player)
+            check(engine === service.exo && engine.currentPosition - start > 550)
+            val at = engine.currentPosition
+            press("关闭面板")
+            delay(680)
+            check(activity.model.screen == Screen.Player)
+            check(engine === service.exo && engine.currentPosition - at > 300)
+            report("cast overlay samePlayer=true before=$start open=$at closed=${engine.currentPosition}")
         }
     }
 
@@ -287,6 +348,70 @@ class PlayerDeviceTest {
         }
     }
 
+    @Test fun oneTimeManifestRedirectPreservesTheRelativeSegmentBase() = runPlayer {
+        oneTimeRedirect(false)
+    }
+
+    @Test fun playlistUnderMp4DoesNotEnterTheProgressiveCache() = runPlayer {
+        store.put("private","false")
+        store.put("preload","true")
+        val before = withContext(Dispatchers.IO) { WarmCache.bytes(context) }
+        oneTimeRedirect(true)
+        assertEquals(before,withContext(Dispatchers.IO) { WarmCache.bytes(context) })
+    }
+
+    private suspend fun oneTimeRedirect(preload: Boolean) {
+        val hits = java.util.concurrent.atomic.AtomicInteger()
+        val gate = java.net.ServerSocket(0,2,java.net.InetAddress.getByName("127.0.0.1"))
+        val target = uri("master.m3u8")
+        val serving = kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+            while (!gate.isClosed) {
+                val conn = try { gate.accept() } catch (_: java.io.IOException) { break }
+                conn.use {
+                    it.soTimeout = 2500
+                    val input = it.getInputStream().bufferedReader()
+                    while (!input.readLine().isNullOrEmpty()) { }
+                    val status = if (hits.incrementAndGet() == 1) "302 Found\r\nLocation: $target" else "410 Gone"
+                    it.getOutputStream().write("HTTP/1.1 $status\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                }
+            }
+        }
+        try {
+            val file = if (preload) "once.mp4" else "once?id=1"
+            val link = "http://127.0.0.1:${gate.localPort}/$file"
+            val item = Playback(singleFilm("单次链接",link,if (preload) "sample" else "ephemeral:test"))
+            assertEquals(preload,WarmCache.eligible(item))
+            start(item)
+            rendered("HLS untyped redirect",1300)
+            assertEquals(androidx.media3.common.MimeTypes.APPLICATION_M3U8,service.current?.manifest?.mime)
+            assertTrue(service.quality.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.length >= 3 })
+            assertEquals(1,hits.get())
+        } finally {
+            gate.close()
+            serving.cancelAndJoin()
+        }
+    }
+
+    @Test fun unmarkedLiveWindowAndVodResume() = runPlayer {
+        // A third-party catalog can supply a live HLS feed in a VOD episode.
+        // Relative position zero expires first. No inferred live state can
+        // leak into the next selection, including an actual VOD resume.
+        val channel = movie("long.m3u8","window")
+        assertFalse(channel.live)
+        start(channel)
+        rendered("Unmarked live HLS",5_000)
+        assertTrue(service.rollingWindow && player.isCurrentMediaItemLive && player.isCurrentMediaItemDynamic)
+        delay(4400)
+        assertTrue(player.isPlaying && service.failure.isEmpty())
+        start(movie("long.m3u8").copy(start=38_000))
+        rendered("VOD seek after live",37_500)
+        assertFalse(service.rollingWindow || player.isCurrentMediaItemDynamic)
+        assertTrue(player.currentPosition in 37_500..45_000)
+        start(movie("long.m3u8","window").copy(start=1_000))
+        rendered("Ignore obsolete live progress",5_000)
+        assertTrue(player.isCurrentMediaItemLive && player.isCurrentMediaItemDynamic)
+    }
+
     @Test fun manifestsAndAudio() = runPlayer {
         start(movie("master.m3u8"))
         rendered("EXO HLS")
@@ -423,6 +548,116 @@ class PlayerDeviceTest {
         assertTrue(service.failure.isEmpty() && player.isPlaying)
     }
 
+    /** Physical device only, using the isolated guest package and an explicit
+     * ADB reverse for the generated fixture. No account media or device volume changes. */
+    @Test fun highFrameRate() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("hfr") == "1")
+        check(BuildConfig.DEBUG && context.packageName == "cn.liuguang.cinema.qa.debug")
+        val mode = args.getString("network","burst")
+        check(mode in setOf("normal","burst","scarce"))
+        val adaptive = args.getString("abr") == "1"
+        val source = if (adaptive) "hfr" else "v1440"
+        val session = UUID.randomUUID().toString().take(8)
+        val uri = "http://127.0.0.1:41793/$mode/$session/$source.m3u8"
+        val capabilities = android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos
+            .filter { !it.isEncoder && it.supportedTypes.contains("video/avc") }
+            .mapNotNull { codec ->
+                runCatching {
+                    val caps = requireNotNull(codec.getCapabilitiesForType("video/avc").videoCapabilities)
+                    val rates = caps.getAchievableFrameRatesFor(2560,1440)
+                    val coverage = if (android.os.Build.VERSION.SDK_INT >= 29) {
+                        val point = android.media.MediaCodecInfo.VideoCapabilities.PerformancePoint(2560,1440,120)
+                        caps.supportedPerformancePoints?.any { it.covers(point) }
+                    } else null
+                    "${codec.name} supports=${caps.areSizeAndRateSupported(2560,1440,120.0)} measured=${rates?.upper?.toInt() ?: -1} hfrPoint=$coverage"
+                }.getOrNull()
+            }
+        capabilities.forEach { report("hfr decoder $it") }
+        runPlayer {
+            store.put("weak","true")
+            store.put("routes","auto")
+            store.put("buffer","2")
+            store.put("adaptive",adaptive.toString())
+            val start = SystemClock.elapsedRealtime()
+            val title = Playback(singleFilm("流光高帧率测试",uri,"ephemeral:test"))
+            activity.model.play(title)
+            await("player service",20_000) { PlaybackService.instance.value?.exo != null }
+            val exo = requireNotNull(service.exo)
+            exo.volume = 0f
+            var underruns = 0
+            val observer = object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                override fun onAudioUnderrun(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                                             bufferSize: Int, bufferSizeMs: Long, elapsedSinceLastFeedMs: Long) {
+                    underruns++
+                }
+            }
+            exo.addAnalyticsListener(observer)
+            try {
+                rendered("hfr mode=$mode adaptive=$adaptive",200L,35_000)
+                val ready = SystemClock.elapsedRealtime()
+                val constraints = exo.trackSelectionParameters
+                report("hfr started=${ready-start}ms panel=${activity.window.decorView.display.refreshRate}")
+                report("hfr viewport=${constraints.viewportWidth}x${constraints.viewportHeight} max=${constraints.maxVideoWidth}x${constraints.maxVideoHeight} fps=${constraints.maxVideoFrameRate} bitrate=${constraints.maxVideoBitrate}")
+                for (group in exo.currentTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }) {
+                    val labels = (0 until group.length).map { i ->
+                        val fmt = group.getTrackFormat(i)
+                        val support = androidx.media3.exoplayer.video.MediaCodecVideoRenderer.supportsFormat(
+                            context,androidx.media3.exoplayer.mediacodec.MediaCodecSelector.DEFAULT,fmt)
+                        "${fmt.height}:${group.getTrackSupport(i)}:${group.isTrackSelected(i)}:${support.toString(16)}"
+                    }
+                    report("hfr group adaptive=${group.isAdaptiveSupported} entries=$labels")
+                }
+                val heights = mutableListOf<Int>()
+                var lastLog = -5000L
+                var minReserve = Long.MAX_VALUE
+                var samples = 0
+                var high = 0
+                while (SystemClock.elapsedRealtime()-ready < 82_000L && exo.currentPosition < 46_500L &&
+                       exo.playbackState != Player.STATE_ENDED && service.failure.isEmpty()) {
+                    val video = exo.videoDecoderCounters
+                    val format = exo.videoFormat
+                    val height = format?.height ?: 0
+                    if (height > 0 && heights.lastOrNull() != height) heights.add(height)
+                    if (exo.isPlaying) {
+                        samples++
+                        if (height == 1440 && activity.window.decorView.display.refreshRate >= 115f) high++
+                        if (exo.currentPosition in 4500..41_000) minReserve = minOf(minReserve,exo.totalBufferedDuration)
+                    }
+                    if (exo.currentPosition - lastLog >= 5000) {
+                        lastLog = exo.currentPosition
+                        report("hfr pos=$lastLog h=$height fps=${format?.frameRate} hz=${activity.window.decorView.display.refreshRate} vote=${activity.window.attributes.preferredRefreshRate} modeId=${activity.window.attributes.preferredDisplayModeId} buffer=${exo.totalBufferedDuration} bps=${service.estimate} rendered=${video?.renderedOutputBufferCount} drop=${video?.droppedBufferCount} skip=${video?.skippedOutputBufferCount}")
+                    }
+                    delay(180)
+                }
+                val elapsed = SystemClock.elapsedRealtime() - ready
+                val counters = exo.videoDecoderCounters
+                val frames = counters?.renderedOutputBufferCount ?: 0
+                val audio = exo.audioDecoderCounters?.renderedOutputBufferCount ?: 0
+                report("hfr summary mode=$mode auto=$adaptive levels=$heights pos=${exo.currentPosition} elapsed=$elapsed reserve=$minReserve high=$high/$samples")
+                report("hfr rendered=$frames drop=${counters?.droppedBufferCount} skip=${counters?.skippedOutputBufferCount} audio=$audio stalls=${service.stalls} underruns=$underruns")
+                assertTrue("Decoder failed",service.failure.isEmpty())
+                assertTrue("Both clocks must advance",audio > 500 && frames > 500 && exo.currentPosition >= 45_000L)
+                if (!adaptive) {
+                    assertEquals(listOf(1440),heights)
+                    assertTrue("Output below 95% of 120 fps",frames >= exo.currentPosition * 114L/1000)
+                } else {
+                    assertTrue("Never recovered to HD",heights.any { it >= 720 })
+                    if (mode == "scarce") {
+                        val down = heights.zipWithNext().indexOfFirst { (a,b) -> b < a }
+                        assertTrue("No downshift under bandwidth pressure",down >= 0)
+                        assertTrue("Did not recover after bandwidth pressure",
+                            heights.drop(down+2).any { it > heights[down+1] })
+                    }
+                }
+                assertEquals("Audio buffer ran dry",0,underruns)
+                assertEquals("Playback stalled",0,service.stalls)
+            } finally {
+                exo.removeAnalyticsListener(observer)
+            }
+        }
+    }
+
     @Test fun adaptiveWeakNetwork() = runPlayer {
         store.put("weak","true")
         val args = InstrumentationRegistry.getArguments()
@@ -459,11 +694,14 @@ class PlayerDeviceTest {
             }
             delay(250)
         }
-        report("ABR summary $variants position=${player.currentPosition} stalls=${service.stalls} error=${service.failure}")
+        report("ABR summary $variants position=${player.currentPosition} stalls=${service.stalls} audio=${service.exo?.audioDecoderCounters?.renderedOutputBufferCount} error=${service.failure}")
         assertTrue(service.failure.isEmpty())
         assertTrue("Insufficient playback",player.currentPosition>53000)
         assertTrue("Insufficient rendered frames across decoders", completed + rendered > 1200)
-        if (mode == "shape") assertTrue("No rendition transition", variants.distinct().size>=2)
+        if (mode == "shape") {
+            assertTrue("No rendition transition", variants.distinct().size>=2)
+            assertEquals("The shaped link can carry the baseline continuously",0,service.stalls)
+        }
     }
 
     @Test fun offlinePlayback() = runPlayer {

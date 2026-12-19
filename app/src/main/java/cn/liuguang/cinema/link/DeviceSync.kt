@@ -15,6 +15,8 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
     override val scopes = scope(store)
     override val changes = store.syncChanges
     private var newSites = false
+    private var deliveredCursor: String? = null
+    private var deliveredMask = 0
     override fun negotiated(mask: Int) {
         status.value = when {
             scopes == 0 -> "选择要同步的类别"
@@ -23,6 +25,13 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
         }
     }
     override fun delivered() {
+        synchronized(store) {
+            verify(deliveredMask)
+            deliveredCursor?.let { next ->
+                if (store.string("link.sendCursor") != next) store.put("link.sendCursor", next.ifEmpty { null })
+            }
+            deliveredCursor = null
+        }
         if (newSites) {
             newSites = false
             catalog.generation.value++
@@ -34,6 +43,8 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
             scope(store) and mask != mask) throw CancellationException("同步范围已更改")
     }
     override suspend fun accept(request: JSONObject, scopes: Int): JSONObject {
+        deliveredCursor = null
+        deliveredMask = scopes
         verify(scopes)
         status.value = "正在核对两台设备的记录…"
         try {
@@ -48,22 +59,32 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
             val seen = store.json("link.seen")
             val known = catalog.entries.value.map { it.origin }.toSet()
             val missing = remote.values.filter { it.scope == REPOS && it.id !in known && !seen.has(it.identity) }
-            val imports = missing.take(3).mapNotNull { readSharedRepository(it) }
+            val selected = rotateRows(missing,store.string("link.importCursor"),3)
+            // Save the attempted cursor before I/O: failed roots and catalog-triggered
+            // reconnects must not keep the same first three subscriptions forever.
+            if (selected.isNotEmpty()) store.put("link.importCursor",selected.last().identity)
+            val imports = coroutineScope {
+                selected.map { async { readSharedRepository(it) } }.awaitAll().filterNotNull()
+            }
             verify(scopes)
             currentCoroutineContext().ensureActive()
             val added = if (imports.isEmpty()) 0 else catalog.appendLinked(imports)
-            newSites = added > 0
+            newSites = newSites || added > 0
             val candidateSites = catalog.sites().map { it.hash }.toSet()
             val repos = catalog.entries.value
             val result = synchronized(store) {
                 verify(scopes)
-                merge(scopes, remote, seen, candidateSites, repos, added, missing.size - added)
+                merge(scopes, remote, seen, candidateSites, repos, added, missing.size - added,
+                    sendRows = !request.optBoolean("skipReplyRows"))
             }
             store.flush()
             verify(scopes)
             val time = SimpleDateFormat("HH:mm:ss", Locale.ROOT).format(Date())
             val pending = result.getInt("deferred")
-            status.value = "$time · 本机更新 ${result.getInt("applied")} 条" + if (pending > 0) " · $pending 条等待仓库或网络恢复" else ""
+            status.value = "$time · 本机更新 ${result.getInt("applied")} 条" +
+                (if (pending > 0) " · $pending 条等待仓库、网络或容量恢复" else "") +
+                (if (result.getInt("remaining") > 0) " · ${result.getInt("remaining")} 条待后续分批核对" else "") +
+                (if (result.getInt("excluded") > 0) " · ${result.getInt("excluded")} 条不符合安全同步范围" else "")
             return result
         } catch (e: CancellationException) { throw e }
         catch (e: Exception) {
@@ -73,9 +94,10 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
     }
 
     private fun merge(mask: Int, remote: Map<String,SyncRow>, seen: JSONObject, sites: Set<String>,
-                      repos: List<Repository>, added: Int, skipped: Int): JSONObject {
+                      repos: List<Repository>, added: Int, skipped: Int, sendRows: Boolean): JSONObject {
         val now = System.currentTimeMillis()
-        val out = JSONArray()
+        val candidates = mutableListOf<SyncRow>()
+        var excluded = 0
         var pending = skipped
         var applied = added
         var prefs = false
@@ -86,12 +108,13 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
             remember = true
         }
         fun send(row: SyncRow) {
+            if (!sendRows) return
             if (row.valid(mask,now)) {
                 if (row.scope != PREFERENCES) mark(row)
-                if (row.at > (remote[row.key]?.at ?: 0)) out.put(row.json())
-            }
+                if (row.at > (remote[row.key]?.at ?: 0)) candidates += row
+            } else if (row.at > 0) excluded++
         }
-        if (mask and REPOS != 0) repos.filter { SyncRow.publicRepository(it.origin) }.take(32).forEach {
+        if (mask and REPOS != 0) repos.filter { SyncRow.publicRepository(it.origin) }.forEach {
             send(SyncRow(REPOS,it.origin,1,title = it.name))
         }
         if (mask and PREFERENCES != 0) {
@@ -143,7 +166,7 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
                 }
                 store.stage(name,JSONArray(if (kind == HISTORY) list.take(300) else list).toString())
             }
-            list.filter { it.text("site") in sites }.take(200).forEach { item ->
+            if (sendRows) list.filter { it.text("site") in sites }.forEach { item ->
                 val p = Resume.read(progress.optJSONObject(item.text("identity")))
                 send(SyncRow(kind,item.text("vod_id"),item.optLong("updated",1),item.text("site"),item.text("vod_name"),
                     p.line,p.episode,p.position,p.duration))
@@ -154,7 +177,11 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
                 .take(seen.length() - 1400).forEach { seen.remove(it) }
             store.stage("link.seen",seen.toString())
         }
-        return JSONObject().put("rows",out).put("applied",applied).put("deferred",pending)
+        val cursor = store.string("link.sendCursor").takeIf { it.startsWith("$mask:") }?.substringAfter(':').orEmpty()
+        val batch = batchRows(candidates,cursor)
+        if (sendRows) deliveredCursor = if (batch.remaining == 0) "" else "$mask:${batch.nextCursor}"
+        return JSONObject().put("rows",JSONArray(batch.rows.map { it.json() })).put("applied",applied).put("deferred",pending)
+            .put("paged",true).put("remaining",batch.remaining).put("excluded",excluded)
     }
 
     companion object {

@@ -1,0 +1,81 @@
+package cn.liuguang.cinema.data
+
+import cn.liuguang.cinema.catalog.needsWindow
+import cn.liuguang.cinema.catalog.settingsDirectory
+import cn.liuguang.cinema.player.MagnetStream
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withTimeoutOrNull
+
+private const val MAX_AUTO_LINES = 3
+
+/** The site explicitly returned an empty address. Never use an HTTP, permission,
+ * authorization or decoder failure as a signal that an address was missing. */
+internal class EmptyPlaybackAddress : UserProblem("站点没有返回可播放地址，请切换线路")
+
+internal fun Playback.sameEpisodeRoutes(site: Site): Sequence<Playback> = sequence {
+    if (site.hash != film.site || !site.changeable || site.fromPeer || site.bili || site.settingsDirectory ||
+        cacheId.isNotEmpty() || live || audio || cast != null || queue != null ||
+        site.needsWindow("player",currentLine.name) || currentLine.uniqueEpisode(episodeKey(episode.name)) != index) return@sequence
+    val tried = hashSetOf(currentLine.name to currentLine.episodes[index].url)
+    for ((i,row) in film.lines.withIndex()) {
+        if (i == line || i in unavailableLines || site.needsWindow("player",row.name)) continue
+        val part = matchEpisode(film,row.name,episode.name,onlyLine=i)?.second ?: continue
+        val value = row.episodes[part].url
+        if (value.isBlank() || CloudShare.parse(value) != null || MagnetStream.isMagnet(value) ||
+            !tried.add(row.name to value)) continue
+        if (value.web() || EpisodeAddress.needsLookup(site,value)) {
+            yield(selectEpisode(i,part,start).copy(headers=site.headers))
+        }
+    }
+}
+
+/** Live alternatives are URLs on the same channel. VOD alternatives must
+ * come from the original authorized site and pass the same part checks. */
+internal fun Playback.nextRecovery(site: Site?, attempted: Set<Int>, position: Long): Playback? {
+    val excluded = unavailableLines + attempted + line
+    if (live) {
+        if (film.site != "live") return null
+        for ((i, row) in film.lines.withIndex()) {
+            if (i in excluded) continue
+            val part = row.episodes.singleOrNull() ?: continue
+            if (part.name == episode.name && part.url != episode.url && part.url.web() &&
+                (!publicOnly || Net.isPublicEndpoint(part.url))) {
+                return selectEpisode(i,0).copy(headers=playbackScopedHeaders(episode.url,part.url,headers))
+            }
+        }
+        return null
+    }
+    if (site == null || excluded.size >= MAX_AUTO_LINES) return null
+    return copy(start=position,unavailableLines=excluded).sameEpisodeRoutes(site)
+        .firstOrNull()?.copy(unavailableLines=excluded)
+}
+
+/** Only a foreground selection can request an authorization window. Automatic
+ * probes share a small time budget and cannot publish partial quality headers. */
+internal suspend fun resolveSameEpisode(
+    initial: Playback, site: Site?, automatic: Boolean,
+    checkSession: () -> Unit, timeoutMs: Long = 4800,
+    resolve: suspend (Playback) -> Playback
+): Playback {
+    val failure = try { return resolve(initial) } catch (e: EmptyPlaybackAddress) { e }
+    if (!automatic || site == null) throw failure
+    val alternate = withTimeoutOrNull(timeoutMs) {
+        val failed = (initial.unavailableLines + initial.line).toMutableSet()
+        for (next in initial.sameEpisodeRoutes(site).take((MAX_AUTO_LINES - failed.size).coerceAtLeast(0))) {
+            currentCoroutineContext().ensureActive()
+            checkSession()
+            val resolved = try { resolve(next) }
+                catch (_: EmptyPlaybackAddress) { failed += next.line; continue }
+                catch (_: SitePlaybackInteractionException) { break }
+            currentCoroutineContext().ensureActive()
+            checkSession()
+            val uri = resolved.episode.url
+            if (uri.web() && CloudShare.parse(uri) == null) return@withTimeoutOrNull resolved.copy(unavailableLines=failed.toSet())
+        }
+        null
+    }
+    currentCoroutineContext().ensureActive()
+    checkSession()
+    return alternate ?: throw failure
+}

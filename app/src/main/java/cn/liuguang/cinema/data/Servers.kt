@@ -56,8 +56,10 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
     /** Same account if ids match, or provider identity matches (userId/url/login), including legacy rows. */
     fun sameIdentityAs(other: Account): Boolean {
         if (this === other) return true
-        if (id.isNotBlank() && other.id.isNotBlank() && id == other.id) return true
         if (type != other.type) return false
+        if (!type.server && userId.isNotBlank() && other.userId.isNotBlank() &&
+            !userId.trim().equals(other.userId.trim(),true)) return false
+        if (id.isNotBlank() && id == other.id) return true
         return when (type) {
             Provider.DAV -> normalizedUrl() == other.normalizedUrl() &&
                 login.trim().equals(other.login.trim(), true)
@@ -76,7 +78,8 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
                 else {
                     val sameSecret = secret.isNotBlank() && secret == other.secret
                     val sameRefresh = refreshToken.isNotBlank() && refreshToken == other.refreshToken
-                    sameSecret || sameRefresh || usesDefaultName() && other.usesDefaultName()
+                    // A provider's default label is shared by every user.
+                    sameSecret || sameRefresh
                 }
             }
         }
@@ -95,6 +98,19 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
             name = incoming.name.trim().ifBlank { existing.name }
         )
 
+        /** Legacy records can contain blank or colliding ids. Keep the first id
+         * to preserve its history. A different owner must never inherit that id. */
+        private fun withDistinctId(rows: List<Account>, incoming: Account): Account {
+            if (incoming.id.isNotBlank() && rows.none { it.id == incoming.id }) return incoming
+            var attempt = 0
+            var candidate: String
+            do {
+                val name = "account|${incoming.type}|${incoming.id}|${incoming.canonicalIdentity()}|${attempt++}"
+                candidate = UUID.nameUUIDFromBytes(name.toByteArray()).toString()
+            } while (rows.any { it.id == candidate })
+            return incoming.copy(id = candidate)
+        }
+
         /** Inserts or updates [incoming] while preserving the existing account id and associated history. */
         fun upsert(list: List<Account>, incoming: Account): List<Account> {
             val out = ArrayList<Account>(list.size + 1)
@@ -110,7 +126,7 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
                     out.add(row)
                 }
             }
-            if (merged == null) out.add(0, incoming)
+            if (merged == null) out.add(0,withDistinctId(out,incoming))
             return out
         }
 
@@ -120,7 +136,7 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
             for (row in rows) {
                 val index = out.indexOfFirst { it.sameIdentityAs(row) }
                 if (index < 0) {
-                    out.add(row)
+                    out.add(withDistinctId(out,row))
                 } else {
                     val kept = out[index]
                     out[index] = kept.copy(
@@ -137,7 +153,13 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
 
         fun read(store: Vault): List<Account> = dedupe(store.array("accounts").objects().mapNotNull { row ->
             val type = Provider.entries.firstOrNull { it.name == row.text("type") } ?: return@mapNotNull null
-            Account(type,row.text("name"),row.text("url"),row.text("login"),row.text("secret"),row.text("userId"),row.text("id"),
+            val secret = row.text("secret")
+            val stored = row.text("userId")
+            // Migrate only legacy derived ids. Never replace a provider-assigned owner id.
+            val owner = if (type in setOf(Provider.QUARK,Provider.UC) &&
+                (stored.isEmpty() || stored.matches(Regex("[0-9a-f]{16}"))))
+                driveOwner(secret).ifEmpty { stored } else stored
+            Account(type,row.text("name"),row.text("url"),row.text("login"),secret,owner,row.text("id"),
                 if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0))
         })
         fun save(store: Vault, accounts: List<Account>) = store.put("accounts", JSONArray(accounts.map { it.json() }))
@@ -159,6 +181,16 @@ fun urlParams(url: String, vararg params: Pair<String, Any?>): String {
 
 internal data class DriveIdentity(val userId: String, val name: String)
 
+// The web login's mobilekps and session tokens rotate. Use the same long-lived
+// owner field as the desktop client, hashed locally and never exported.
+internal fun driveOwner(cookie: String): String {
+    val uid = cookie.splitToSequence(';').map(String::trim).filter { it.startsWith("__uid=") }
+        .map { it.substringAfter('=').trim() }.distinct().singleOrNull()
+        ?.takeIf { it.length in 1..512 && it !in setOf("0","-1","null","undefined","deleted") &&
+            it.all { c -> c.code in 33..126 } } ?: return ""
+    return "uid:" + uid.sha256()
+}
+
 /** Extracts a stable Quark/UC identity from account/info data. */
 internal fun accountInfoIdentity(raw: JSONObject, fallbackSecret: String): DriveIdentity {
     val data = raw.optJSONObject("data") ?: raw.optJSONObject("result") ?: raw
@@ -167,7 +199,7 @@ internal fun accountInfoIdentity(raw: JSONObject, fallbackSecret: String): Drive
     val nickname = data.text("nickname").ifBlank { data.text("nick_name") }.ifBlank { data.text("nickName") }
     val stable = listOf("mobilekps","mobile","email","phone")
         .firstNotNullOfOrNull { key -> data.text(key).takeIf { it.isNotBlank() } }
-    val userId = direct.ifBlank {
+    val userId = direct.ifBlank { driveOwner(fallbackSecret) }.ifBlank {
         val seed = stable ?: fallbackSecret
         if (seed.isNotBlank()) seed.sha256().take(16) else ""
     }
@@ -231,18 +263,38 @@ internal object CloudSettings {
 
 /** Keeps the cloud account list as the single local encrypted credential store. */
 internal object CloudCredentials {
-    fun secret(store: Vault, type: Provider): String =
-        Account.read(store).firstOrNull { it.type == type && it.secret.isNotBlank() }?.secret.orEmpty()
-    fun saved(store: Vault, type: Provider): Boolean = secret(store, type).isNotBlank()
-    fun replace(store: Vault, account: Account) {
-        Account.save(store, Account.upsert(Account.read(store), account))
+    private const val DEFAULTS = "account.defaults"
+
+    fun preferred(store: Vault, type: Provider, all: List<Account> = Account.read(store)): Account? {
+        val active = store.json(DEFAULTS).optString(type.name)
+        return all.firstOrNull { it.type == type && it.id == active } ?: all.firstOrNull { it.type == type }
     }
-    fun remove(store: Vault, type: Provider): Boolean {
+    fun select(store: Vault, account: Account) = synchronized(store) {
+        if (account.type.server || Account.read(store).none { it.id == account.id && it.type == account.type }) return@synchronized
+        val defaults = store.json(DEFAULTS)
+        if (defaults.optString(account.type.name) != account.id) {
+            defaults.put(account.type.name,account.id)
+            store.put(DEFAULTS,defaults)
+        }
+    }
+    fun secret(store: Vault, type: Provider): String = preferred(store,type)?.secret.orEmpty()
+    fun saved(store: Vault, type: Provider): Boolean = preferred(store,type)?.let {
+        it.secret.isNotBlank() || it.refreshToken.isNotBlank()
+    } == true
+    fun replace(store: Vault, account: Account): Account = synchronized(store) {
+        val merged = Account.upsert(Account.read(store),account)
+        val updated = merged.first { it.sameIdentityAs(account) }
+        Account.save(store,merged)
+        select(store,updated)
+        updated
+    }
+    fun remove(store: Vault, type: Provider): Boolean = synchronized(store) {
         val all = Account.read(store)
         val next = all.filterNot { it.type == type }
-        if (next.size == all.size) return false
+        if (next.size == all.size) return@synchronized false
         Account.save(store, next)
-        return true
+        store.update(DEFAULTS) { it.remove(type.name) }
+        true
     }
 }
 
@@ -251,7 +303,7 @@ object Servers {
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) quark-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
     private const val UC_PC_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) uc-cloud-drive/2.5.20 Chrome/100.0.4896.160 Electron/18.3.5.4-b478491100 Safari/537.36 Channel/pckk_other_ch"
-    private const val BAIDU_DLINK_UA = "pan.baidu.com"
+    internal const val BAIDU_DLINK_UA = "pan.baidu.com"
     private const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36"
 
@@ -301,12 +353,14 @@ object Servers {
             throw UserProblem("网盘拒绝了这次请求，请检查登录状态和账户权限")
         return this
     }
-    suspend fun verify(input: Account): Account {
+    suspend fun verify(input: Account, store: Vault? = null): Account {
         if (input.type.server && !input.url.web()) throw UserProblem("请填写完整的服务器地址")
         if (input.type.server && input.url.toHttpUrl().let { it.query != null || it.fragment != null })
             throw UserProblem("服务器地址不能包含请求参数")
         if (input.secret.any(Char::isISOControl)) throw UserProblem("凭据格式异常")
-        val a = input.copy(url = input.url.trimEnd('/'))
+        // An account chosen from the shared vault may have outlasted the
+        // original access token. A newly scanned account is verified before save.
+        val a = AliSession.active(input,store).copy(url = input.url.trimEnd('/'))
         return when (a.type) {
             Provider.DAV -> { folder(a); a }
             Provider.JELLY,Provider.EMBY -> {
@@ -339,7 +393,7 @@ object Servers {
                 val info = optional { json(a.type.web + "account/info", headers(a)) }
                 val identity = accountInfoIdentity(info ?: JSONObject(), a.secret)
                 val updated = a.copy(
-                    userId = identity.userId.ifBlank { a.userId },
+                    userId = if (a.userId.isNotBlank() && info == null) a.userId else identity.userId.ifBlank { a.userId },
                     name = if (a.name.isBlank() || a.name == a.type.label) identity.name.ifBlank { a.name } else a.name)
                 folder(updated)
                 updated

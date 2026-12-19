@@ -1,6 +1,8 @@
 package cn.liuguang.cinema.catalog;
 
 import android.app.Application;
+import android.app.Activity;
+import android.os.Bundle;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
@@ -33,6 +35,46 @@ final class DirectoryContext extends Application {
         attachBaseContext(base);
     }
     @Override public Context getApplicationContext() { return this; }
+    // Some catalog adapters resolve their delegate via context.getClassLoader()
+    // instead of their own Class. Never use another repository's loader.
+    private volatile ClassLoader archiveLoader;
+    void setArchiveLoader(ClassLoader value) { archiveLoader = value; }
+    @Override public ClassLoader getClassLoader() {
+        ClassLoader loader = archiveLoader;
+        return loader == null ? super.getClassLoader() : loader;
+    }
+
+    // This Application is a per-archive facade, so Android will not dispatch
+    // lifecycle events to it. Forward only the actual window owned by this runtime.
+    private final java.util.concurrent.CopyOnWriteArrayList<ActivityLifecycleCallbacks> observers =
+        new java.util.concurrent.CopyOnWriteArrayList<>();
+    private volatile Activity currentWindow;
+    @Override public void registerActivityLifecycleCallbacks(ActivityLifecycleCallbacks observer) {
+        if (!isolated && observer != null) observers.addIfAbsent(observer);
+    }
+    @Override public void unregisterActivityLifecycleCallbacks(ActivityLifecycleCallbacks observer) {
+        observers.remove(observer);
+    }
+    private void dispatch(Activity activity, java.util.function.Consumer<ActivityLifecycleCallbacks> call) {
+        if (activity != currentWindow) return;
+        for (ActivityLifecycleCallbacks observer : observers) {
+            try { call.accept(observer); }
+            catch (RuntimeException | LinkageError ignored) { /* A component cannot abort host cleanup. */ }
+        }
+    }
+    void attachWindow(Activity activity, Bundle state) {
+        if (isolated) return;
+        currentWindow = activity;
+        dispatch(activity, callback -> callback.onActivityCreated(activity, state));
+    }
+    void windowStarted(Activity activity) { dispatch(activity, callback -> callback.onActivityStarted(activity)); }
+    void windowResumed(Activity activity) { dispatch(activity, callback -> callback.onActivityResumed(activity)); }
+    void windowPaused(Activity activity) { dispatch(activity, callback -> callback.onActivityPaused(activity)); }
+    void windowStopped(Activity activity) { dispatch(activity, callback -> callback.onActivityStopped(activity)); }
+    void detachWindow(Activity activity) {
+        dispatch(activity, callback -> callback.onActivityDestroyed(activity));
+        if (currentWindow == activity) currentWindow = null;
+    }
 
     synchronized void setArchiveKey(String key) {
         if (isolated || key == null || key.isEmpty()) return;

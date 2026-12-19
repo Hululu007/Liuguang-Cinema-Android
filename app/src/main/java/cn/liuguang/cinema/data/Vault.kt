@@ -27,6 +27,24 @@ class Vault(context: Context) {
     private val memory = mutableMapOf<String, String>()
     val errors = MutableStateFlow("")
     val revision = MutableStateFlow(0L)
+    internal val roomRevision = MutableStateFlow(0L)
+    internal val libraryRevision = MutableStateFlow(0L)
+    private val positions = VaultIndex(this,{ string("progress","{}") },::ProgressIndex)
+    private val watched = VaultIndex(this,{ string("history","[]") },::SavedFilms)
+    private val starred = VaultIndex(this,{ string("favorites","[]") },::SavedFilms)
+
+    internal fun savedFilms(name: String) = when (name) {
+        "history" -> watched.get()
+        "favorites" -> starred.get()
+        else -> error("Unknown library")
+    }
+    internal fun progressIndex() = positions.get()
+    // Dedicated revisions keep unrelated history, search and playback writes from
+    // restarting logins. No credential or identifier is placed in a StateFlow.
+    val driveRevision = MutableStateFlow(0L)
+    val biliRevision = MutableStateFlow(0L)
+    internal fun loginRevision(site: LoginSite) =
+        if (site == LoginSite.BILI) biliRevision.value else driveRevision.value
     private val key: SecretKey by lazy {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey("liuguang.v1", null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
@@ -119,8 +137,26 @@ class Vault(context: Context) {
         }
     }
     @Synchronized internal fun stage(name: String, text: String) {
-        memory[name] = text
+        val changed = memory.put(name,text) != text
         check(requests.trySend(Write(name,text)).isSuccess)
+        if (changed) {
+            when (name) {
+                "progress" -> positions.invalidate()
+                "history" -> watched.invalidate()
+                "favorites" -> starred.invalidate()
+            }
+            when (name) {
+                "progress", "history", "favorites", "private", "resume" -> libraryRevision.value++
+            }
+        }
+        if (changed) when (name) {
+            "bili.session" -> biliRevision.value++
+            "accounts", "account.defaults" -> driveRevision.value++
+        }
+        if (changed) when (name) {
+            "history", "favorites", "downloads", "accounts", "bili.session", "bili.profile", "private" ->
+                roomRevision.value++
+        }
         revision.value++
     }
     companion object {
@@ -132,8 +168,7 @@ class Vault(context: Context) {
     fun json(name: String) = JSONObject(string(name, "{}"))
     fun array(name: String) = JSONArray(string(name, "[]"))
     @Synchronized fun update(name: String, action: (JSONObject) -> Unit) = put(name, json(name).also(action))
-    fun resume(film: Film, episode: String = "") = Resume.read(json("progress").optJSONObject(
-        film.identity + if (episode.isEmpty()) "" else ":" + episode.sha256()))
+    fun resume(film: Film, episode: String = ""): Resume = progressIndex().read(film.identity,episode)
     @Synchronized fun record(play: Playback, position: Long, duration: Long) {
         if (play.live || position < 0 || play.film.site.startsWith("ephemeral:") || flag("private")) return
         val key = play.film.identity
@@ -141,7 +176,11 @@ class Vault(context: Context) {
         val last = Resume(play.currentLine.name, play.episode.name, position, duration.coerceAtLeast(0)).json().put("updated",now)
         update("progress") { progress ->
             progress.put(key, last).put(play.historyKey, last)
-            if (progress.length() > 2200) progress.keys().asSequence().take(100).toList().forEach { progress.remove(it) }
+            progress.keys().asSequence().filter { it.startsWith(key + ":") }
+                .sortedByDescending { progress.optJSONObject(it)?.optLong("updated") ?: 0L }.drop(30).toList().forEach(progress::remove)
+            if (progress.length() > 2200) progress.keys().asSequence()
+                .sortedBy { progress.optJSONObject(it)?.optLong("updated") ?: 0L }
+                .take(progress.length() - 2200).toList().forEach(progress::remove)
         }
         val history = array("history").objects().filterNot { it.text("identity") == key }.take(299)
         put("history", JSONArray(listOf(play.film.bookmark().put("identity", key).put("updated",now)) + history))
@@ -155,12 +194,14 @@ class Vault(context: Context) {
         put(key, JSONArray(array(key).objects().filterNot { it.text("identity") in ids }))
     }
     @Synchronized fun toggleFavorite(film: Film) {
+        if (film.isCatalogAction || film.isCatalogFolder) return
         val items = array("favorites").objects().toMutableList()
         if (!items.removeAll { it.text("identity") == film.identity })
             items.add(0, film.bookmark().put("identity", film.identity).put("updated",System.currentTimeMillis()))
         put("favorites", JSONArray(items))
     }
-    fun bookmarked(name: String) = array(name).objects().mapNotNull { CatalogCodec.film(it, it.text("site")) }
+    fun bookmarked(name: String) = if (name == "history" || name == "favorites") savedFilms(name).films
+        else array(name).objects().mapNotNull(DetailIdentity::bookmark)
 }
 
 object CinemaData {

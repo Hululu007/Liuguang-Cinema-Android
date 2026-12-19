@@ -4,7 +4,6 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import cn.liuguang.cinema.data.bounded
-import cn.liuguang.cinema.data.sha256
 import com.github.catvod.crawler.Spider
 import dalvik.system.InMemoryDexClassLoader
 import java.io.ByteArrayInputStream
@@ -12,6 +11,7 @@ import java.io.File
 import java.io.InputStream
 import java.lang.reflect.InvocationTargetException
 import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.net.URL
 import java.net.URLConnection
 import java.net.URLStreamHandler
@@ -19,13 +19,100 @@ import java.nio.ByteBuffer
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.zip.ZipInputStream
 
+/** The default proxy() delegates back to proxyLocal(). A local miss may
+ * already have consumed a one-shot URL, so only try a distinct override. */
+internal fun Spider.directoryProxy(params: MutableMap<String,String>): Array<out Any?>? {
+    proxyLocal(params)?.let { return it }
+    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+    if (javaClass.getMethod("proxy",Map::class.java).declaringClass == Spider::class.java) return null
+    return proxy(params)
+}
+
 /** Jar-first class loader for directory archives. Framework and CatVod base contracts stay
  * parent-first; every other class is resolved from this archive's DEX before the host
- * compatibility layer, so bundled Util/OkHttp/Init/Path/Prefers/Proxy are never shadowed. */
+ * compatibility layer. Some bootstraps ship a proxy stub whose implementation
+ * lives in Init.proxyInvoke and lack the route builder used by their children. */
 internal open class JarFirstClassLoader(
     private val host: ClassLoader,
     jarLookup: (String) -> Class<*>? = { null }
-) : ClassLoader(host) {
+) : ClassLoader(host), com.github.catvod.proxy.Proxy.Relay {
+    @Volatile private var proxyBridge: Method? = null
+    private val proxying = ThreadLocal<Boolean>()
+    @Volatile internal var proxyEndpoint: LocalProxyEndpoint? = null
+        get() = field ?: directProxy?.address
+
+    // A complete, archive-owned Proxy keeps normal class resolution. Only
+    // the split bootstrap below needs the host's compatibility alias.
+    @Volatile private var directProxy: LocalProxyEndpoint.Declaration? = null
+    private val declaredProxy by lazy {
+        val names = listOf("com.github.catvod.spider.Proxy","com.github.catvod.proxy.Proxy")
+        fun resolve(owner: ClassLoader): LocalProxyEndpoint.Declaration? = names.firstNotNullOfOrNull { name ->
+            val type = try { owner.loadClass(name) } catch (_: ClassNotFoundException) { null }
+                catch (_: LinkageError) { null } ?: return@firstNotNullOfOrNull null
+            if (type.name != name || (if (owner === this) !owns(type) else type.classLoader !== owner))
+                return@firstNotNullOfOrNull null
+            LocalProxyEndpoint.declaredBy(type) { if (owner === this) owns(it) else it.classLoader === owner }
+        }
+        // A verified SDK may expose the complete implementation only after
+        // initialization. This lookup doesn't replace its own Proxy, nor does
+        // it ever resolve against another session or a parent implementation.
+        resolve(this) ?: listOf("com.github.catvod.spider.Init","com.github.catvod.Init").firstNotNullOfOrNull { name ->
+            val entry = try { loadClass(name) } catch (_: ClassNotFoundException) { null }
+                catch (_: LinkageError) { null } ?: return@firstNotNullOfOrNull null
+            if (!owns(entry)) return@firstNotNullOfOrNull null
+            val child = listOf("loader","getLoader").firstNotNullOfOrNull getter@ { method ->
+                try {
+                    val read = entry.getDeclaredMethod(method)
+                    if (!Modifier.isStatic(read.modifiers) || !Modifier.isPublic(read.modifiers) ||
+                        !ClassLoader::class.java.isAssignableFrom(read.returnType)) return@getter null
+                    read.invoke(null) as? ClassLoader
+                } catch (_: ReflectiveOperationException) { null }
+                catch (_: LinkageError) { null }
+            } ?: return@firstNotNullOfOrNull null
+            if (child === entry.classLoader || !permitsDelegate(child)) return@firstNotNullOfOrNull null
+            resolve(child) ?: proxyBridge?.takeIf { it.declaringClass === entry && it.name == "proxyInvoke" }
+                ?.let { LocalProxyEndpoint.Declaration(LocalProxyEndpoint.split(),it) }
+        }
+    }
+    internal fun permitsDelegate(child: ClassLoader): Boolean {
+        // An SDK can create its delegate with the application loader as its
+        // parent. Reject the parent itself and any other archive in the chain.
+        val application = JarFirstClassLoader::class.java.classLoader
+        if (child === host || child === application || child is JarFirstClassLoader || child is JarFirstBridge)
+            return false
+        var ancestor = child.parent
+        repeat(32) {
+            val owner = ancestor ?: return false
+            if (owner is JarFirstClassLoader) return owner === this
+            if (owner is JarFirstBridge) return owner.owner === this
+            if (owner === host || owner === application) return true
+            ancestor = owner.parent
+        }
+        return false
+    }
+    internal fun bindLocalProxy() {
+        // Split SDKs may publish their URL builder only after the first spider
+        // has been initialized. An early callback alone is not a route proof.
+        if (proxyEndpoint == null && directProxy == null) directProxy = declaredProxy
+    }
+
+    internal fun hasProxyBridge() = proxyBridge != null
+    internal fun installProxyBridge(method: Method) {
+        check(Modifier.isStatic(method.modifiers) && method.name in setOf("proxyInvoke","proxy") &&
+            method.parameterTypes.contentEquals(arrayOf(Map::class.java)))
+        proxyBridge = method
+    }
+    override fun invokeProxy(params: MutableMap<String,String>): Array<out Any?>? {
+        val bridge = proxyBridge ?: directProxy?.handler ?: return null
+        if (proxying.get() == true) return null
+        proxying.set(true)
+        return try {
+            bridge.invoke(null,params) as? Array<*>
+        } finally {
+            proxying.remove()
+        }
+    }
+
     @Volatile private var lookup = jarLookup
     private val lock = Any()
     private val owned = CopyOnWriteArrayList<ClassLoader>()
@@ -38,7 +125,8 @@ internal open class JarFirstClassLoader(
     internal fun addOwnedLoader(value: ClassLoader) { if (owned.none { it === value }) owned.add(value) }
 
     public override fun loadClass(name: String, resolve: Boolean): Class<*> {
-        if (preferParent(name)) return super.loadClass(name, resolve)
+        if (preferParent(name) || name == "com.github.catvod.spider.Proxy" && proxyBridge != null)
+            return super.loadClass(name, resolve)
         when (val cached = resolved[name]) {
             is Class<*> -> return cached
             MISS -> return super.loadClass(name, resolve)
@@ -93,7 +181,7 @@ internal open class JarFirstClassLoader(
 /** Wraps every directory's JAR-first loader with a host fallback for missing classes. */
 private class JarFirstBridge(
     private val host: ClassLoader,
-    private val owner: JarFirstClassLoader
+    val owner: JarFirstClassLoader
 ) : ClassLoader(host) {
     override fun loadClass(name: String, resolve: Boolean): Class<*> {
         if (JarFirstClassLoader.preferParent(name)) return super.loadClass(name, resolve)
@@ -119,13 +207,20 @@ private fun findOwnClass(loader: ClassLoader, name: String): Class<*> {
 
 /** Writable-build DEX/loading retry policy. Kept pure so the Android-14+ fallback is unit-testable. */
 internal object DirectoryInitPolicy {
+    val maskLock = Any()
     const val RETRY_UMASK = 0b010_111_111
+    private val writable = Regex("""\bwrite?able\s+(?:dex|file|jar|apk|code|library|shared object)\b""", RegexOption.IGNORE_CASE)
     fun isWritableDclFailure(error: Throwable, sdk: Int): Boolean {
         if (sdk < 34) return false
         val types = generateSequence(error) { value ->
             if (value is InvocationTargetException) value.targetException else value.cause
         }.take(12).toList()
-        return types.any { it is SecurityException || it is UnsatisfiedLinkError }
+        return types.any {
+            if (it !is SecurityException && it !is UnsatisfiedLinkError) return@any false
+            val hint = it.message.orEmpty().take(2048).trim()
+            hint.equals("writable",true) ||
+                (writable.containsMatchIn(hint) && !hint.contains("not writable",true))
+        }
     }
 }
 
@@ -133,36 +228,53 @@ internal object DirectoryInitPolicy {
  * through Init.class.getResourceAsStream(), even for an otherwise valid directory. */
 internal class DirectoryRuntime(private val baseContext: Context, private val isolated: Boolean = true) {
     private val app = DirectoryContext(baseContext, isolated)
-    init { com.github.catvod.Init.init(app) }
+    fun openWindow(ticket: String, bridge: IReadPublic) =
+        if (isolated) null else DirectoryWindow.open(ticket,app,bridge)
     private var session: String? = null
     private var libraries: ParcelFileDescriptor? = null
     private var stableLibraries: File? = null
     private var stableExtras: File? = null
     private var classes: ClassLoader? = null
     private val spiders = LinkedHashMap<String,Spider>(8,1f,true)
-    private var initFault: DirectoryFault? = null
-    private var phase = "archive"
+    @Volatile private var initFault: DirectoryFault? = null
+    private val active = java.util.IdentityHashMap<Spider,Int>()
+    private val stage = ThreadLocal<String>()
+    private var phase: String
+        get() = stage.get() ?: "archive"
+        set(value) { stage.set(value) }
 
-    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject): Spider {
-        phase = "archive"
+    // The JAR bootstrap belongs to the session. Individual spider constructors
+    // and init() may perform network I/O and are protected by the API's lease.
+    @Synchronized private fun loader(archive: ParcelFileDescriptor, request: org.json.JSONObject): ClassLoader {
         val token = request.getString("session")
         check(session == null || session == token)
+        classes?.let { return it }
         session = token
         val jarKey = request.optString("jar").takeIf { it.matches(Regex("[0-9a-fA-F]{8,64}")) } ?: token
         app.setArchiveKey(jarKey)
-        val api = request.getString("api")
-        require(api.matches(Regex("csp_[A-Za-z0-9_$.]{1,160}")) && ".." !in api)
-        val id = request.getString("site")
-        seedLocalCredentials(request.optJSONObject("_creds"))
-        val loader = classes ?: classes(archive).also { created ->
-            Thread.currentThread().contextClassLoader = created
+        return classes(archive).also { created ->
+            // A loader created by a bootstrap normally takes the Application's
+            // loader as parent. Let it resolve its own implementation first.
             phase = "init"
             initialize(created)
+            app.setArchiveLoader(created)
             classes = created
         }
+    }
+
+    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject): Spider {
+        com.github.catvod.Init.init(app)
+        phase = "archive"
+        val api = request.getString("api")
+        require(api.matches(Regex("csp_[A-Za-z0-9_$.]{1,160}")) && ".." !in api)
+        val id = api + ":" + request.getString("site")
+        val loader = loader(archive,request)
+        if (Thread.currentThread().isInterrupted) throw InterruptedException()
         Thread.currentThread().contextClassLoader = loader
         phase = "query"
-        spiders[id]?.let { return it }
+        synchronized(spiders) {
+            spiders[id]?.let { active[it] = (active[it] ?: 0)+1; return it }
+        }
         phase = "class"
         val type = Class.forName("com.github.catvod.spider." + api.removePrefix("csp_"),true,loader)
         require(owns(loader,type))
@@ -176,14 +288,38 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             spider.context = app
             spider.local = com.github.catvod.utils.Local(spider.siteKey)
             spider.init(app,request.getString("ext"))
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
         } catch (failure: Throwable) {
             runCatching { spider.close() }
             throw failure
         }
-        if (spiders.size == 8) runCatching { spiders.remove(spiders.keys.first())?.close() }
-        spiders[id] = spider
+        synchronized(spiders) {
+            spiders[id] = spider
+            active[spider] = 1
+        }
         phase = "query"
         return spider
+    }
+
+    fun release(spider: Spider?) {
+        stage.remove()
+        if (spider == null) return
+        val retired = synchronized(spiders) {
+            val count = active[spider] ?: return
+            if (count > 1) active[spider] = count-1 else active.remove(spider)
+            if (spiders.size <= 8) return
+            val idle = mutableListOf<Spider>()
+            val iterator = spiders.values.iterator()
+            while (spiders.size > 8 && iterator.hasNext()) {
+                val value = iterator.next()
+                if (!active.containsKey(value)) {
+                    iterator.remove()
+                    idle.add(value)
+                }
+            }
+            idle
+        }
+        retired.forEach { runCatching { it.close() } }
     }
 
     private fun initCalls(loader: ClassLoader): List<Pair<Class<*>, Method>> {
@@ -198,8 +334,10 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         return calls
     }
 
-    private fun invokeAll(calls: List<Pair<Class<*>, Method>>): Throwable? {
-        for ((_, method) in calls) {
+    private fun invokeAll(calls: List<Pair<Class<*>, Method>>, before: (Int) -> Unit = {}): Throwable? {
+        for ((index,call) in calls.withIndex()) {
+            before(index)
+            val method = call.second
             try {
                 method.invoke(null, app)
             } catch (e: InvocationTargetException) {
@@ -219,6 +357,25 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
     private fun initialize(loader: ClassLoader) {
         val calls = initCalls(loader)
         if (calls.isEmpty()) return
+        if (!isolated && loader is JarFirstClassLoader) {
+            val entry = calls.singleOrNull { it.first.name == "com.github.catvod.spider.Init" }?.first
+            if (entry != null) {
+                val bridge = runCatching {
+                    val bundled = loader.loadClass("com.github.catvod.spider.Proxy")
+                    LocalProxyEndpoint.bootstrap(entry,bundled,loader::owns)
+                }.getOrNull()
+                if (bridge != null) {
+                    loader.installProxyBridge(bridge)
+                    val host = baseContext.classLoader
+                    app.setArchiveLoader(object : ClassLoader(host) {
+                        override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                            if (name == "com.github.catvod.spider.Proxy") throw ClassNotFoundException(name)
+                            return super.loadClass(name,resolve)
+                        }
+                    })
+                }
+            }
+        }
         if (isolated) {
             invokeAll(calls)?.let { initFault = classify(it) }
             return
@@ -228,9 +385,30 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             app.filesDir
             app.codeCacheDir
         }
-        val first = invokeAll(calls)
+        // Some CAT bootstraps swallow Android's writable-file exception
+        // and return with no delegate. The temporary ELF has a random name.
+        val protectFirstLoad = Build.VERSION.SDK_INT >= 34 && calls.any { (entry,_) ->
+            entry.name == "com.github.catvod.spider.Init" &&
+                runCatching { owns(loader,loader.loadClass("com.github.catvod.spider.BaseSpiderCAT")) }.getOrDefault(false)
+        }
+        var failedAt = 0
+        val first = if (protectFirstLoad) readOnlyInit(calls) else invokeAll(calls) { failedAt = it }
+        if (first == null && loader is JarFirstClassLoader && loader.hasProxyBridge()) {
+            val entry = calls.first { it.first.name == "com.github.catvod.spider.Init" }.first
+            runCatching {
+                val child = entry.getMethod("loader").invoke(null) as? ClassLoader ?: return@runCatching
+                if (child === entry.classLoader || !loader.permitsDelegate(child) || child === baseContext.classLoader)
+                    return@runCatching
+                val candidate = child.loadClass("com.github.catvod.spider.Proxy")
+                if (candidate.classLoader !== child) return@runCatching
+                val declared = LocalProxyEndpoint.declaredBy(candidate) { it.classLoader === child }
+                    ?: return@runCatching
+                loader.installProxyBridge(declared.handler)
+                loader.proxyEndpoint = declared.address
+            }
+        }
         if (first == null) return
-        if (!DirectoryInitPolicy.isWritableDclFailure(first, Build.VERSION.SDK_INT)) {
+        if (protectFirstLoad || !DirectoryInitPolicy.isWritableDclFailure(first, Build.VERSION.SDK_INT)) {
             initFault = classify(first)
             return
         }
@@ -239,14 +417,20 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         app.lockdownScratch()
         DirectoryLibraries.lockReadOnly(stableLibraries)
         DirectoryLibraries.lockReadOnly(stableExtras)
+        // A completed bootstrap can register listeners or create login state. Never replay it.
+        initFault = readOnlyInit(calls.drop(failedAt))?.let { classify(it) }
+    }
+
+    // Only the native catalog's private worker process reaches this point.
+    // Files are born read-only. Restore the mask even on failure.
+    private fun readOnlyInit(calls: List<Pair<Class<*>, Method>>): Throwable? = synchronized(DirectoryInitPolicy.maskLock) {
         var previousMask = -1
         try {
             previousMask = android.system.Os.umask(DirectoryInitPolicy.RETRY_UMASK)
-            val retry = invokeAll(calls)
-            initFault = retry?.let { classify(it) }
+            invokeAll(calls)
         } catch (e: Throwable) {
             if (e is VirtualMachineError || e is ThreadDeath) throw e
-            initFault = classify(e)
+            e
         } finally {
             if (previousMask >= 0) runCatching { android.system.Os.umask(previousMask) }
             runCatching { app.normalizeScratchDirectories() }
@@ -256,51 +440,22 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
     fun close() {
         spiders.values.forEach { runCatching { it.close() } }
         spiders.clear()
+        active.clear()
         libraries?.close()
         libraries = null
         stableLibraries = null
         stableExtras = null
         app.cleanupScratch()
         com.github.catvod.utils.Path.clearVirtual()
-        com.github.catvod.utils.Prefers.clear()
+        // A worker may be releasing another session. Never clear a JAR's
+        // persisted preferences, including its login, on idle eviction.
+        com.github.catvod.utils.Local.release(app)
+        com.github.catvod.utils.Local.release(classes)
+        app.setArchiveLoader(null)
         classes = null
         session = null
         initFault = null
         phase = "archive"
-    }
-
-    private fun seedLocalCredentials(creds: org.json.JSONObject?) {
-        if (creds == null || creds.length() == 0) return
-        val virtual = LinkedHashMap<String, String>()
-        fun seed(value: String, prefKeys: List<String>, fileNames: List<String>) {
-            if (value.isBlank() || value.length > 8192) return
-            for (k in prefKeys) {
-                if (com.github.catvod.utils.Prefers.get(k).isEmpty()) com.github.catvod.utils.Prefers.put(k, value)
-            }
-            for (name in fileNames) {
-                virtual[name] = value
-                if (!isolated) {
-                    runCatching {
-                        val file = File(app.filesDir, name)
-                        if (!file.exists()) {
-                            file.parentFile?.mkdirs()
-                            file.writeText(value, Charsets.UTF_8)
-                        }
-                    }
-                }
-            }
-        }
-        seed(creds.optString("ali"), listOf("ali_token", "token", "refresh_token", "alitoken"),
-            listOf("token.txt", "ali_token.txt", "alitoken.txt", "TV/token.txt", "TV/ali_token.txt"))
-        seed(creds.optString("quark"), listOf("quark_cookie", "cookie_quark", "quark"),
-            listOf("quark_cookie.txt", "quark.txt", "TV/quark_cookie.txt", "TV/quark.txt"))
-        seed(creds.optString("uc"), listOf("uc_cookie", "cookie_uc", "uc"),
-            listOf("uc_cookie.txt", "uc.txt", "TV/uc_cookie.txt", "TV/uc.txt"))
-        seed(creds.optString("baidu"), listOf("baidu_cookie", "cookie_baidu", "baidu"),
-            listOf("baidu_cookie.txt", "baidu.txt", "TV/baidu_cookie.txt", "TV/baidu.txt"))
-        seed(creds.optString("bili"), listOf("bili_cookie", "cookie_bili", "bilibili_cookie"),
-            listOf("bili_cookie.txt", "bili.txt", "bilibili_cookie.txt", "TV/bili_cookie.txt"))
-        if (virtual.isNotEmpty()) com.github.catvod.utils.Path.seedVirtual(virtual)
     }
 
     fun failure(error: Throwable): DirectoryFault {
@@ -353,21 +508,20 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         val extra = allNative.filterKeys { it !in loadable }
         var libraryPath: String? = null
         if (allNative.isNotEmpty()) {
-            val stamp = allNative.entries.sortedBy { it.key }.joinToString("|") { it.key + ":" + it.value.size }.sha256().take(16)
             if (!isolated) {
                 val base = runCatching { File(baseContext.codeCacheDir, "catalog-native") }.getOrNull()
                     ?: runCatching { File(baseContext.cacheDir, "catalog-native") }.getOrNull()
                 if (base != null && Build.VERSION.SDK_INT >= 29) {
-                    val zipFile = DirectoryLibraries.prepareFile(allNative, base, stamp, matched = true)
+                    val zipFile = DirectoryLibraries.prepareFile(allNative, base, matched = true)
                     if (zipFile != null) {
                         stableLibraries = zipFile
                         libraryPath = "${zipFile.absolutePath}!/lib"
                     } else initFault = DirectoryFault.NATIVE
                 } else if (base != null) {
-                    val extracted = DirectoryLibraries.extractFiles(allNative, File(base, "dir-$stamp"))
+                    val extracted = DirectoryLibraries.extractFiles(allNative, File(base, "dir-${DirectoryLibraries.cacheId(allNative)}"))
                     if (extracted != null) {
                         stableLibraries = extracted
-                        DirectoryLibraries.preload(extracted)
+                        DirectoryLibraries.preload(extracted,loadable.keys)
                     } else initFault = DirectoryFault.NATIVE
                 }
             } else if (Build.VERSION.SDK_INT >= 30) {
@@ -379,12 +533,12 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         if (!isolated && extra.isNotEmpty()) {
             val base = runCatching { File(app.codeCacheDir, "native") }.getOrNull()
             if (base != null) {
-                val stamp = extra.entries.sortedBy { it.key }.joinToString("|") { it.key + ":" + it.value.size }.sha256().take(16)
+                val stamp = DirectoryLibraries.cacheId(extra)
                 val released = DirectoryLibraries.extractFiles(extra, File(base, "extra-$stamp"))
                 if (released != null) stableExtras = released
             }
         }
-        val parent = if (assets.isEmpty()) app.classLoader else Resources(app.classLoader,assets)
+        val parent = if (assets.isEmpty()) baseContext.classLoader else Resources(baseContext.classLoader,assets)
         val outer = JarFirstClassLoader(parent)
         val bridge = JarFirstBridge(parent, outer)
         outer.addOwnedLoader(bridge)
@@ -461,6 +615,9 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             types.any { it is UnsatisfiedLinkError } -> DirectoryFault.NATIVE
             types.any { it is SecurityException || it is java.nio.file.AccessDeniedException } -> DirectoryFault.PERMISSION
             phase == "class" && error is ClassNotFoundException -> DirectoryFault.MISSING
+            phase == "query" && types.any { it is ClassNotFoundException || it is NoClassDefFoundError } &&
+                types.any { it.message.orEmpty().replace('/','.').contains("com.github.catvod.spider.") } ->
+                DirectoryFault.PROVIDER_DEPENDENCY
             types.any { it is ClassNotFoundException || it is NoClassDefFoundError } -> DirectoryFault.DEPENDENCY
             types.any { it is NoSuchMethodError || it is NoSuchFieldError || it is VerifyError ||
                 it is NoSuchMethodException || it is IncompatibleClassChangeError } -> DirectoryFault.CONTRACT
@@ -476,6 +633,10 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
 }
 
 internal enum class DirectoryFault(val text: String) {
+    STARTING("站点组件仍在初始化，请稍后刷新"),
+    UPDATE("站点组件加载失败，请检查网络或刷新仓库"),
+    VERIFICATION("站点尚未完成验证，请检查网络后刷新"),
+    PROVIDER_DEPENDENCY("站点调用的组件缺失，请刷新仓库或更新组件"),
     ARCHIVE("组件文件不完整，或没有可用的 Android 目录"),
     NATIVE("目录的原生库未能加载，请检查设备架构和组件版本"),
     STORAGE("此目录需要单独的文件缓存，当前运行环境无法提供"),

@@ -17,6 +17,20 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class Step3AlignmentTest {
+    @Test fun biliSelectsSafeBackupsForBothTracks() {
+        val playback = BiliClient.parsePlayback(JSONObject("""{"dash":{
+            "video":[{"id":120,"base_url":"https://edge.bilivideo.com:4483/v",
+                "backup_url":["https://127.0.0.1/refuse","https://video.example.org/high"]}],
+            "audio":[{"id":30280,"baseUrl":"https://host.local/a",
+                "backupUrl":["https://other.example.org:4483/reject","https://edge.bilivideo.cn:4483/a"]}]
+        }}"""))
+        assertEquals("https://video.example.org/high",playback.primaryVideo)
+        assertEquals("https://edge.bilivideo.cn:4483/a",playback.primaryAudio)
+        assertFalse(BiliClient.permittedMedia("https://bilivideo.com.evil.example:4483/v"))
+        assertFalse(BiliClient.permittedMedia("https://u:p@edge.bilivideo.com/v"))
+        assertFalse(BiliClient.permittedMedia("https://[::1]/v"))
+        assertFalse(BiliClient.permittedMedia("http://edge.bilivideo.com/v"))
+    }
     private fun dns(block: (String) -> List<InetAddress>) = object : Dns {
         override fun lookup(hostname: String) = block(hostname)
     }
@@ -86,6 +100,116 @@ class Step3AlignmentTest {
         assertTrue(name.startsWith("liuguang-") && name.endsWith(".png") && '/' !in name && ".." !in name)
         val error = runCatching { BiliSessionCheck.verify("bad session;") }.exceptionOrNull()
         assertTrue(error is UserProblem)
+    }
+
+    @Test fun spiderPresentationDoesNotConfuseCommandsWithPlayerResponses() {
+        assertFalse(SpiderActionParser.isPresentation("quark_login"))
+        assertFalse(SpiderActionParser.isPresentation("""{"actionId":"quark_login"}"""))
+        assertFalse(SpiderActionParser.isPresentation("""{"parse":0,"url":"https://cdn.example.org/v.mp4"}"""))
+        assertFalse(SpiderActionParser.isPresentation("https://cdn.example.org/v.mp4"))
+        assertTrue(SpiderActionParser.isPresentation("""{"type":"qrcode","msg":"proxy://do=qr"}"""))
+        assertTrue(SpiderActionParser.isPresentation("""{"msg":"登录后重试","actionId":"status"}"""))
+        assertTrue(SpiderActionParser.isPresentation("""{"options":[{"name":"设置","action":"settings"}]}"""))
+    }
+
+    @Test fun spiderQrMsgHandlesImagesAndContentWithoutEncodingImageUrls() {
+        val image = SpiderActionParser.parse(
+            """{"type":"qrcode","title":"夸克登录","msg":"proxy://do=qr&id=1"}"""
+        ) { "http://127.0.0.1:9999/proxy?do=qr&id=1&site=s" }
+        assertEquals("qrcode", image.type)
+        assertEquals("http://127.0.0.1:9999/proxy?do=qr&id=1&site=s", image.imageUrl)
+        assertEquals("", image.qrContent)
+        assertEquals("", image.message)
+        assertEquals(LoginSite.QUARK, image.suggestedLogin)
+        val png = SpiderActionParser.parse("""{"type":"qrcode","msg":"https://img.example.org/login.PNG?sig=1"}""")
+        assertEquals("https://img.example.org/login.PNG?sig=1", png.imageUrl)
+        assertEquals("", png.qrContent)
+        val inline = SpiderActionParser.parse("""{"type":"qrcode","msg":"data:image/png;base64,aGVsbG8="}""")
+        assertTrue(inline.imageUrl.startsWith("data:image/png;"))
+        assertEquals("", inline.qrContent)
+        val content = "https://account.bilibili.com/h5/account-h5/auth/scan-web?qrcode_key=abc"
+        val qr = SpiderActionParser.parse(JSONObject().put("type", "qrcode").put("msg", content).toString())
+        assertEquals(content, qr.qrContent)
+        assertEquals("", qr.imageUrl)
+        assertEquals(LoginSite.BILI, qr.suggestedLogin)
+        val rawUrl = SpiderActionParser.parse(content)
+        assertEquals("", rawUrl.imageUrl) // A URL containing "qr" is not evidence of an image.
+        assertEquals(content, rawUrl.qrContent)
+        val unsafe = SpiderActionParser.parse("""{"type":"image","image":"file:///private/login.png","msg":"请登录"}""")
+        assertEquals("", unsafe.imageUrl)
+        assertEquals("", unsafe.qrContent)
+    }
+
+    @Test fun spiderMenusFormsAndRefreshKeepOpaqueActionsInTheSpider() {
+        val menu = SpiderActionParser.parse("""{"type":"select","msg":[
+            {"name":"媒体库","action":{"actionId":"library","folder":"1"}},
+            {"name":"媒体库","action":{"actionId":"library","folder":"1"}},
+            {"name":"壁纸库","action":"wallpaper"}]}""")
+        assertEquals("menu", menu.type)
+        assertTrue(menu.fields.isEmpty())
+        assertEquals(2, menu.options.size)
+        assertEquals("library", JSONObject(menu.options.first().action).getString("actionId"))
+        assertEquals("wallpaper", menu.options.last().action)
+        val form = SpiderActionParser.parse("""{"type":"input","action":{"actionId":"save","scope":"local"},
+            "fields":[{"id":"cookie","name":"Cookie","value":"old","selectData":"默认:=a,备用:=b"}],
+            "refresh":{"actionId":"refresh","key":"qr-1"},"poll":{"action":{"actionId":"status","key":"qr-1"},"interval":1}}""")
+        assertEquals("input", form.type)
+        assertEquals(listOf("默认" to "a", "备用" to "b"), form.fields.single().choices)
+        val payload = JSONObject(SpiderActionParser.submitPayload(form, mapOf("cookie" to "new")))
+        assertEquals("save", payload.getString("actionId"))
+        assertEquals("local", payload.getString("scope"))
+        assertEquals("new", payload.getString("cookie"))
+        assertEquals("qr-1", JSONObject(form.refreshAction).getString("key"))
+        assertEquals("status", JSONObject(form.pollAction).getString("actionId"))
+        assertEquals(1500L, form.pollIntervalMs)
+        val legacy = SpiderActionParser.parse("""{"actionId":"save","msg":[{"id":"cookie","name":"Cookie"}]}""")
+        assertEquals("save", JSONObject(SpiderActionParser.submitPayload(legacy, mapOf("cookie" to "x"))).getString("actionId"))
+        val noPoll = SpiderActionParser.parse("""{"actionId":"login","type":"qrcode","msg":"one-use-code"}""")
+        assertEquals("", noPoll.pollAction) // No guessed background command.
+        val terminal = SpiderActionParser.parse("""{"status":"expired","msg":"二维码失效","poll":"status","interval":999999}""")
+        assertTrue(terminal.terminal)
+        assertEquals("", terminal.pollAction)
+        assertEquals(10000L, terminal.pollIntervalMs)
+    }
+
+    @Test fun searchConcurrencyIsDiscoverableAndRejectsOutOfRangeEdits() {
+        assertEquals(32, SearchConcurrencyUi.MAX)
+        for (term in listOf("", "搜索", "并发", "搜索并发", "并发搜索", "线程", "线程数", "聚合", "换源", "跨站")) assertTrue(SearchConcurrencyUi.matches(term))
+        assertFalse(SearchConcurrencyUi.matches("字幕"))
+        assertEquals(1, SearchConcurrencyUi.validValue("1"))
+        assertEquals(32, SearchConcurrencyUi.validValue("32"))
+        for (raw in listOf("", "0", "33", "36", "-1", "abc")) assertNull(SearchConcurrencyUi.validValue(raw))
+    }
+
+    @Test fun qualityMenuSortsOnlyKnownVideoAndKeepsRecognizableBackupLines() {
+        val low = StreamChoice("HD","https://cdn.example.org/low",900_000,720,29.97f)
+        val high = StreamChoice("2560×1440 60FPS","https://cdn.example.org/high",9_500_000,1440,60f)
+        val backup = high.copy(url="https://cdn.example.org/backup")
+        val rows = QualityMenu.rows(listOf(low,high,backup,low),true)
+        assertEquals(3,rows.size)
+        assertSame(high,rows.first().choice)
+        assertSame(backup,rows[1].choice)
+        assertEquals("9.5 Mbps · 线路 1",rows[0].detail)
+        assertEquals("9.5 Mbps · 线路 2",rows[1].detail)
+        assertEquals("720p · 29.97 fps · 900 kbps",rows.last().detail)
+        assertSame(low,QualityMenu.rows(listOf(low,high),false).first().choice)
+        val unknown = StreamChoice("新线路","https://cdn.example.org/unknown")
+        assertSame(low,QualityMenu.rows(listOf(low,high,unknown),true).first().choice)
+        assertEquals("",QualityMenu.describe(StreamChoice("4K 60帧 12 Mbps","url",12_000_000,2160,60f)))
+    }
+
+    @Test fun qualityMenuDeduplicatesAddressesNotLabelsAndExplainsAnEmptyMenu() {
+        val first = StreamChoice("1080P", "https://cdn.example.org/a.mp4")
+        val other = StreamChoice("1080P", "https://cdn.example.org/b.mp4")
+        val choices = QualityMenu.choices(listOf(first, StreamChoice("重复", first.url),
+            StreamChoice("空", " "), other, StreamChoice("相同地址", " ${first.url} ")))
+        assertEquals(listOf(first, other), choices)
+        assertSame(first, choices.first()) // Service ownership checks still receive the original instance.
+        assertTrue(QualityMenu.selected(first, first.url))
+        assertFalse(QualityMenu.selected(other, first.url))
+        assertFalse(QualityMenu.selected(StreamChoice("空", ""), ""))
+        assertTrue(QualityMenu.emptyMessage(true).contains("没有可切换"))
+        assertTrue(QualityMenu.emptyMessage(false).contains("正在读取"))
     }
 
     @Test fun cloudAccelerationDefaultsValidationAndBufferPlan() {
@@ -184,7 +308,7 @@ class Step3AlignmentTest {
     @Test fun settingsHelpersRecommendationMetadataAndResetPolicy() {
         assertEquals(8, SearchSettings.parse(null))
         assertEquals(1, SearchSettings.parse("0"))
-        assertEquals(36, SearchSettings.parse("99"))
+        assertEquals(32, SearchSettings.parse("99"))
         assertEquals(8, SearchSettings.parse("bad"))
         assertEquals(12, SearchSettings.parse("12"))
         assertTrue(autoCheckAllowed(true, false, true))
@@ -506,6 +630,80 @@ class Step3AlignmentTest {
         assertEquals("阿里昵称", preferredAccount.name)
     }
 
+    @Test fun confirmedAliTicketIsNotReplayedWhenTokenServiceIsUnavailable() = runBlocking {
+        val inner = JSONObject().put("refresh_token","mock-refresh").put("defaultDriveId","drive").put("userId","user")
+        val proof = Base64.getUrlEncoder().withoutPadding().encodeToString(
+            JSONObject().put("pds_login_result",inner.toString()).toString().toByteArray())
+            .chunked(20).joinToString("\r\n")
+        val reply = JSONObject().put("content",JSONObject().put("data",
+            JSONObject().put("qrCodeStatus","CONFIRMED").put("bizExt",proof))).toString()
+        var polls = 0
+        var renewals = 0
+        val phases = mutableListOf<AliPhase>()
+        val session = LoginSession(LoginSite.ALI,LoginTransport { request ->
+            val url = request.url.toString()
+            when {
+                url.contains("/generate.do") -> jsonReply(url,
+                    """{"content":{"data":{"t":"t","ck":"ck","codeContent":"https://passport.aliyundrive.com/qrcodeCheck.htm?lgToken=single"}}}""")
+                url.contains("/query.do") -> { polls++; jsonReply(url,reply) }
+                request.url.host == "auth.alipan.com" -> throw IOException("network")
+                request.url.host == "auth.aliyundrive.com" -> {
+                    if (++renewals == 1) throw IOException("network")
+                    jsonReply(url,"""{"data":{"accessToken":"new","refreshToken":"rotated","userId":"unused"}}""")
+                }
+                else -> error("unexpected origin")
+            }
+        }).apply { onAliPhase = { phases += it } }
+        session.start()
+        assertTrue(runCatching { session.poll() }.exceptionOrNull() is IOException)
+        val result = (session.poll() as LoginStep.Drive).account
+        assertEquals(1,polls)
+        assertEquals("drive",result.userId)
+        assertEquals("rotated",result.refreshToken)
+        assertEquals("new",result.secret)
+        assertEquals(AliPhase.ACCESS,phases.last())
+        assertTrue(AliPhase.RENEW_FALLBACK in phases)
+        assertTrue(runCatching { session.poll() }.isFailure)
+    }
+
+    @Test fun aliScanTransitionDoesNotStopPollingOrCreateAnAccount() = runBlocking {
+        val states = ArrayDeque(listOf("NEW","SCANED","SCANNED","WAITING_APPROVAL","CONFIRMED"))
+        val phases = mutableListOf<AliPhase>()
+        var renewals = 0
+        val proof = Base64.getEncoder().encodeToString("""{"pds_login_result":{"refreshToken":"test"}}""".toByteArray())
+        val session = LoginSession(LoginSite.ALI,LoginTransport { request ->
+            val url = request.url.toString()
+            when {
+                url.contains("/generate.do") -> jsonReply(url,
+                    """{"content":{"data":{"t":"t","ck":"c","codeContent":"https://passport.aliyundrive.com/qrcodeCheck.htm?lgToken=test"}}}""")
+                url.contains("/query.do") -> jsonReply(url,
+                    """{"content":{"data":{"qrCodeStatus":"${states.removeFirst()}","bizExt":"$proof"}}}""")
+                request.url.host == "auth.alipan.com" -> {
+                    renewals++
+                    jsonReply(url,"""{"access_token":"example","default_drive_id":"drive"}""")
+                }
+                else -> error("unexpected origin")
+            }
+        }).apply { onAliPhase = { phases += it } }
+        session.start()
+        assertEquals(LoginStep.Waiting,session.poll())
+        assertEquals(LoginStep.Scanned,session.poll())
+        assertEquals(LoginStep.Scanned,session.poll())
+        assertEquals(LoginStep.Waiting,session.poll())
+        assertTrue(session.checkingAliConfirmation)
+        assertEquals(0,renewals)
+        assertTrue(session.poll() is LoginStep.Drive)
+        assertEquals(1,renewals)
+        assertEquals(AliPhase.ACCESS,phases.last())
+    }
+
+    @Test fun aliGrantRejectsIncompleteOrUnexpectedProofs() {
+        for (bad in listOf("{}",".",".a","INVALID", """{"pds_login_result":{"refreshToken":{"x":"y"}}}""",
+            """{"pds_login_result":{"refreshToken":"foo\nbar"}}""")) {
+            assertTrue(runCatching { AliGrant.read(bad) }.exceptionOrNull() is UserProblem)
+        }
+    }
+
     @Test fun quarkLoginExtractsStableIdentityAndNickname() = runBlocking {
         val transport = LoginTransport { request ->
             val url = request.url.toString()
@@ -533,6 +731,15 @@ class Step3AlignmentTest {
         val mobile = accountInfoIdentity(JSONObject("""{"data":{"mobilekps":"mk-1"}}"""), "cookie")
         assertEquals("mk-1".sha256().take(16), mobile.userId)
         assertEquals(16, mobile.userId.length)
+        val first = accountInfoIdentity(JSONObject().put("mobilekps","first"),"c=1; __uid=owner; t=1")
+        val next = accountInfoIdentity(JSONObject().put("mobilekps","second"),"t=2;__uid=owner")
+        assertEquals(first.userId,next.userId)
+        assertTrue(first.userId.startsWith("uid:"))
+        assertFalse(first.userId.contains("owner"))
+        assertFalse(first.userId == driveOwner("__uid=other"))
+        assertEquals("",driveOwner("__uid=1;__uid=2"))
+        assertEquals("",driveOwner("__uid=0"))
+        assertEquals("",driveOwner("other__uid=owner"))
     }
 
     @Test fun biliPollStoresAvatarAndVipInProfile() = runBlocking {
@@ -595,13 +802,21 @@ class Step3AlignmentTest {
 
         val legacyA = Account(Provider.UC, "UC 网盘", secret = "legacy-token")
         val legacyB = Account(Provider.UC, "UC 网盘", secret = "different-token", userId = "uc-uid")
-        assertTrue(legacyA.sameIdentityAs(legacyB))
+        assertFalse("A shared default label cannot establish which account was authorized",legacyA.sameIdentityAs(legacyB))
+        assertTrue(legacyA.sameIdentityAs(legacyB.copy(secret = legacyA.secret)))
         assertTrue(Account(Provider.UC, "UC 网盘", secret = "x")
             .sameIdentityAs(Account(Provider.UC, "UC 网盘", secret = "x")))
         assertFalse(Account(Provider.UC, "命名账号", secret = "x")
             .sameIdentityAs(Account(Provider.UC, "另一个命名", secret = "y")))
         val sameId = Account(Provider.QUARK, "x", userId = "1", id = "same")
-        assertTrue(sameId.sameIdentityAs(Account(Provider.BAIDU, "y", userId = "2", id = "same")))
+        val unrelated = Account(Provider.BAIDU,"y",userId = "2",id = "same",secret = "separate")
+        assertFalse(sameId.sameIdentityAs(unrelated))
+        val isolated = Account.upsert(listOf(sameId),unrelated)
+        assertEquals(2,isolated.map { it.id }.distinct().size)
+        assertEquals(sameId,isolated.single { it.type == Provider.QUARK })
+        assertEquals("separate",isolated.single { it.type == Provider.BAIDU }.secret)
+        assertEquals(isolated.map { it.id }.toSet(),Account.dedupe(listOf(sameId,unrelated)).map { it.id }.toSet())
+        assertFalse(sameId.sameIdentityAs(sameId.copy(userId="3")))
 
         val deduped = Account.dedupe(listOf(quarkOld, quarkNew, Account(Provider.QUARK, "x", userId = "u2")))
         assertEquals(2, deduped.size)

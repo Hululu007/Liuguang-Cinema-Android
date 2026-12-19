@@ -1,23 +1,67 @@
-/* Declarative drpy catalog operations. Media-player, proxy, session and sniff
- * hooks are deliberately outside the directory API. */
-globalThis.lgRules = async function(rule,q,env,fail) {
+/* Declarative drpy directory adapter. The host owns transport, credentials,
+ * media validation and all network / memory limits. */
+globalThis.lgRules = async function(rule,q,env,fail,bindings) {
     const host = String(rule.host || '').replace(/\/$/,'');
     const absolute = value => env.urljoin(host+'/',String(value||''));
     const classes = Array.isArray(rule.classes) ? rule.classes.slice() : [];
     const headers = {...(rule.header||{}),...(rule.headers||{})};
     if (typeof headers['User-Agent']==='string') headers['User-Agent']=env[headers['User-Agent']]||headers['User-Agent'];
+    const searchMethod=q.op==='search' && String(rule.searchUrl||'').match(/;(postjson|post)\s*$/i)?.[1]?.toLowerCase();
     const get = url => env.request(url,{headers});
-    const post = (url,data,extraHeaders) => env.post(url,data,{...headers,...(extraHeaders||{})});
+    function requestOptions(options) {
+        const h = {...headers};
+        for (const [name,value] of Object.entries(options.headers || options.header || {})) {
+            const old=Object.keys(h).find(key=>key.toLowerCase()===name.toLowerCase());
+            if (old && old!==name) delete h[old];
+            h[name]=value;
+        }
+        // A string body is already encoded. Keep it byte-for-byte, and
+        // supply the declared form type only when the provider omitted it.
+        if (searchMethod && String(options.method).toUpperCase()==='POST' && options.json==null &&
+            !Object.keys(h).some(key=>key.toLowerCase()==='content-type')) {
+            h['Content-Type']=searchMethod==='postjson'?'application/json':'application/x-www-form-urlencoded';
+        }
+        return {...options,headers:h};
+    }
+    const post = (url,data,extraHeaders) => env.request(url,requestOptions({method:'POST',data,headers:extraHeaders}));
     const parse = s => typeof s === 'string' ? JSON.parse(s || '{}') : s || {};
+    const defaults=q.op==='category' ? rule.filter_def?.[q.value] : null;
+    const filters={...(defaults && typeof defaults==='object' ? defaults : {}),...q.filters};
     function makeUrl(template,key) {
-        let url=String(template||'').split(';')[0];
+        let url=String(template||'');
+        if (searchMethod) url=url.replace(/;(postjson|post)\s*$/i,'');
+        let payload='';
+        if (searchMethod==='postjson' && url.includes('#')) {
+            const boundary=url.indexOf('#');
+            const quoted=JSON.stringify(String(key)).slice(1,-1);
+            const data=url.slice(boundary+1).replace(/fypage|\*\*|\b\w*KEY\w*\b/g,
+                token=>token==='fypage'?String(q.page):quoted);
+            const value=JSON.parse(data);
+            if (!value || typeof value!=='object') fail('rule');
+            payload='#'+JSON.stringify(value);
+            url=url.slice(0,boundary);
+        }
         const section=url.match(/\[([^\]]+)\]$/);
         if(section) url=q.page===1?section[1]:url.slice(0,-section[0].length);
-        url=url.replace(/fyclass/g,()=>key).replace(/fypage/g,String(q.page)).replace(/fyid/g,()=>key)
-            .replace(/\*\*/g,()=>encodeURIComponent(key))
-            .replace(/\b(?:\w*KEY\w*|wdKEY)\b/g,()=>encodeURIComponent(key))
-            .replace(/\{\{\s*fl\.(\w+)(?:\s*\|\|\s*['"]?([^'"}]*)['"]?)?\s*\}\}/g,(_,k,d)=>q.filters[k]??d??'');
-        return absolute(url);
+        // Expand templates before substituting input. Keywords and selected
+        // filter values are data and must never become expressions themselves.
+        url=url.replace(/fyfilter/g,()=>String(rule.filter_url||''));
+        const page=Number.isSafeInteger(q.page) && q.page>0 ? q.page : 1;
+        // Only the bounded, conventional page-offset forms. Avoid eval and
+        // leave unrelated parentheses and signed URL components intact.
+        url=url.replace(/\(\s*\(\s*fypage\s*-\s*1\s*\)\s*\*\s*(\d{1,6})\s*\)|\(\s*fypage\s*-\s*1\s*\)\s*\*\s*(\d{1,6})|\(\s*fypage\s*-\s*1\s*\)/g,
+            (_,a,b)=>String((page-1)*Number(a||b||1)));
+        url=url.replace(/fyclass|fyid|fypage|\*\*|\b\w*KEY\w*\b|\{\{\s*fl\.(\w+)(?:\s*(?:\|\||or)\s*['"]?([^'"}]*)['"]?)?\s*\}\}/g,
+            (token,k,d)=>{
+                if(k) {
+                    const value=Object.prototype.hasOwnProperty.call(filters,k)?filters[k]:null;
+                    return value==null || value==='' ? d??'' : String(value);
+                }
+                if(token==='fypage') return String(page);
+                if(token==='fyclass'||token==='fyid') return key;
+                return encodeURIComponent(key);
+            });
+        return absolute(url)+payload;
     }
     if(rule.class_name && rule.class_url) {
         const values=String(rule.class_url).split('&');
@@ -25,46 +69,63 @@ globalThis.lgRules = async function(rule,q,env,fail) {
             if (name && values[i]) classes.push({type_name:name,type_id:values[i]});
         });
     }
-    function evaluate(script, input, html, variable) {
+    async function evaluate(script, input, html, variable, player=false) {
         let answer;
         const mergeHeaders = opts => {
             if (!opts || typeof opts !== 'object') return { headers };
-            const h = { ...headers, ...(opts.headers || opts.header || {}) };
-            return { ...opts, headers: h };
+            return requestOptions(opts);
         };
         const isPostOpts = v => v && typeof v === 'object' && !Array.isArray(v) &&
             ('body' in v || 'headers' in v || 'header' in v || 'method' in v || 'data' in v || 'json' in v);
-        const local={...env, rule,input,html,HOST:host,MY_HOME:host,MY_URL:input,MY_PAGE:q.page,MY_CATE:q.value,
-            MY_FL:q.filters,KEY:q.value, VOD:{vod_id:q.value},VODS:[],TABS:[],LISTS:[],
+        const local=Object.assign(typeof script==='function' && bindings || {},env,
+            {rule,input,html,HOST:host,MY_HOME:host,MY_URL:input,MY_PAGE:q.page,MY_CATE:q.value,
+            MY_FL:filters,KEY:q.value, VOD:{vod_id:q.value},VODS:[],TABS:[],LISTS:[],
             fetch_params:{headers},rule_fetch_params:{headers},
             request:(url,options)=>env.request(url,mergeHeaders(options)),
             fetch:(url,options)=>env.request(url,mergeHeaders(options)),
             post:(url,data,extra)=>extra === undefined && isPostOpts(data)
-                ? env.request(url, mergeHeaders({ method: 'POST', ...data }))
-                : env.post(url, data, { ...headers, ...(extra || {}) }),
+                ? env.request(url, mergeHeaders({ ...data, method:'POST' }))
+                : post(url,data,extra),
             setResult:rows=>{ answer=rows;return rows; },
-            setResult2:rows=>{ answer=rows;return rows; }};
-        if(typeof script==='function') {
-            const value=script.call(local,...Object.values(local));
-            return answer!==undefined?answer:value;
+            setResult2:rows=>{ answer=rows;return rows; }});
+        const initial=local[variable];
+        function finish(result) {
+            if (answer!==undefined) return answer;
+            // A lazy rule can assign input instead of returning a value. Do not
+            // substitute the room page when the rule returned an auth message.
+            if (player && local.input!==input && (result===undefined || result===initial)) return local.input;
+            return result===undefined ? local[variable] : result;
         }
-        const body=String(script).replace(/^\s*js:/,'');
-        try {
-            const expr=new Function('__local','with(__local){return ('+body+');}');
-            const value=expr.call(local,local);
-            if(answer!==undefined) return answer;
-            if(value!==undefined) return value;
-        } catch (err) {
-            if (err && err.kind) throw err;
+        if(typeof script==='function') return finish(await script.call(local,input));
+        let body=String(script).replace(/^\s*js:/,'');
+        // A formatter in some live rules inserts spaces around the capture
+        // and '+' operator. Limit recovery to the leading room assignment on
+        // a numeric URL. Do not globally edit literals or retry a script.
+        if (player && /^https?:\/\/[^/?#\s]+\/\d+\/?(?:[?#]\S*)?$/i.test(input)) {
+            const room = String.raw`input.match(/\/ (\d + ) /`;
+            const at = body.indexOf(room);
+            if (at>=0 && at<=256 && /^\s*(?:(?:(?:var|let|const)\s+)?[\w$]+\s*=\s*)?$/.test(body.slice(0,at))
+                && /^\s*\)\s*\[\s*1\s*\]/.test(body.slice(at+room.length))) {
+                body = body.replace(room, String.raw`input.match(/\/(\d+)/`);
+            }
         }
+        let expr;
+        try { expr=new Function('__local','with(__local){return ('+body+');}'); }
+        catch (err) { if (!(err instanceof SyntaxError)) throw err; }
+        // Compile the statement form only when this was not an expression.
+        // Never execute a network call twice to guess the shape of its result.
+        if(expr) return finish(await expr.call(local,local));
         const fn=new Function('__local','with(__local){'+body+'\n;return '+variable+';}');
-        const result=fn.call(local,local);
-        return answer !== undefined ? answer : (result || local[variable]);
+        return finish(await fn.call(local,local));
     }
     function row(item) {
         return {vod_id:String(item.vod_id??item.url??item.id??''),vod_name:item.vod_name||item.title||item.name||'',
             vod_pic:item.vod_pic||item.pic_url||item.pic||item.img||'',vod_remarks:item.vod_remarks||item.desc||item.remarks||'',
-            vod_content:item.vod_content||item.content||'',vod_play_from:item.vod_play_from||'',vod_play_url:item.vod_play_url||''};
+            vod_content:item.vod_content||item.content||item.vod_blurb||'',
+            vod_tag:item.vod_tag, vod_year:item.vod_year, vod_area:item.vod_area, vod_class:item.vod_class,
+            vod_actor:item.vod_actor, vod_director:item.vod_director, vod_score:item.vod_score,
+            vod_pic_slide:item.vod_pic_slide, type_name:item.type_name,
+            vod_play_list:item.vod_play_list,vod_play_from:item.vod_play_from||'',vod_play_url:item.vod_play_url||''};
     }
     const js=s=>typeof s==='function'||typeof s==='string' && s.trim().startsWith('js:');
     function extract(raw,key) {
@@ -84,7 +145,13 @@ globalThis.lgRules = async function(rule,q,env,fail) {
         }
         if(Array.isArray(spec))spec=spec.join('');
         const keys=String(spec).split(';'), selector=keys.shift();
-        const raw=q.op==='search' && (rule.searchPost || rule.method==='POST') ? post(url,rule.searchData||rule.post||'') : get(url);
+        let raw;
+        if (q.op==='search' && (searchMethod || rule.searchPost || rule.method==='POST')) {
+            const split=searchMethod ? url.indexOf('#') : -1;
+            const data=split<0 ? rule.searchData||rule.post||'' : url.slice(split+1);
+            if (split>=0) url=url.slice(0,split);
+            raw=post(url,data);
+        } else raw=get(url);
         let values, field;
         if(selector.startsWith('json:')) {
             values=extract(JSON.parse(raw),selector.slice(5));
@@ -136,16 +203,11 @@ globalThis.lgRules = async function(rule,q,env,fail) {
             if (/^(?:https?|proxy|rtsp):\/\//i.test(text)) return {parse:0,url:text};
             return {parse:1,url:text};
         }
-        if (Array.isArray(value)) {
-            for (const item of value) {
-                if (item && typeof item === 'object' && item.url) return normalizePlay(item);
-                if (typeof item === 'string' && /^(?:https?|proxy):\/\//i.test(item)) return {parse:0,url:item};
-            }
-            return {};
-        }
+        // Preserve per-quality names, addresses and headers for the native parser.
+        if (Array.isArray(value)) return {parse:0,url:value};
         if (typeof value === 'object') {
             const url=value.url||value.playUrl||value.play_url||value.播放地址||value.地址||value.src;
-            if (url) return {...value,url:String(url),parse:value.parse??value.jx??0};
+            if (url) return {...value,url,parse:value.parse??value.jx??0};
             return value;
         }
         return {};
@@ -167,15 +229,15 @@ globalThis.lgRules = async function(rule,q,env,fail) {
         if(Array.isArray(result)||typeof result==='string') return result;
         return result||{};
     }
+    const playSpec=rule.playerContent||rule.播放||rule.三级||rule.play;
+    const lazySpec=js(rule.lazy)?rule.lazy:null;
     if(q.op==='player') {
         const input=String(q.id||q.value||'');
-        const playSpec=rule.playerContent||rule.播放||rule.三级||rule.play||(rule.lazy===true?rule.lazy:null);
-        const lazySpec=typeof rule.lazy==='function'||typeof rule.lazy==='string'&&String(rule.lazy).trim().startsWith('js:')?rule.lazy:null;
         let html='';
         if(playSpec || lazySpec) {
             let result;
-            if(lazySpec) result=await evaluate(lazySpec,input,'','VOD');
-            else if(js(playSpec)) result=await evaluate(playSpec,input,'','VOD');
+            if(lazySpec) result=await evaluate(lazySpec,input,'','VOD',true);
+            else if(js(playSpec)) result=await evaluate(playSpec,input,'','VOD',true);
             else if(typeof playSpec==='string' || Array.isArray(playSpec)) {
                 if(/^(?:https?|proxy):\/\//i.test(input)) html=get(input);
                 const nested=rule.播放||rule.三级;
@@ -192,7 +254,8 @@ globalThis.lgRules = async function(rule,q,env,fail) {
                 result={url:urlValue,parse:(playSpec.parse??playSpec.jx??0),header:playSpec.header||rule.header||headers};
             } else result={};
             const normalized=normalizePlay(result);
-            if(normalized.url||normalized.parse!=null) return normalized;
+            if(['url','urls','parse','type','msg','message','action','error','code','data','result']
+                .some(key=>Object.prototype.hasOwnProperty.call(normalized,key))) return normalized;
         }
         if(/\.(?:m3u8|mp4|flv|mpd|mkv)(?:[?#]|$)/i.test(input)) return {parse:0,url:input,header:headers};
         if(/^(?:https?|proxy):\/\//i.test(input)) return {parse:1,url:input,header:headers};
@@ -205,8 +268,21 @@ globalThis.lgRules = async function(rule,q,env,fail) {
         const vod=parse(await evaluate(spec,url,'','VOD'));
         return {list:[{...vod,vod_id:q.value}]};
     }
-    if(spec==='*' && /\.(?:m3u8|mp4|flv|mpd|mkv)(?:[?#]|$)/i.test(url)) {
-        return {list:[{vod_id:q.value,vod_name:url.split('/').pop().split('?')[0],vod_play_from:'直连',vod_play_url:'正片$'+url}]};
+    if(spec==='*') {
+        const direct=/^https?:\/\/.+\.(?:m3u8|mp4|flv|mpd|mkv)(?:[?#]|$)/i.test(url);
+        // A numeric room may also have an explicit page template. Without
+        // that declaration an opaque ID alone is not evidence of a URL.
+        const page=/^https?:\/\//i.test(String(q.value));
+        const room=/^\d{1,32}$/.test(String(q.value)) && /fyid/.test(String(rule.detailUrl||'').split(';')[0]) &&
+            /^https?:\/\/[^/?#]+[/?]/i.test(url);
+        if(!direct && !lazySpec && !js(playSpec) && !page && !room) fail('rule');
+        // A wildcard explicitly delegates a card to the player. Keep opaque
+        // IDs (including '#' and '$') intact instead of serializing a playlist.
+        const id=(page || lazySpec || js(playSpec)) && !rule.detailUrl ? String(q.value) : url;
+        if(!id || id.length>8192 || /[\u0000-\u001f]/.test(id)) fail('rule');
+        return {list:[{vod_id:q.value, vod_play_list:[{
+            from:direct?'直连':'播放', urls:[{name:'正片',url:id}]
+        }]}]};
     }
     if(!spec || typeof spec!=='object')fail('rule');
     const raw=get(url), read=key=>env.pdfh(raw,key);

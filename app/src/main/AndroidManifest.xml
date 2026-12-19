@@ -12,7 +12,7 @@
     <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
     <uses-permission android:name="android.permission.READ_MEDIA_VISUAL_USER_SELECTED" />
     <uses-permission android:name="android.permission.READ_EXTERNAL_STORAGE" android:maxSdkVersion="32" />
-    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="29" />
+    <uses-permission android:name="android.permission.WRITE_EXTERNAL_STORAGE" android:maxSdkVersion="28" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
     <uses-permission android:name="android.permission.VIBRATE" />
     <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
@@ -95,10 +95,15 @@
             </intent-filter>
             <meta-data android:name="android.appwidget.provider" android:resource="@xml/widget_hub_info" />
         </receiver>
+        <service android:name=".platform.AuthorizationService" android:exported="false"
+            android:stopWithTask="true" android:foregroundServiceType="shortService" />
         <service android:name=".link.LinkService" android:exported="false" android:foregroundServiceType="connectedDevice" />
         <service android:name=".player.TransferService" android:exported="false" android:foregroundServiceType="dataSync" />
         <service android:name=".catalog.DirectoryService" android:process=":directory" android:isolatedProcess="true" android:exported="false" />
         <service android:name=".catalog.NativeDirectoryService" android:process=":directory_native" android:exported="false" />
+        <activity android:name=".catalog.DirectoryDialogActivity" android:process=":directory_native"
+            android:exported="false" android:excludeFromRecents="true" android:theme="@style/Theme.Cinema.Directory"
+            android:configChanges="orientation|screenSize|smallestScreenSize|keyboardHidden|uiMode" />
         <service android:name=".player.PlaybackService" android:exported="false" android:foregroundServiceType="mediaPlayback">
             <intent-filter><action android:name="androidx.media3.session.MediaSessionService" /></intent-filter>
         </service>

@@ -7,15 +7,15 @@ import java.security.MessageDigest
 import java.util.zip.ZipFile
 import java.util.zip.ZipInputStream
 
-/** The subscription check detects a mismatched download. Only the user's confirmation
- * pins the SHA-256 of the exact bytes that can enter the isolated process. */
+/** A declared checksum must match. Local auto-approval and peer confirmation both
+ * pin the SHA-256 of the exact bytes that can enter the isolated process. */
 internal class DirectoryPackage private constructor(val address: String, val digest: String, private val algorithm: String) {
     val https: String get() {
         if (!address.web() || !Net.isPublicEndpoint(address)) throw UserProblem("此地址不能在线获取，请选择本地 JAR")
         return if (address.startsWith("http://",true)) "https://"+address.substring(7) else address
     }
-    /** An explicitly imported repository may be served over plain HTTP; its bytes are
-     * still pinned by the user-confirmed SHA-256 before entering the isolated process. */
+    /** An explicitly imported local repository may use HTTP. Declared checksums and
+     * the pinned SHA-256 still apply before entering the isolated process. */
     fun fetchAddress(allowPlain: Boolean): String {
         if (!address.web() || address.length > 4096) throw UserProblem("此地址不能在线获取，请选择本地 JAR")
         if (allowPlain) return address
@@ -31,11 +31,11 @@ internal class DirectoryPackage private constructor(val address: String, val dig
         return sha
     }
 
-    fun verify(bytes: ByteArray, strictChecksum: Boolean = true): String {
+    fun verify(bytes: ByteArray): String {
         val offset = zipOffset(bytes)
         if (bytes.size !in 8..DirectoryHost.MAX_JAR || offset < 0)
             throw UserProblem("未读到 Android JAR，请检查组件地址")
-        val sha = if (strictChecksum) verifyChecksum(bytes) else runCatching { verifyChecksum(bytes) }.getOrDefault(bytes.sha256())
+        val sha = verifyChecksum(bytes)
         var dex = false
         try {
             // Fast central-directory inspection avoids full-stream decompression on CPU.

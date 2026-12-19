@@ -39,6 +39,60 @@ class PublicLookupTest {
         assertEquals(listOf(public),lookup.lookup("www.example.org"))
         assertEquals(1,calls)
     }
+    @Test fun configuredResolverCanBootstrapOnlyItsOwnPublicEndpoint() {
+        val host = "dns.alidns.com"
+        assertEquals(listOf(public),PublicLookup.bootstrap("ali",host,dns { listOf(public) }))
+        for (system in listOf(dns { listOf(alias) },dns { throw UnknownHostException() })) {
+            val ips = PublicLookup.bootstrap("ali",host,system)
+            assertEquals(listOf("223.5.5.5","223.6.6.6"),ips.map { it.hostAddress })
+            assertTrue(ips.all(Net::publicAddress))
+        }
+        for (unsafe in listOf(listOf(local),listOf(alias,public),listOf(local,alias)))
+            assertThrows(UnknownHostException::class.java) { PublicLookup.bootstrap("ali",host,dns { unsafe }) }
+        for ((provider,target) in listOf("system" to host,"dnspod" to host,"dnspod" to "doh.pub",
+            "ali" to "other.com","ali" to "localhost","114" to host))
+            assertThrows(UnknownHostException::class.java) { PublicLookup.bootstrap(provider,target,dns { listOf(alias) }) }
+    }
+
+    @Test fun builtHttpsResolverRetainsItsRestrictedBootstrap() {
+        // Verify the actual OkHttp client created by the DoH builder, without a
+        // network request. The builder can replace the provided client's DNS.
+        for ((id,host) in listOf("ali" to "dns.alidns.com","dnspod" to "doh.pub")) {
+            val calls = mutableListOf<String>()
+            val service = PublicLookup.resolver(id,dns { calls += it; listOf(alias) })
+                as okhttp3.dnsoverhttps.DnsOverHttps
+            assertEquals(host,service.url.host)
+            assertTrue(service.url.isHttps)
+            val strategy = service.client.dns
+            assertNotSame(Dns.SYSTEM,strategy)
+            assertThrows(UnknownHostException::class.java) { strategy.lookup("other.example.org") }
+            assertTrue(calls.isEmpty())
+            if (id=="ali") assertEquals(listOf("223.5.5.5","223.6.6.6"),strategy.lookup(host).map { it.hostAddress })
+            else assertThrows(UnknownHostException::class.java) { strategy.lookup(host) }
+            assertEquals(listOf(host),calls)
+        }
+    }
+
+    @Test fun componentClientKeepsPublicAndSystemResolversSeparate() {
+        val outside = mutableListOf<String>()
+        val inside = mutableListOf<String>()
+        val resolver = cn.liuguang.cinema.catalog.DirectoryLookup(
+            dns { outside += it; listOf(public) }, dns { inside += it; listOf(local) })
+        assertEquals(listOf(public),resolver.lookup("Video.Example.Org."))
+        val lan = listOf("intranet","router.local","server.lan","host.home.arpa","127.0.0.1","192.168.1.2","::1")
+        lan.forEach { assertEquals(listOf(local),resolver.lookup(it)) }
+        assertEquals(listOf("video.example.org"),outside)
+        assertEquals(lan,inside)
+        val client = okhttp3.OkHttpClient.Builder().dns(resolver).build()
+        try {
+            com.github.catvod.crawler.Spider.installDirectoryTransport(client)
+            assertSame(resolver,com.github.catvod.crawler.Spider.safeDns())
+            assertSame(client,com.github.catvod.net.OkHttp.client())
+        } finally {
+            com.github.catvod.crawler.Spider.installDirectoryTransport(null)
+        }
+    }
+
     @Test fun failureAndExpiryNeverCachePrivateData() {
         var now = 0L
         var n = 0

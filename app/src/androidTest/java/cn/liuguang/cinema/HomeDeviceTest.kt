@@ -26,7 +26,8 @@ class HomeDeviceTest {
     private val live = "file:live-test"
     private val dead = box.replace("box.json","gone.json")
     private val slow = box.replace("box.json","slow-box.json")
-    private val fixtures = setOf(box,live,dead,slow)
+    private val menus = "file:qa-menus"
+    private val fixtures = setOf(box,live,dead,slow,menus)
     private fun ready(block: CinemaModel.() -> Boolean) {
         ui.waitUntil(timeoutMillis = 16000L) { model.block() }
         ui.waitForIdle()
@@ -44,6 +45,11 @@ class HomeDeviceTest {
     @After fun removeFixtures() {
         if (InstrumentationRegistry.getArguments().getString("catalog") != "1" ||
             !BuildConfig.DEBUG || !ui.activity.packageName.endsWith(".debug")) return
+        val sites = model.catalog.entries.value.filter { it.origin in fixtures }.flatMap { it.sites }.map { it.hash }.toSet()
+        ui.runOnIdle {
+            PlaybackService.instance.value?.takeIf { it.current?.film?.site in sites }?.end()
+            model.message = ""
+        }
         for (repo in model.catalog.entries.value.filter { it.origin in fixtures }) {
             ui.runOnIdle { model.remove(repo) }
             ready { catalog.entries.value.none { it.origin == repo.origin } && !page.loading }
@@ -143,6 +149,148 @@ class HomeDeviceTest {
         }
     }
 
+    @Test fun emptyServerShortcutOpensOnlyItsOwnConnectionForm() {
+        check(ui.activity.packageName=="cn.liuguang.cinema.qa.debug" && android.os.Build.FINGERPRINT.contains("sdk"))
+        check(Account.read(model.store).isEmpty())
+        loadFilms()
+        val original = requireNotNull(model.selected)
+        val rows = """{"sites":[{"key":"s1","name":"入口甲","type":3,"api":"csp_EmbyDiyGuard"},
+            {"key":"s2","name":"入口乙","type":3,"api":"csp_WebDAVGuard"}]}"""
+        ui.runOnIdle { model.importSource(live,rows) }
+        ready { !busy && catalog.entries.value.any { it.origin==live } }
+        ui.runOnIdle { model.go(Screen.Home) }
+        for ((id,name) in listOf("s1" to "Emby","s2" to "WebDAV")) {
+            val site = model.catalog.sites().single { it.key==id }
+            ui.runOnIdle { model.chooseSite(site) }
+            ready { screen==Screen.Server && toolProvider==null }
+            ui.onNodeWithText("连接$name").assertIsDisplayed()
+            ui.onNodeWithText("服务器地址").assertExists()
+            ui.onNodeWithContentDescription("关闭").performClick()
+            ui.waitUntil(5000) { ui.onAllNodesWithText("连接$name").fetchSemanticsNodes().isEmpty() }
+            ui.runOnIdle { model.back() }
+            ready { screen==Screen.Home }
+            assertEquals(original.hash,model.selected?.hash)
+            assertTrue(Account.read(model.store).isEmpty())
+        }
+        report("Only the requested Emby and WebDAV forms opened. Back preserved the movie source, no account added")
+    }
+
+    @Test fun explicitCatalogRefreshReadsNativeHomeAgain() {
+        loadFilms()
+        val before = counters().getInt("browse")
+        ui.runOnIdle { model.load() }
+        ready { !page.loading && page.problem.isEmpty() }
+        assertEquals(before + 1,counters().getInt("browse"))
+        assertTrue(model.page.current.films.all { it.site == model.selected?.hash })
+    }
+    @Test fun independentCommandsAndCategoryCardsKeepSearchAndDoNotOpenDetails() {
+        val api = box.replace("box.json","cms/1")
+        ui.runOnIdle {
+            model.importSource(menus,"""{"sites":[{"key":"menu-1","type":4,"name":"目录","api":"$api","searchable":1}]}""")
+        }
+        ready { !busy && !page.loading && selected?.key=="menu-1" }
+        val site = model.selected!!
+        val before = counters().getInt("detail")
+        ui.runOnIdle { model.go(Screen.Search); model.searchFor("目录指令测试",site.hash) }
+        ready { !search.loading && search.results.size==4 }
+        val hits = model.search.results
+        assertNull(model.spiderAction)
+        assertEquals(4,hits.distinctBy { it.identity }.size)
+        assertEquals(2,hits.count { it.isCatalogAction })
+        val command = hits.single { it.name=="显示提示" }
+        ui.runOnIdle { model.open(command) }
+        ready { spiderAction != null }
+        ui.waitUntil(6000) { ui.onAllNodesWithText("来自模拟站点的提示").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("来自模拟站点的提示").assertIsDisplayed()
+        ui.runOnIdle { model.dismissSpiderAction() }
+        ready { screen==Screen.Search && spiderAction==null }
+        ui.runOnIdle { model.open(hits.single { it.name=="受限操作" }) }
+        ui.waitUntil(6000) { ui.onAllNodesWithText("该操作需要本站提供同源公开地址").fetchSemanticsNodes().isNotEmpty() }
+        ui.runOnIdle { model.dismissSpiderAction() }
+        ready { screen==Screen.Search && spiderAction==null }
+        val folder = hits.single { it.isCatalogFolder }
+        ui.runOnIdle { model.open(folder) }
+        ready { screen==Screen.Folder }
+        ui.waitUntil(8000) { ui.onAllNodesWithText("子目录").fetchSemanticsNodes().isNotEmpty() }
+        ui.runOnIdle { assertTrue(model.back()) }
+        ready { screen==Screen.Search }
+        assertSame(site,model.selected)
+        assertEquals(hits,model.search.results)
+        assertEquals(before,counters().getInt("detail"))
+    }
+
+    @Test fun browseNestedFolderFromSearchAndReturnWithoutChangingHome() {
+        loadFilms()
+        val selected=model.selected
+        val home=model.page
+        val site=model.catalog.sites().single { it.key=="local-1" }
+        fun visible(label: String) {
+            ui.waitUntil(8000) { ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithText(label).assertIsDisplayed()
+        }
+        ui.runOnIdle { model.go(Screen.Search); model.searchFor("目录测试",site.hash) }
+        ready { !search.loading && search.results.size==1 }
+        val started=model.search.started
+        val count=counters().getInt("search")
+        val hit=model.search.results.single()
+        assertEquals("folder",hit.vodTag)
+        ui.runOnIdle { model.open(hit) }
+        ready { screen==Screen.Folder }
+        visible("子目录")
+        ui.onNodeWithText("子目录").performClick()
+        visible("星际环游")
+        ui.onNodeWithText("加载更多").performClick()
+        visible("林间漫步")
+        ui.onAllNodesWithText("星际环游").assertCountEquals(1)
+        val before=counters().getInt("browse")
+        ui.onNodeWithContentDescription("刷新目录").performClick()
+        ui.waitUntil(6000) { ui.onAllNodesWithText("林间漫步").fetchSemanticsNodes().isEmpty() }
+        assertTrue(counters().getInt("browse")>before)
+        ui.runOnIdle { assertTrue(model.back()) }
+        visible("延时目录")
+        val refreshed=counters().getInt("browse")
+        ui.onNodeWithText("延时目录").performClick()
+        ui.waitUntil(5000) { counters().getInt("browse")>refreshed }
+        ui.runOnIdle { assertTrue(model.back()) }
+        visible("子目录")
+        SystemClock.sleep(1480)
+        ui.onNodeWithText("返回父目录").assertDoesNotExist()
+        ui.onNodeWithText("子目录").assertIsDisplayed()
+        ui.runOnIdle { assertTrue(model.back()) }
+        ready { screen==Screen.Search }
+        assertEquals(started,model.search.started)
+        assertEquals(hit,model.search.results.single())
+        assertEquals(count,counters().getInt("search"))
+        assertSame(selected,model.selected)
+        assertSame(home,model.page)
+    }
+
+    @Test fun repositorySwitchRestartsSearchAndClearsOldScope() {
+        loadFilms()
+        val first = requireNotNull(model.selected)
+        ui.runOnIdle { model.importSource(live,"""{"sites":[{"key":"other","name":"另一仓","type":1,"api":"http://10.0.2.2:41792/cms/1"}]}""") }
+        ready { !busy && selected?.key == "other" && !page.loading }
+        val other = requireNotNull(model.selected)
+        ui.runOnIdle { model.select(first); model.searchFor("海的尽头是灯塔",first.hash) }
+        ready { !search.loading && search.results.isNotEmpty() }
+        val started = model.search.started
+        ui.runOnIdle { model.select(other) }
+        ready { !search.loading && search.started > started && search.results.isNotEmpty() }
+        assertEquals("",model.searchScope)
+        assertEquals(model.catalog.generation.value,model.search.revision)
+        assertTrue(model.search.results.any { it.site == other.hash })
+        assertTrue(model.search.results.any { it.site == first.hash })
+    }
+    @Test fun detailAutomaticallyFindsVerifiedSourcesWithoutDelayingEpisodes() {
+        loadFilms()
+        ui.runOnIdle { model.open(model.page.current.films.first()) }
+        ready { detail?.loading == false && detail?.film?.lines?.isNotEmpty() == true }
+        ready { detail?.finding == false && detail?.alternatives?.isNotEmpty() == true }
+        assertTrue(model.detail!!.alternatives.all { it.sameWorkAs(model.detail!!.film) && it.lines.isNotEmpty() })
+        ui.runOnIdle { model.chooseLine(1) }
+        assertEquals(1,model.detail!!.line)
+        assertEquals(0,model.detail!!.index)
+    }
     @Test fun firstLaunchWithoutRepository() {
         ui.onNodeWithTag("vod-empty").assertIsDisplayed()
         ui.onNodeWithText("导入片源").assertHasClickAction()
@@ -582,6 +730,100 @@ class HomeDeviceTest {
         }
     }
 
+    @Test fun automaticRoutesRecoverMissingUrlAtTheMatchingEpisodeOnly() {
+        val origin = "http://10.0.2.2:41792"
+        ui.runOnIdle {
+            preferences.set(model.store,"decoder" to "soft","routes" to "auto")
+            model.importSource(live,"""{"sites":[
+                {"key":"auto-route","name":"剧场","type":4,"api":"$origin/type4?seed=value","ext":"站点 4 + /"}
+            ]}""")
+        }
+        ready { selected?.key=="auto-route" && !page.loading && page.current.films.isNotEmpty() }
+        val source = model.page.current.films.first()
+        val film = source.copy(lines=listOf(
+            Line("空地址",listOf(Episode("第02集","missing2"))),
+            Line("其他集",listOf(Episode("第1集","never-request-this"))),
+            Line("剧场",listOf(Episode("第1集","ep_1 +& /"),Episode("第2集","ep_2 +& /")))))
+        val prior = counters().getInt("play")
+        val start = Playback(film,start=2400)
+        try {
+            runBlocking { model.catalog.preparePlayback(start,recoverEmpty=false) }
+            fail("Manual mode must not switch lines")
+        } catch (_: EmptyPlaybackAddress) { }
+        assertEquals(prior+1,counters().getInt("play"))
+        ui.runOnIdle { model.play(start) }
+        ready { screen==Screen.Player && playback?.line==2 && playback?.index==1 }
+        val request = requireNotNull(model.playback)
+        assertEquals(2400L,request.start)
+        assertEquals(2,request.streams.size)
+        assertFalse(request.headers.keys.any { it.equals("X-Empty",true) })
+        assertTrue(request.stream.contains("/t42/"))
+        ui.waitUntil(12_000) {
+            ui.runOnUiThread {
+                PlaybackService.instance.value?.let {
+                    it.player.volume = 0f
+                    it.player.currentPosition>3400 && (it.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0)>5
+                } == true
+            }
+        }
+        assertEquals(prior+3,counters().getInt("play"))
+        report("Missing URL: manual stopped after one request. Auto skipped the wrong episode, kept 2400 ms, opened the two correct qualities and decoded video")
+    }
+
+    private fun unavailableMedia(code: Int) {
+        ui.runOnIdle {
+            preferences.set(model.store,"decoder" to "soft","routes" to "auto","engine" to "exo")
+            model.importSource(live,"""{"sites":[
+                {"key":"http-$code","name":"剧场","type":4,"api":"http://10.0.2.2:41792/type4?seed=value","ext":"站点 4 + /"}
+            ]}""")
+        }
+        ready { selected?.key=="http-$code" && !page.loading && page.current.films.isNotEmpty() }
+        val film = model.page.current.films.first().copy(lines=listOf(
+            Line("首选",listOf(Episode("第02集","bad$code"))),
+            Line("其他集",listOf(Episode("第1集","never-request-this"))),
+            Line("空地址",listOf(Episode("第2集","missing2"))),
+            Line("剧场",listOf(Episode("第1集","ep_1 +& /"),Episode("第2集","ep_2 +& /")))))
+        val prior = counters()
+        ui.runOnIdle { model.play(Playback(film,start=2400)) }
+        ready { screen == Screen.Player && playback != null }
+        ui.waitUntil(16_000) {
+            ui.runOnUiThread {
+                PlaybackService.instance.value?.let { engine ->
+                    engine.player.volume = 0f
+                    if (code == 403) engine.failure.isNotBlank()
+                    else engine.current?.line == 3 && model.playback?.line == 3 &&
+                        engine.player.currentPosition > 3400 && (engine.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0)>5
+                } == true
+            }
+        }
+        val resolved = requireNotNull(model.playback)
+        if (code == 403) {
+            assertEquals(0,resolved.line)
+            assertTrue(resolved.stream.endsWith("/403.mp4"))
+        } else {
+            assertEquals(1,resolved.index)
+            assertEquals(setOf(0,2),resolved.unavailableLines)
+            assertEquals(2400L,resolved.start)
+            assertEquals(2,resolved.streams.size)
+            assertTrue(resolved.stream.contains("/t42/"))
+            assertFalse(resolved.headers.keys.any { it.equals("X-Empty",true) || it.equals("X-First-Only",true) })
+        }
+        // Wait beyond the automatic redirect delay to catch stale work reopening the original.
+        SystemClock.sleep(600)
+        val now = counters()
+        assertTrue(now.getInt("broken") > prior.getInt("broken"))
+        assertEquals(prior.getInt("play") + (if (code == 403) 1 else 3),now.getInt("play"))
+        assertEquals(prior.getInt("wrong"),now.getInt("wrong"))
+        ui.runOnIdle {
+            assertEquals(resolved.line,PlaybackService.instance.value?.current?.line)
+            assertEquals(resolved.line,model.playback?.line)
+        }
+        report("HTTP $code route=${resolved.line} attempts=${now.getInt("play")-prior.getInt("play")} start=${resolved.start} wrong=0")
+    }
+
+    @Test fun playerRecovers404AndEmptyWithoutReopeningFailedLines() = unavailableMedia(404)
+    @Test fun playerStopsAt403WithoutRequestingAnotherLine() = unavailableMedia(403)
+
     @Test fun t4PlaybackAndLateResults() {
         val origin = "http://10.0.2.2:41792"
         ui.runOnIdle {
@@ -632,7 +874,7 @@ class HomeDeviceTest {
             item to engine.player.currentPosition
         }
         val beforeSwitch=counters().getInt("play")
-        ui.onNode(hasText("画质") or hasContentDescription("清晰度与音轨") or hasContentDescription("画质")).performScrollTo().performClick()
+        ui.onNode(hasText("画质") or hasContentDescription("清晰度与音轨") or hasContentDescription("画质")).assertIsDisplayed().performClick()
         ui.onNodeWithText("节省流量").performScrollTo().performClick()
         ui.waitUntil(12_000) {
             ui.runOnUiThread {
@@ -713,6 +955,8 @@ class HomeDeviceTest {
             model.play(Playback(singleFilm("本地验收","https://drive.uc.cn/s/fixture","direct")))
         }
         ready { shareInput?.contains("drive.uc.cn") == true }
+        ui.onNodeWithText("用UC 浏览器授权").assertExists()
+        ui.onNodeWithContentDescription("返回").performClick()
         ui.onNodeWithText("UC 网盘分享").assertIsDisplayed()
         assertTrue(model.catalog.entries.value.isEmpty())
         assertNull(PlaybackService.instance.value?.current)

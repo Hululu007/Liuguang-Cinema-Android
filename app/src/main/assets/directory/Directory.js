@@ -235,6 +235,9 @@
           'if(typeof module.exports==="function"||Object.keys(module.exports).length)return module.exports;'+
           'return {'+expose+'};}');
         const value=factory(scope);
+        // Direct rule functions close over this particular script scope.
+        // Bind input and result slots there, without writing any VM globals.
+        if (value?.__rule) return {__rule:value.__rule,bindings:scope};
         if (typeof value==='function') { try { return new value(); } catch (_) { return value; } }
         return value;
     }
@@ -292,7 +295,7 @@
         const env=context();
         let provider=await load(q.extra || q.main,env);
         if (provider?.__rule) {
-            const result=await globalThis.lgRules(provider.__rule,q,env,fail);
+            const result=await globalThis.lgRules(provider.__rule,q,env,fail,provider.bindings);
             if (q.op==='proxy') return proxyResult(result);
             if (q.op==='player') return normalizePlayer(result);
             return result;
@@ -366,7 +369,12 @@
             if (missing) { state={state:'get',url:missing.url,headers:missing.headers,method:missing.method,
                 body:missing.body, local:snapshot}; return; }
             if (error) {
-                state={state:error.kind || (error instanceof SyntaxError?'syntax':'error'), local:snapshot}; return;
+                // Never return script messages, stack traces, addresses or variable
+                // names across the sandbox boundary.
+                const fallback=error instanceof SyntaxError?'syntax':error instanceof ReferenceError?'reference':
+                    error instanceof TypeError?'type':error instanceof RangeError?'range':'error';
+                state={state:error.kind || fallback, local:snapshot};
+                return;
             }
             let packed;
             if (job.op==='live' || job.op==='action') packed=typeof result==='string'?result:String(result==null?'':result);

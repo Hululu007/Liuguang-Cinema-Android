@@ -2,6 +2,14 @@
 
 [MIT](LICENSE) 适用于本项目原创代码。应用不内置视频订阅、第三方站点代码、网盘凭据或厂商授权包。开源库、字体、站点与外部服务分别适用各方的许可与条款。内置文档在「我的 → 关于流光影院 → 第三方许可原文」离线阅读，原文也在[源码树](app/src/main/assets/legal/第三方许可原文.md)中。
 
+## 电视搜索读音表
+
+电视端离线拼音索引使用 [Unicode 17.0.0 Unihan](https://www.unicode.org/Public/17.0.0/ucd/Unihan.zip) 的 kMandarin、kHanyuPinlu 和 kXHC1983 数据，按 Unicode License v3 分发。索引去掉声调、合并重复读音，保留常见多音字。转换程序见 [New-MandarinIndex.ps1](scripts/New-MandarinIndex.ps1)，许可全文收录在应用内。
+
+## SharedViewKit
+
+扫码入口使用金标联盟 [SharedViewDemo](https://gitee.com/itgsa_sharedviewkit/SharedViewDemo) 中的 SharedViewKit 1.0.0.5。参考工程采用 MIT 许可，版权归金标联盟所有。原文收录在应用内许可页。按上游提交 `f7b128fb78b348d89b476ed27e837fe12ce992a4` 固定构件，通过 `scripts/Get-SharedViewKit.ps1` 验证 SHA-256 后使用。源码库不提交下载的 AAR。
+
 ## 播放器原生库
 
 应用使用 FFmpeg 项目代码，FFmpeg 采用 LGPL 2.1 或更高版本。与 3.0.2 安装包配套的[原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.2/Liuguang-Cinema-Android-3.0.2-native-sources.zip)和校验值随 APK 一同发布。允许依照适用的开源许可证修改、替换相应库，及为调试这些修改所必需的逆向工程。

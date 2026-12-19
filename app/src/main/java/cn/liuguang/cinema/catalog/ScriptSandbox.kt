@@ -74,14 +74,15 @@ internal object ScriptSandbox {
             fresh
         }
         try {
-            if (!box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION) ||
-                !box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_MAX_HEAP_SIZE) ||
-                !box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_EVALUATE_WITHOUT_TRANSACTION_LIMIT))
-                throw UserProblem("请更新系统 WebView 以支持隔离目录")
-            val params = IsolateStartupParameters().apply {
-                setMaxHeapSizeBytes(if (source.python) 64L*MB else 40L*MB)
-                setMaxEvaluationReturnSizeBytes(2*MB)
-            }
+            fun unsupported(): Nothing = throw UserProblem("请更新系统 WebView 以支持隔离目录")
+            if (!box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_TERMINATION)) unsupported()
+            val params = IsolateStartupParameters()
+            if (box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_ISOLATE_MAX_HEAP_SIZE)) {
+                params.setMaxHeapSizeBytes(if (source.python) 64L*MB else 40L*MB)
+            } else unsupported()
+            if (box.isFeatureSupported(JavaScriptSandbox.JS_FEATURE_EVALUATE_WITHOUT_TRANSACTION_LIMIT)) {
+                params.setMaxEvaluationReturnSizeBytes(2*MB)
+            } else unsupported()
             box.createIsolate(params).use { isolate ->
                 suspend fun evaluate(code: String): String {
                     currentCoroutineContext().ensureActive()
@@ -140,6 +141,9 @@ internal object ScriptSandbox {
                         "missing" -> throw UserProblem("此脚本未提供该目录操作")
                         "rule" -> throw UserProblem("此站点使用未支持的网页规则，请切换站点")
                         "syntax" -> throw UserProblem("${source.typeName} 脚本格式或语言版本不兼容")
+                        "reference" -> throw UserProblem("${source.typeName} 脚本依赖的函数或变量不可用")
+                        "type" -> throw UserProblem("${source.typeName} 脚本读取到的数据格式不匹配")
+                        "range" -> throw UserProblem("${source.typeName} 脚本超出可处理范围")
                         else -> throw UserProblem("${source.typeName} 站点未能读取此目录")
                     }
                 }

@@ -93,8 +93,10 @@ import androidx.compose.ui.platform.testTag
             }
         }
     }
-    LaunchedEffect(source, force) {
-        if (source == null) return@LaunchedEffect
+    val activePage = model.showing(Screen.Live)
+    var loaded by remember(source) { mutableIntStateOf(-1) }
+    LaunchedEffect(source,force,activePage) {
+        if (!activePage || source == null || loaded == force) return@LaunchedEffect
         val activeForce = force
         busy = true
         error = ""
@@ -114,10 +116,11 @@ import androidx.compose.ui.platform.testTag
                 val guides = LiveCodec.guideFrom(guide,source.fromPeer && override.isBlank())
                 epg = withContext(Dispatchers.Default) { guides.groupBy { it.channel } }
             } catch (ex: Exception) { if (ex is CancellationException) throw ex else epgError = "节目单更新失败，直播可继续使用" }
+            loaded = activeForce
         } catch (ex: Exception) { if (ex is CancellationException) throw ex else error = ex.forUser() }
         finally { busy = false }
     }
-    LaunchedEffect(Unit) { while (isActive) { now = System.currentTimeMillis(); delay(30000) } }
+    LaunchedEffect(activePage) { while (activePage && isActive) { now = System.currentTimeMillis(); delay(30000) } }
     val groups = remember(list) { (listOf("全部", "收藏") + list.map { it.group }).distinct() }
     val filter = query.trim()
     val matches by produceState<Map<String,Programme>>(emptyMap(),epg,filter,now) {
@@ -160,7 +163,7 @@ import androidx.compose.ui.platform.testTag
     fun openFile() {
         runCatching { selectFile.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") }
     }
-    BackHandler(selected != null && !dual || search) {
+    BackHandler(activePage && (selected != null && !dual || search)) {
         if (!dual && selected != null) pick = "" else { search = false; query = ""; pick = ""; jump = null }
     }
     if (!layout.rail && source == null) {
@@ -175,7 +178,7 @@ import androidx.compose.ui.platform.testTag
             LazyColumn(Modifier.fillMaxSize(),state,contentPadding = PaddingValues(bottom = phoneDockClearance)) {
                 item {
                     RoomCover("television","电视直播","M3U  ·  TXT  ·  XMLTV",
-                        mark = { BroadcastDate(now) },
+                        mark = { BroadcastDate(now,it) },
                         footer = { CinemaButton("订阅直播链接",Icons.Outlined.AddLink) { validation = ""; adding = true } })
                 }
                 item {
@@ -204,7 +207,7 @@ import androidx.compose.ui.platform.testTag
         val state = key(source.key,search) { rememberLazyListState() }
         val openGuide = { edited = override; editGuide = true }
         val focus = remember { FocusRequester() }
-        LaunchedEffect(search,selected) { if (search && selected == null) focus.requestFocus() }
+        LaunchedEffect(search,selected,activePage) { if (activePage && search && selected == null) focus.requestFocus() }
         val showAfter = later && !search && epg.isNotEmpty()
         val clock = prior?.let { ch -> programmes(ch).firstOrNull { now in it.start until it.end } }
         val numbers = remember(list) { list.mapIndexed { i,ch -> ch.key to (i+1) }.toMap() }
@@ -246,7 +249,7 @@ import androidx.compose.ui.platform.testTag
                         prior != null -> "上次收看  ·  " + prior.group
                         list.isEmpty() -> ""
                         else -> "${list.size} 个频道  ·  $savedCount 个收藏"
-                    },compact = true,mark = { BroadcastDate(now) },tools = {
+                    },compact = true,mark = { BroadcastDate(now,it) },tools = {
                         LensButton(Icons.Outlined.Search,"搜索频道") { group = "全部";search = true }
                         LensButton(Icons.Outlined.Refresh,"刷新频道") { force++ }
                         LensButton(Icons.Outlined.Add,"添加直播源") { validation = ""; adding = true }
@@ -318,8 +321,8 @@ import androidx.compose.ui.platform.testTag
         val guide = { edited = override; editGuide = true }
         val numbers = remember(list) { list.mapIndexed { i,ch -> ch.key to (i+1) }.toMap() }
         val mainList = active == null || split
-        LaunchedEffect(search,mainList) {
-            if (search && mainList) { withFrameNanos { }; runCatching { focus.requestFocus() } }
+        LaunchedEffect(search,mainList,activePage) {
+            if (activePage && search && mainList) { withFrameNanos { }; runCatching { focus.requestFocus() } }
         }
         Column(Modifier.fillMaxSize().padding(horizontal = layout.edge)
             .padding(bottom=if(layout.tablet) 4.dp else 0.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {

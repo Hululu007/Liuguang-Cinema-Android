@@ -20,35 +20,52 @@ import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+internal data class DiscoveryRows(val titles: List<DiscoveryTitle>,val retry: (() -> Unit)? = null)
 
 @Composable internal fun discoveryRows(
     model: CinemaModel, term: String, edited: Boolean, popular: Boolean, suggest: Boolean
-): List<DiscoveryTitle> {
+): DiscoveryRows {
     val store=model.store
     val discovery=model.discovery
-    val list=if(popular) {
-        val rows by produceState(emptyList<DiscoveryTitle>(),discovery) {
-            value=discovery.popular { store.flag(FilmDiscovery.POPULAR) && !store.flag("private") }
+    var retry by remember(discovery,popular) { mutableIntStateOf(0) }
+    val list = if (popular) key(retry) {
+        val rows by produceState<List<DiscoveryTitle>?>(null,discovery) {
+            value=discovery.popular(retry > 0) { store.flag(FilmDiscovery.POPULAR) && !store.flag("private") }
         }
         rows
+    } else null
+    val revision by store.revision.collectAsState()
+    val generation by model.catalog.generation.collectAsState()
+    val library = if (suggest && edited && term.isNotBlank()) key(revision) {
+        val saved by produceState<List<Film>>(emptyList(),store) {
+            value=withContext(Dispatchers.Default) {
+                if (store.flag("private")) emptyList() else store.bookmarked("history") + store.bookmarked("favorites")
+            }
+        }
+        saved
     } else emptyList()
-    val hints=if(suggest && edited && FilmDiscovery.canSuggest(term)) key(term) {
-        val rows by produceState(emptyList<DiscoveryTitle>(),discovery) {
-            delay(550)
-            value=discovery.hints(term) { store.flag(FilmDiscovery.SUGGEST) && !store.flag("private") }
+    val scope = model.searchScope
+    val hints=if(suggest && edited && term.isNotBlank()) key(term,scope,model.searchSubset,revision,generation,library) {
+        val names by produceState(model.instantPredictions(term,scope,library=library)) {
+            delay(360)
+            model.streamPredictions(term,scope,library) { value=it }
         }
-        rows
+        names.map { DiscoveryTitle(it,"","",it) }
     } else emptyList()
     return remember(list,term,hints) {
-        (hints+list.filter { term.isBlank() || it.title.contains(term,true) })
+        val titles = (hints+list.orEmpty().filter { term.isBlank() || it.title.contains(term,true) })
             .distinctBy { it.id }.distinctBy { it.title }.take(if(term.isBlank()) 12 else 6)
+        DiscoveryRows(titles,if (term.isBlank() && list?.isEmpty() == true) ({ retry++ }) else null)
     }
 }
 
 @Composable internal fun DiscoveryShelf(rows: List<DiscoveryTitle>,popular: Boolean,submit: (String)->Unit) {
     val tv=LocalLayout.current.tv
     Column(verticalArrangement=Arrangement.spacedBy(8.dp)) {
-        Text(if(popular) "豆瓣热门电影" else "豆瓣片名建议",style=typography.titleMedium,fontWeight=FontWeight.Bold)
+        Text(if(popular) "豆瓣热门电影" else "搜索建议",style=typography.titleMedium,fontWeight=FontWeight.Bold)
         LazyRow(horizontalArrangement=Arrangement.spacedBy(8.dp),contentPadding=PaddingValues(2.dp)) {
             itemsIndexed(rows,key={ _,row->row.id }) { index,row ->
                 Row(Modifier.widthIn(max=if(tv) 320.dp else 236.dp).heightIn(min=if(tv) 54.dp else 48.dp)

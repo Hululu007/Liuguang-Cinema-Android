@@ -25,10 +25,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.TextView
-import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
-import androidx.core.view.WindowInsetsCompat
-import androidx.core.view.WindowInsetsControllerCompat
+import cn.liuguang.cinema.platform.insetDarkControls
 import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.QrReader
 import com.journeyapps.barcodescanner.CaptureActivity
@@ -55,6 +52,11 @@ class QrScannerActivity : CaptureActivity() {
     private var defaultPrompt = "将二维码放入取景框内，自动识别"
     private var hintTask: Runnable? = null
 
+    override fun finish() {
+        if (!isFinishing) ScannerMotion.returning(this)
+        super.finish()
+    }
+
     override fun initializeContent(): DecoratedBarcodeView {
         setContentView(R.layout.activity_qr_scanner)
         return findViewById(R.id.zxing_barcode_scanner)
@@ -62,18 +64,10 @@ class QrScannerActivity : CaptureActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        if (Build.VERSION.SDK_INT >= 29) window.isNavigationBarContrastEnforced = false
-        WindowInsetsControllerCompat(window, window.decorView).apply {
-            isAppearanceLightStatusBars = false
-            isAppearanceLightNavigationBars = false
-        }
-        findViewById<View>(R.id.qrRoot)?.let { root ->
-            ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
-                val bars = insets.getInsets(WindowInsetsCompat.Type.systemBars())
-                view.setPadding(0, bars.top, 0, bars.bottom)
-                insets
-            }
+        window.insetDarkControls(findViewById(R.id.qrControls))
+        val mask = findViewById<QrScannerOverlay>(R.id.qrMask)
+        findViewById<View>(R.id.qrSpace).addOnLayoutChangeListener { _,l,t,r,b,_,_,_,_ ->
+            mask.fitWithin(l,t,r,b)
         }
         val view = findViewById<DecoratedBarcodeView>(R.id.zxing_barcode_scanner)
         scanner = view
@@ -259,9 +253,20 @@ class QrScannerOverlay @JvmOverloads constructor(context: Context, attrs: Attrib
     }
     private val line = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
 
-    override fun onAttachedToWindow() {
-        super.onAttachedToWindow()
-        if (!animator.isStarted) animator.start()
+    private val hole = RectF()
+    private val mask = Path()
+    private val clip = Path()
+    private var radius = 0f
+    private val glow = 56f * density
+    private val softLine = Paint().apply {
+        shader = LinearGradient(0f,-glow/2,0f,glow/2,
+            intArrayOf(0x0072E4FF,0x5572E4FF,0x0072E4FF),floatArrayOf(0f,.5f,1f),Shader.TileMode.CLAMP)
+    }
+
+    override fun onVisibilityAggregated(isVisible: Boolean) {
+        super.onVisibilityAggregated(isVisible)
+        if (!isVisible || !ValueAnimator.areAnimatorsEnabled()) animator.cancel()
+        else if (!animator.isStarted) animator.start()
     }
 
     override fun onDetachedFromWindow() {
@@ -269,25 +274,45 @@ class QrScannerOverlay @JvmOverloads constructor(context: Context, attrs: Attrib
         super.onDetachedFromWindow()
     }
 
+    fun fitWithin(l: Int,t: Int,r: Int,b: Int) {
+        val inset = 6f*density
+        val available = minOf(r-l,b-t)-2*inset
+        if (available <= 0) {
+            hole.setEmpty()
+        } else {
+            val side = minOf(available,width*.74f,height*.52f)
+            val left = (l+r-side)/2
+            val top = ((height-side)/2f-16f*density).coerceIn(t+inset,maxOf(t+inset,b-inset-side))
+            hole.set(left,top,left+side,top+side)
+            radius = minOf(24f*density,side*.14f)
+        }
+        buildPaths()
+    }
+
+    override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
+        super.onSizeChanged(w,h,oldw,oldh)
+        buildPaths()
+    }
+
+    private fun buildPaths() {
+        mask.rewind()
+        mask.fillType = Path.FillType.EVEN_ODD
+        mask.addRect(0f,0f,width.toFloat(),height.toFloat(),Path.Direction.CW)
+        clip.rewind()
+        if (!hole.isEmpty) {
+            clip.addRoundRect(hole,radius,radius,Path.Direction.CW)
+            mask.addPath(clip)
+        }
+        invalidate()
+    }
+
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        val w = width.toFloat()
-        val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
-        val size = minOf(w * 0.74f, h * 0.46f).coerceAtLeast(minOf(220f * density, minOf(w, h) * 0.66f))
-        val left = (w - size) / 2f
-        val top = ((h - size) / 2f - minOf(28f * density, h * 0.04f)).coerceAtLeast(64f * density)
-        val hole = RectF(left, top, left + size, top + size)
-        val radius = 24f * density
-        val mask = Path().apply {
-            fillType = Path.FillType.EVEN_ODD
-            addRect(0f, 0f, w, h, Path.Direction.CW)
-            addRoundRect(hole, radius, radius, Path.Direction.CCW)
-        }
         canvas.drawPath(mask, scrim)
+        if (hole.isEmpty || hole.width() < 44f*density) return
         canvas.drawRoundRect(hole, radius, radius, border)
         val inset = 7f * density
-        val arm = 28f * density
+        val arm = minOf(28f*density,hole.width()*.22f)
         fun bracket(x: Float, y: Float, dx: Float, dy: Float) {
             canvas.drawLine(x, y, x + arm * dx, y, corner)
             canvas.drawLine(x, y, x, y + arm * dy, corner)
@@ -297,20 +322,16 @@ class QrScannerOverlay @JvmOverloads constructor(context: Context, attrs: Attrib
         bracket(hole.left + inset, hole.bottom - inset, 1f, -1f)
         bracket(hole.right - inset, hole.bottom - inset, -1f, -1f)
         canvas.save()
-        canvas.clipPath(Path().apply { addRoundRect(hole, radius, radius, Path.Direction.CW) })
+        canvas.clipPath(clip)
         val start = hole.top + 18f * density
         val end = hole.bottom - 18f * density
         val span = (end - start).coerceAtLeast(1f)
         val y = start + span * (0.5f - 0.5f * cos((phase * 2f * Math.PI).toFloat()))
-        val glow = 56f * density
-        line.shader = LinearGradient(0f, y - glow / 2f, 0f, y + glow / 2f,
-            intArrayOf(0x0072E4FF, 0x5572E4FF, 0x0072E4FF), floatArrayOf(0f, 0.5f, 1f), Shader.TileMode.CLAMP)
-        canvas.drawRect(hole.left, y - glow / 2f, hole.right, y + glow / 2f, line)
-        line.shader = null
+        canvas.translate(0f,y)
+        canvas.drawRect(hole.left,-glow/2,hole.right,glow/2,softLine)
         line.color = 0xCCB9F4FF.toInt()
         val half = 1.1f * density
-        canvas.drawRoundRect(RectF(hole.left + 16f * density, y - half, hole.right - 16f * density, y + half),
-            half, half, line)
+        canvas.drawRoundRect(hole.left+16f*density,-half,hole.right-16f*density,half,half,half,line)
         canvas.restore()
     }
 }

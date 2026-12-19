@@ -54,7 +54,7 @@ object CoverArt {
     private const val MAX_CACHE_ENTRIES = 360
     private const val POSITIVE_TTL_MS = 14L * 24 * 3600 * 1000
     private const val NEGATIVE_TTL_MS = 4L * 3600 * 1000
-    private const val FAILED_TTL_MS = 5L * 60 * 1000
+    private const val FAILED_TTL_MS = 30_000L
     private const val CACHE_FLUSH_DELAY_MS = 1500L
     private const val DOUBAN_SPACING_MS = 60L
     private const val DOUBAN_QUERY_TIMEOUT_MS = 3000L
@@ -66,7 +66,7 @@ object CoverArt {
         private val now: () -> Long = System::currentTimeMillis
     ) {
         private data class Entry(var failures: Int = 0, var openUntil: Long = 0L)
-        private val entries = HashMap<String, Entry>()
+        private val entries = LinkedHashMap<String, Entry>(32,.75f,true)
 
         private fun normalize(host: String) = host.lowercase().trimEnd('.')
 
@@ -81,9 +81,7 @@ object CoverArt {
                 entry.failures = 0
                 entry.openUntil = current + openMs
             }
-            if (entries.size > 256) {
-                entries.entries.removeIf { it.value.openUntil <= current && it.value.failures == 0 }
-            }
+            if (entries.size > 256) entries.remove(entries.keys.first())
         }
 
         @Synchronized fun isOpen(host: String): Boolean {
@@ -120,11 +118,64 @@ object CoverArt {
 
     private data class CacheEntry(val url: String, val expiresAt: Long)
 
+    /** Request-only values. They are never serialized by Film.wire or a bookmark. */
     internal data class ParsedCover(
         val url: String,
         val referer: String? = null,
         val userAgent: String? = null
-    )
+    ) {
+        val custom get() = referer != null || userAgent != null
+        fun key(publicOnly: Boolean): String {
+            val variant = if (custom) (referer.orEmpty()+"\u0000"+userAgent.orEmpty()).sha256() else ""
+            return CoverFlight.PREFIX + (if (publicOnly) "public:" else "local:") + variant + ":" + url
+        }
+        override fun toString() = "ParsedCover(custom=$custom)"
+    }
+
+    class Hints internal constructor(internal val poster: ParsedCover?,internal val landscape: ParsedCover?) {
+        override fun toString() = "CoverHints"
+    }
+
+    internal fun publicImages(film: Film, linked: Boolean): Film {
+        fun safe(raw: String): ParsedCover {
+            if (raw.isBlank() || raw.length>16384) return ParsedCover("")
+            val parsed = parse(raw)
+            if (!Net.isPublicEndpoint(parsed.url)) return ParsedCover("")
+            return if (linked) ParsedCover(parsed.url) else parsed
+        }
+        val poster = safe(film.picture)
+        val landscape = safe(film.wide)
+        val hints = if (!poster.custom && !landscape.custom) null else
+            Hints(poster.takeIf { it.custom },landscape.takeIf { it.custom })
+        return film.copy(publicOnly=true, picture=poster.url, wide=landscape.url, artHints=hints,
+            webPage=film.webPage.takeIf(Net::isPublicEndpoint).orEmpty())
+    }
+
+    internal fun candidates(film: Film,wide: Boolean): List<ParsedCover> {
+        val publicOnly = film.publicOnly || film.site == "widget"
+        val result = ArrayList<ParsedCover>(3)
+        fun add(raw:String,hint:ParsedCover?) {
+            if (raw.isBlank() || raw.length>16384) return
+            val source = hint?.takeIf { it.url==raw } ?: parse(raw)
+            val url = source.url
+            if (publicOnly && !Net.isPublicEndpoint(url)) return
+            if (!url.web() && !(film.site=="local" && url.startsWith("content://"))) return
+            val scaled = if (url.contains("hdslb.com",true)) optimizeBiliCover(url,wide) else url
+            if (scaled!=url) result.add(source.copy(url=scaled))
+            result.add(source)
+        }
+        if (wide) add(film.wide,film.artHints?.landscape)
+        add(film.picture,film.artHints?.poster)
+        if (!wide) add(film.wide,film.artHints?.landscape)
+        return if (result.size < 2) result else result.distinct()
+    }
+
+    internal fun wireUrl(raw:String):String =
+        if ('@' in raw && headerMarkers.any { raw.contains(it,true) }) parse(raw).url else raw
+
+    private fun safeReferer(raw: String?): String? = raw?.takeIf {
+        it.length <= 2048 && it.all { c -> c.code in 33..126 } && Net.isPublicEndpoint(it)
+    }?.toHttpUrlOrNull()?.newBuilder()?.query(null)?.fragment(null)?.build()?.toString()
 
     private val headerMarkers = listOf("@Referer=", "@User-Agent=", "@Headers=", "@Cookie=", "@Origin=")
 
@@ -211,15 +262,15 @@ object CoverArt {
 
     internal fun parse(raw: String): ParsedCover {
         var value = raw.trim()
-        if (value.isEmpty()) return ParsedCover("")
+        if (value.isEmpty() || value.length > 16384) return ParsedCover("")
         if (value.startsWith("//")) value = "https:$value"
         if (value.contains("&amp;", true)) value = value.replace("&amp;", "&", true)
         value = upgradeHttpsHost(value)
 
         var inlineReferer: String? = null
         var inlineUa: String? = null
-        val firstMarker = headerMarkers.map { marker -> value.indexOf(marker, ignoreCase = true) }
-            .filter { it > 8 }.minOrNull()
+        val firstMarker = if ('@' in value) headerMarkers.map { marker -> value.indexOf(marker, ignoreCase=true) }
+            .filter { it > 8 }.minOrNull() else null
         if (firstMarker != null) {
             val suffix = value.substring(firstMarker)
             value = value.substring(0, firstMarker).trim()
@@ -238,7 +289,7 @@ object CoverArt {
             }
         }
 
-        val http = value.toHttpUrlOrNull()
+        val http = if (value.contains("wogg.net",true) || value.contains("baidu.com",true)) value.toHttpUrlOrNull() else null
         if (http != null) {
             var nested: String? = null
             if (http.host.equals("www.wogg.net", true) && http.encodedPath.equals("/db.php", true)) {
@@ -253,7 +304,7 @@ object CoverArt {
                 value = upgradeHttpsHost(if (nested.startsWith("//")) "https:$nested" else nested)
             }
         }
-        return ParsedCover(value, inlineReferer, inlineUa)
+        return ParsedCover(value, safeReferer(inlineReferer), inlineUa?.takeIf { ua -> ua.all { it.code in 32..126 } })
     }
 
     fun normalizeUrl(raw: String): String = parse(raw).url
@@ -271,6 +322,22 @@ object CoverArt {
         if (failedUrls.size >= 512) failedUrls.clear()
         failedUrls[url] = System.currentTimeMillis() + FAILED_TTL_MS
         if (countHost) recordHostFailure(url)
+    }
+
+    internal fun artworkFailed(key: String, error: Throwable): Boolean {
+        if (error is CancellationException) return false
+        val code = (error as? coil3.network.HttpException)?.response?.code
+        val transient = if (code!=null) code==408 || code in 500..599 else error is IOException
+        if (failedUrls.size >= 512) failedUrls.clear()
+        failedUrls[key] = System.currentTimeMillis() + if (transient) 1800L else FAILED_TTL_MS
+        return transient
+    }
+
+    internal fun blocked(key: String): Boolean {
+        val until = failedUrls[key] ?: return false
+        if (until > System.currentTimeMillis()) return true
+        failedUrls.remove(key,until)
+        return false
     }
 
     private val imageClient: OkHttpClient by lazy {
@@ -291,6 +358,18 @@ object CoverArt {
             .build()
     }
 
+    // A public hostname may resolve to private addresses. Use the same DNS
+    // and direct routing as public catalogs, including for every redirect.
+    private val publicImagesClient by lazy {
+        imageClient.newBuilder().proxy(java.net.Proxy.NO_PROXY).dns(Net.lookup).build()
+    }
+    internal val transport = object : okhttp3.Call.Factory {
+        override fun newCall(request: okhttp3.Request): okhttp3.Call {
+            val client = if (request.header(INTERNAL_PUBLIC_ONLY)=="1") publicImagesClient else imageClient
+            return client.newCall(request)
+        }
+    }
+
     private fun coverInterceptor(): Interceptor = Interceptor { chain ->
         val original = chain.request()
         val publicOnly = original.header(INTERNAL_PUBLIC_ONLY) == "1"
@@ -304,11 +383,14 @@ object CoverArt {
         for (hop in 0..6) {
             if (publicOnly && !Net.publicEndpoint(currentUrl)) throw IOException("封面地址未通过公网安全校验")
             if (isHostCircuitOpen(currentUrl.toString())) throw IOException("封面主机暂时熔断")
-            val referer = if (suppressReferer) null else explicitReferer ?: resolveReferer(currentUrl.toString())
+            val sameOrigin = currentUrl.host == original.url.host && currentUrl.port == original.url.port &&
+                currentUrl.scheme == original.url.scheme
+            val referer = if (suppressReferer) null else
+                explicitReferer?.takeIf { sameOrigin } ?: resolveReferer(currentUrl.toString())
             val req = original.newBuilder()
                 .url(currentUrl)
                 .removeHeader(INTERNAL_PUBLIC_ONLY)
-                .header("User-Agent", explicitUa ?: BROWSER_UA)
+                .header("User-Agent", explicitUa?.takeIf { sameOrigin } ?: BROWSER_UA)
                 .header("Accept", "image/webp,image/jpeg,image/png,image/gif,image/*;q=0.8")
                 .apply {
                     if (referer != null) header("Referer", referer) else removeHeader("Referer")
@@ -318,6 +400,8 @@ object CoverArt {
             val response: Response = try {
                 chain.proceed(req)
             } catch (ex: IOException) {
+                // Coil cancels OkHttp when a recycled card leaves the viewport.
+                if (chain.call().isCanceled()) throw ex
                 if (!upgradedHttps && currentUrl.scheme == "http" && currentUrl.port == 80) {
                     upgradedHttps = true
                     currentUrl = currentUrl.newBuilder().scheme("https").port(443).build()
@@ -364,7 +448,10 @@ object CoverArt {
         val app = context.applicationContext
         SingletonImageLoader.setSafe { ctx ->
             ImageLoader.Builder(ctx)
-                .components { add(OkHttpNetworkFetcherFactory(callFactory = { imageClient })) }
+                .components {
+                    add(CoverFlight())
+                    add(OkHttpNetworkFetcherFactory(callFactory = { transport }))
+                }
                 .memoryCache { MemoryCache.Builder().maxSizePercent(ctx, 0.25).build() }
                 .diskCache {
                     DiskCache.Builder()
@@ -372,14 +459,22 @@ object CoverArt {
                         .maxSizeBytes(160L * 1024 * 1024)
                         .build()
                 }
-                .crossfade(120)
+                .crossfade(85)
                 .build()
+        }
+        // Materialize the shared fetcher and disk cache away from the first
+        // visible poster. No URLs, credentials or speculative network traffic.
+        cacheScope.launch {
+            imageClient
+            SingletonImageLoader.get(app).diskCache
         }
     }
 
     /** Builds a Coil ImageRequest with normalized URL, inline header preservation, and SSRF tagging. */
-    fun request(context: Context, raw: String, publicOnly: Boolean): ImageRequest? {
-        val parsed = parse(raw)
+    fun request(context: Context, raw: String, publicOnly: Boolean): ImageRequest? =
+        request(context,parse(raw),publicOnly)
+
+    internal fun request(context: Context, parsed: ParsedCover, publicOnly: Boolean): ImageRequest? {
         val url = parsed.url
         if (url.isBlank()) return null
         if (publicOnly && !Net.isPublicEndpoint(url)) return null
@@ -391,11 +486,12 @@ object CoverArt {
             parsed.userAgent?.let { this["User-Agent"] = it }
         }.build()
 
+        val key = parsed.key(publicOnly)
         return ImageRequest.Builder(context)
             .data(url)
             .httpHeaders(headers)
-            .memoryCacheKey(if (publicOnly) "pub:$url" else url)
-            .diskCacheKey(url)
+            .memoryCacheKey(key)
+            .diskCacheKey(if (url.web()) key else null)
             .build()
     }
 
@@ -411,6 +507,7 @@ object CoverArt {
     }
 
     internal fun eligible(film: Film): Boolean {
+        if (film.isCatalogAction || film.isCatalogFolder) return false
         val site = film.site.lowercase()
         if (site.isBlank() || site == "local" || site == "bili" || site == "widget" || site == "douban" ||
             site.startsWith("server:") || site.startsWith("ephemeral:")) return false

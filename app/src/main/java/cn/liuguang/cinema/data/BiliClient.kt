@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.data
 
 import java.net.URLEncoder
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import kotlinx.coroutines.*
 import org.json.JSONArray
 import org.json.JSONObject
@@ -74,7 +75,7 @@ object BiliClient {
     private suspend fun get(store: Vault, path: String): JSONObject {
         val session = store.string("bili.session")
         val headers = if (session.isEmpty()) browserHeaders else browserHeaders + ("Cookie" to "SESSDATA=$session")
-        val response = Net.read(api + path, headers, publicOnly = true)
+        val response = Net.read(api + path, headers, publicOnly = true, follow = false)
         currentCoroutineContext().ensureActive()
         if (store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
         return data(JSONObject(response.text()))
@@ -139,23 +140,36 @@ object BiliClient {
         val current = profile(store)
         val updated = try {
             val headers = browserHeaders + ("Cookie" to "SESSDATA=$session")
-            val response = Net.read("$api/x/web-interface/nav", headers, publicOnly = true, timeoutSeconds = 10)
+            val response = Net.read("$api/x/web-interface/nav", headers, publicOnly = true, timeoutSeconds = 10, follow = false)
             val doc = JSONObject(response.text())
-            val data = data(doc)
-            if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) throw UserProblem("SESSDATA 无效或已过期")
-            parseNavProfile(data)
+            val payload = doc.optJSONObject("data")
+            if (doc.optInt("code",-1) == -101 || doc.optInt("code",-1) == 0 && payload?.has("isLogin") == true &&
+                !payload.optBoolean("isLogin")) {
+                return synchronized(store) {
+                    if (store.string("bili.session") == session) {
+                        store.put("bili.session",null)
+                        store.put("bili.profile",null)
+                        clearCache()
+                    }
+                    profile(store)
+                }
+            }
+            parseNavProfile(data(doc))
         } catch (ex: CancellationException) {
             throw ex
         } catch (_: Exception) {
             return current
         }
-        if (store.string("bili.session") != session) return profile(store)
-        synchronized(store) { store.put("bili.profile", profileJson(updated)) }
-        return updated
+        return synchronized(store) {
+            if (store.string("bili.session") != session) profile(store) else {
+                store.put("bili.profile", profileJson(updated))
+                updated
+            }
+        }
     }
 
     suspend fun folders(store: Vault, profile: Profile): List<Folder> {
-        val key = "${profile.id}|${store.string("bili.session").hashCode()}"
+        val key = "${profile.id}|${store.string("bili.session").sha256()}"
         cacheGet(folderCache, key)?.let { return it }
         val result = get(store, "/x/v3/fav/folder/created/list-all?up_mid=${profile.id}").objects("list").map {
             Folder(it.optLong("id"), it.text("title"))
@@ -202,13 +216,14 @@ object BiliClient {
 
     internal fun detailPath(id: String) = when {
         id.matches(Regex("ss[0-9]+")) -> "/pgc/view/web/season?season_id=" + id.drop(2)
+        id.matches(Regex("ep[1-9][0-9]{0,18}")) -> "/pgc/view/web/season?ep_id=" + id.drop(2)
         id.matches(Regex("BV[a-zA-Z0-9]{10}")) -> "/x/web-interface/view?bvid=$id"
         id.matches(Regex("av[0-9]+")) -> "/x/web-interface/view?aid=" + id.drop(2)
         else -> throw UserProblem("无效的哔哩哔哩条目")
     }
 
     suspend fun detail(store: Vault, film: Film): Film {
-        val key = "${film.site}|${film.id}|${store.string("bili.session").hashCode()}"
+        val key = "${film.site}|${film.id}|${store.string("bili.session").sha256()}"
         cacheGet(detailCache, key)?.let { return it }
         val result = describe(film, get(store, detailPath(film.id)), film.id.startsWith("ss"))
         cachePut(detailCache, key, result)
@@ -253,7 +268,9 @@ object BiliClient {
         val label: String,
         val url: String,
         val codecRank: Int,
-        val bandwidth: Long
+        val bandwidth: Long,
+        val height: Int,
+        val fps: Float
     )
 
     private fun normalizeMediaUrl(raw: String): String? {
@@ -264,15 +281,26 @@ object BiliClient {
             value.startsWith("http://", true) -> "https://" + value.substring(7)
             else -> value
         }
-        return upgraded.takeIf { it.web() && it.startsWith("https://") }
+        return upgraded.takeIf(::permittedMedia)
+    }
+
+    /** Prefer a standard HTTPS backup over a regional edge port. Only keep a
+     * non-standard endpoint when it belongs to the provider's signed media CDN.
+     * Playback still uses the public-only DNS and redirect checks. */
+    internal fun permittedMedia(address: String): Boolean {
+        val target = address.toHttpUrlOrNull() ?: return false
+        if (!target.isHttps || !Net.publicEndpoint(target)) return false
+        return target.port == 443 || target.host.endsWith(".bilivideo.com") ||
+            target.host.endsWith(".bilivideo.cn")
     }
 
     private fun trackUrls(row: JSONObject): List<String> {
         val raw = ArrayList<String>()
         raw += row.text("base_url")
         raw += row.text("baseUrl")
+        raw += row.text("url")
         (row.optJSONArray("backup_url") ?: row.optJSONArray("backupUrl"))?.let { raw += it.strings() }
-        return raw.mapNotNull(::normalizeMediaUrl).distinct()
+        return raw.mapNotNull(::normalizeMediaUrl).distinct().sortedBy { !Net.isPublicWeb(it) }
     }
 
     private fun codecRank(row: JSONObject): Int {
@@ -302,7 +330,11 @@ object BiliClient {
             val label = videoQualityLabels[id]
                 ?: row.text("new_description").ifBlank { row.text("display_desc") }.ifBlank { row.text("superscript") }
                     .ifBlank { "B站画质 $id" }
-            val candidate = VideoCandidate(id, label, url, codecRank(row), bandwidth)
+            val frameRate = row.text("frame_rate").ifBlank { row.text("frameRate") }
+            val fps = (frameRate.substringBefore('/').toFloatOrNull() ?: 0f) /
+                (frameRate.substringAfter('/',"1").toFloatOrNull() ?: 1f)
+            val candidate = VideoCandidate(id,label,url,codecRank(row),bandwidth.coerceIn(0,1_000_000_000L),
+                row.optInt("height").takeIf { it in 120..16384 } ?: 0,fps.takeIf { it in 1f..480f } ?: 0f)
             grouped.getOrPut(id) { ArrayList() } += candidate
         }
         return grouped.values
@@ -356,7 +388,7 @@ object BiliClient {
                 val bandwidth = row.optLong("bandwidth", 0L)
                 val previous = grouped[label]
                 if (previous == null || bandwidth > previous.first) {
-                    grouped[label] = bandwidth to StreamChoice(label, url)
+                    grouped[label] = bandwidth to StreamChoice(label,url,bandwidth.coerceIn(0,10_000_000L))
                 }
             }
         }
@@ -397,6 +429,8 @@ object BiliClient {
     /** Parses DASH video/audio renditions (including FLAC/Dolby) and falls back to a single durl file. */
     internal fun parsePlayback(doc: JSONObject, qualityPreference: String = "auto",
                                audioPreference: String = "auto"): StreamSelection {
+        if (doc.optBoolean("is_preview") || doc.optInt("is_preview") == 1 || doc.optBoolean("is_preview_video"))
+            throw UserProblem("当前账号只能试看，请检查哔哩哔哩登录状态与会员权益")
         val dash = doc.optJSONObject("dash")
         if (dash != null) {
             val videos = parseVideoCandidates(dash)
@@ -404,7 +438,7 @@ object BiliClient {
             val primary = chooseVideo(videos, qualityPreference)?.url
             if (!primary.isNullOrBlank()) {
                 return StreamSelection(
-                    video = videos.map { StreamChoice(it.label, it.url) },
+                    video = videos.map { StreamChoice(it.label,it.url,it.bandwidth,it.height,it.fps) },
                     audio = audio,
                     primaryVideo = primary,
                     primaryAudio = chooseAudio(audio, audioPreference)
@@ -412,8 +446,8 @@ object BiliClient {
             }
         }
         val rows = doc.objects("durl")
-        if (rows.size != 1 || doc.optBoolean("is_preview")) throw UserProblem("当前账号未获得完整直连地址，请到官方页面观看")
-        val target = normalizeMediaUrl(rows.first().text("url"))
+        if (rows.size != 1) throw UserProblem("当前账号未获得完整直连地址，请到官方页面观看")
+        val target = trackUrls(rows.first()).firstOrNull()
             ?: throw UserProblem("播放地址已失效，请重试")
         return StreamSelection(emptyList(), emptyList(), target, "", target)
     }
@@ -467,7 +501,8 @@ object BiliClient {
         personal: Boolean
     ): JSONObject {
         suspend fun read(path: String, query: String): JSONObject {
-            val response = Net.read("$api$path?$query", headers, publicOnly = true, timeoutSeconds = 10)
+            if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
+            val response = Net.read("$api$path?$query", headers, publicOnly = true, timeoutSeconds = 10, follow = false)
             currentCoroutineContext().ensureActive()
             if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
             return data(JSONObject(response.text()))
@@ -492,8 +527,9 @@ object BiliClient {
         return read("/x/player/playurl", encodeQuery(args))
     }
 
-    suspend fun resolve(store: Vault, play: Playback, personal: Boolean = true): Playback {
-        val ref = play.currentLine.episodes[play.index].url.split(':')
+    suspend fun resolve(store: Vault, play: Playback, personal: Boolean = true,
+                        episodeId: String = play.currentLine.episodes[play.index].url): Playback {
+        val ref = episodeId.split(':')
         if (ref.size != 4 || ref.first() != "bili" || ref.drop(1).any { it.toLongOrNull() == null }) throw UserProblem("分集标识无效")
         val (_, aid, cid, ep) = ref
         val ugc = ep == "0"
@@ -515,7 +551,7 @@ object BiliClient {
             "fnval" to 4048,
             "fnver" to 0,
             "fourk" to 1,
-            "try_look" to 1
+            "try_look" to 0
         )
         if (ugc) args["avid"] = aid else {
             args["ep_id"] = ep
@@ -529,7 +565,10 @@ object BiliClient {
         return play.copy(
             stream = target,
             resolvedIndex = play.index,
-            headers = headers,
+            // The signed media URL authorizes the CDN. Session cookies belong to
+            // the API request only, never to the player, subtitle loader or a download.
+            headers = headers.filterKeys { !it.equals("Cookie",true) },
+            streamHeaders = emptyMap(),
             danmaku = "$api/x/v1/dm/list.so?oid=$cid",
             streams = parsed.video,
             audioStream = parsed.primaryAudio,

@@ -1,5 +1,6 @@
 package cn.liuguang.cinema.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
 import androidx.compose.material.icons.Icons
@@ -16,25 +17,38 @@ import kotlinx.coroutines.*
 
 private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val page: SharedPage, val previous: Browsing? = null)
 
-@Composable internal fun ShareSheet(model: CinemaModel, initial: String) {
+@Composable internal fun ShareSheet(model: CinemaModel, request: ShareRequest) {
+    val initial = request.address
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
     var raw by remember { mutableStateOf(initial) }
     var editing by remember { mutableStateOf(initial.isBlank()) }
-    val link = remember(raw) { CloudShare.parse(raw) }
+    val target = request.episode?.takeIf { !editing && raw == initial }
+    val link = remember(raw,target) { target?.link ?: CloudShare.parse(raw) }
     var code by remember(raw) { mutableStateOf(link?.code.orEmpty()) }
-    val accounts = remember(link) { Account.read(model.store).filter { it.type == link?.provider } }
-    var index by remember(link) { mutableIntStateOf(0) }
-    val account = accounts.getOrNull(index)
-    var reading by remember { mutableStateOf<Browsing?>(null) }
-    var choice by remember { mutableStateOf<SharedItem?>(null) }
-    var job by remember { mutableStateOf<Job?>(null) }
-    var message by remember { mutableStateOf("") }
-    var saving by remember { mutableStateOf(false) }
+    val revision by model.store.revision.collectAsState()
+    val accounts = remember(link,revision) { if (model.store.flag("private")) emptyList() else Account.read(model.store).filter { it.type == link?.provider } }
+    var authorizing by remember { mutableStateOf(model.shareNeedsLogin && accounts.isEmpty()) }
+    val account = remember(link,accounts,revision) {
+        link?.let { CloudCredentials.preferred(model.store,it.provider,accounts) }
+    }
+    val index = accounts.indexOfFirst { it.id == account?.id }.coerceAtLeast(0)
+    // Cancel the old reader when login, the default account or incognito mode
+    // changes. Never show or submit a selection with another account's session.
+    val incognito = model.store.flag("private")
+    val scope = key(link,account,incognito) { rememberCoroutineScope() }
+    var reading by remember(link,account,incognito) { mutableStateOf<Browsing?>(null) }
+    var choice by remember(link,account,incognito) { mutableStateOf<SharedItem?>(null) }
+    var job by remember(link,account,incognito) { mutableStateOf<Job?>(null) }
+    var message by remember(link,account,incognito) { mutableStateOf("") }
+    var saving by remember(link,account,incognito) { mutableStateOf(false) }
+    fun currentSession(): Boolean = model.viewingShare === request && model.store.flag("private") == incognito &&
+        (link == null || incognito || CloudCredentials.preferred(model.store,link.provider) == account)
     fun close() {
         job?.cancel()
         model.shareInput = null
-        if (saving) model.alert("已停止等待，已提交的转存可在个人网盘查看")
+        model.shareNeedsLogin = false
+        if (saving && choice?.let { reading?.api?.pending(it) } == true)
+            model.alert("已停止等待，已提交的转存可在个人网盘查看")
     }
     fun operation(block: suspend CoroutineScope.() -> Unit) {
         if (job != null) return
@@ -46,26 +60,50 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
             finally { if (isActive) { job = null; saving = false } }
         }
     }
-    fun login() {
-        model.pendingDrive = link?.provider
-        model.returnShare = raw
-        close()
-        model.go(Screen.Cloud)
+    fun login() { if (link != null) authorizing = true }
+    if (authorizing && link != null) {
+        androidx.compose.ui.window.Dialog(onDismissRequest = { authorizing = false },
+            properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)) {
+            Box(Modifier.fillMaxSize().background(palette.surface)) {
+                AuthorizationPage(model,LoginSite.of(link.provider),{ authorizing = false },{ web ->
+                    model.pendingDrive = web.type
+                    model.returnShare = ShareRequest(raw,target,request.useSite?.takeIf { target != null })
+                    close()
+                    model.go(Screen.Cloud)
+                }) { result ->
+                    if (result is LoginStep.Drive) {
+                        authorizing = false
+                        model.shareNeedsLogin = false
+                        reading = null
+                        choice = null
+                    }
+                }
+            }
+        }
     }
-    LaunchedEffect(link, account, initial) {
-        if (initial.isBlank() || link == null || reading != null || job != null) return@LaunchedEffect
-        if (link.provider == Provider.BAIDU && account == null) return@LaunchedEffect
-        val api = ShareBrowser(link, account)
+    fun readShare(share: CloudShare) {
+        val api = ShareBrowser(share,account,current=::currentSession)
         val password = code
         operation {
             api.connect(password)
-            val folder = api.list()
-            withContext(Dispatchers.Main.immediate) { reading = Browsing(api, emptyList(), folder) }
+            val result = api.open(target)
+            withContext(Dispatchers.Main.immediate) {
+                if (!currentSession()) return@withContext
+                reading = Browsing(api,emptyList(),result.root)
+                choice = result.selection
+                if (target != null && result.selection == null)
+                    message = "未能在分享中确认所选分集，请核对目录后选择文件。"
+            }
         }
+    }
+    LaunchedEffect(link, account, incognito, initial, authorizing) {
+        if (authorizing || editing || initial.isBlank() || link == null || reading != null || job != null) return@LaunchedEffect
+        if (link.provider == Provider.BAIDU && account == null) return@LaunchedEffect
+        readShare(link)
     }
     val current = reading
     val selected = choice
-    Form(link?.let { "${it.provider.label}分享" } ?: "打开网盘分享",{ close() }) {
+    if (!authorizing) Form(link?.let { "${it.provider.label}分享" } ?: "打开网盘分享",{ close() }) {
         if (current == null) {
             if (editing || link == null) {
                 Field("分享链接或分享文本",raw,lines = 2,limit = 8192,paste = true) {
@@ -80,19 +118,20 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
                     if (job == null) { raw = ""; editing = true; message = "" }
                 } }
                 Field("提取码（若有）",code,secret = true,limit = 64,paste = true) { if (job == null) code = it.trim() }
-                if (accounts.size > 1) Tags(accounts.map { it.name },index) { if (job == null) index = it }
+                if (accounts.size > 1) Tags(accounts.map { it.name },index) { picked ->
+                    if (job == null && index != picked) {
+                        CloudCredentials.select(model.store,accounts[picked])
+                        model.catalog.accountChanged()
+                        reading = null
+                        choice = null
+                    }
+                }
                 val needs = account == null && link.provider == Provider.BAIDU
                 Hint(if (needs) "百度网盘需要先登录才能读取目录。"
                     else if (link.provider == Provider.BAIDU) "使用「${account?.name}」读取分享。此步骤不会转存文件。"
                     else "只向${link.provider.label}请求目录。提取码不会保存到片库。")
                 if (!needs) Action("查看分享文件",Icons.Outlined.FolderOpen,true,job == null,Modifier.fillMaxWidth()) {
-                    val api = ShareBrowser(link,account)
-                    val password = code
-                    operation {
-                        api.connect(password)
-                        val folder = api.list()
-                        withContext(Dispatchers.Main.immediate) { reading = Browsing(api,emptyList(),folder) }
-                    }
+                    readShare(link)
                 } else Action("连接百度网盘",Icons.Outlined.Cloud,true,job == null) { login() }
             }
         } else if (selected == null) {
@@ -126,7 +165,7 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
                 }
             }
         } else {
-            Section("选中的文件",action = "返回目录") { if (job == null) { choice = null; message = "" } }
+            Section(if (target?.matches(selected) == true) "已核对本集" else "选中的文件",action = "返回目录") { if (job == null) { choice = null; message = "" } }
             Text(selected.file.name,style = typography.titleMedium)
             val cached = current.api.cached(selected)
             when {
@@ -146,13 +185,13 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
                     Action(if (cached == null) "确认转存并播放" else "播放已转存文件",Icons.Outlined.PlayArrow,true,job == null,Modifier.fillMaxWidth()) {
                         saving = cached == null
                         operation {
-                            fun connected() = Account.read(model.store).any { it == account }
-                            if (!connected()) throw UserProblem("账号已变更，请重新选择")
+                            if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
                             val item = current.api.save(selected)
                             ensureActive()
+                            if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
                             val playback = Servers.play(account,item,model.store)
                             withContext(Dispatchers.Main.immediate) {
-                                if (!connected()) throw UserProblem("账号已变更，请重新选择")
+                                if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
                                 model.shareInput = null
                                 model.play(playback)
                             }
@@ -162,6 +201,12 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
             }
         }
         if (message.isNotBlank()) Text(message,color = palette.error)
+        if (target != null && request.useSite != null && !saving) {
+            Action("使用站点原线路",Icons.Outlined.PlayCircle,modifier=Modifier.fillMaxWidth()) {
+                close()
+                request.useSite.invoke()
+            }
+        }
         if (job != null) LinearProgressIndicator(Modifier.fillMaxWidth())
         else if (link != null) Action("在官网打开",Icons.AutoMirrored.Outlined.OpenInNew,modifier = Modifier.fillMaxWidth()) {
             launchBrowser(context,model,link.official)

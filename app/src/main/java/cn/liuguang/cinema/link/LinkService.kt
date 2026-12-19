@@ -285,6 +285,8 @@ class LinkService : Service() {
                 store.put("link.peer", null)
                 store.put("link.scopes", null)
                 store.put("link.seen", null)
+                store.put("link.importCursor", null)
+                store.put("link.sendCursor", null)
             }
             context.stopService(Intent(context, LinkService::class.java))
             status.value = "已关闭"

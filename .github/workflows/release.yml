@@ -49,6 +49,7 @@ jobs:
       - name: Verify public font, licences, paste widget, SharedViewKit and sandbox runtime
         shell: pwsh
         run: |
+          ./scripts/Test-ReleaseDocs.ps1
           ./scripts/Get-MiSans.ps1
           ./scripts/Get-SecurityPasteView.ps1
           ./scripts/Get-SharedViewKit.ps1

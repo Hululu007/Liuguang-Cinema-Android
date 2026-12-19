@@ -145,7 +145,7 @@ internal object DirectoryPlaceholder {
     class Notice(val status: DirectoryFault) : IllegalStateException()
     private val loading = Regex(
         """^[….\s]*(?:(?:请稍[候等]|爬虫|插件|组件|资源|数据|站点|目录|接口|应用)[\s，,]*)*""" +
-            """(?:正在\s*(?:加载|初始化)中?|加载中|初始化中)[….\s！!，,]*(?:(?:请)?(?:耐心)?(?:稍[等候]|等待)[….\s！!]*)?$"""
+            """(?:正在\s*(?:加载|初始化|读取)中?|加载中|初始化中|读取中)[….\s！!，,]*(?:(?:请)?(?:耐心)?(?:稍[等候]|等待)[….\s！!]*)?$"""
     )
     private val verifying = Regex("""^(?:正在|等待|进行|访问|数据|网络|服务端|服务|资源|安全|权限|用户|身份|站点|环境|接口|组件|域名|连接|版本|尚未|未|待)*验证(?:中|未通过|异常|超时|失败)?$""")
     private val refreshLater = Regex("""^请稍后(?:再|重新|尝试|下拉|手动){0,2}刷新(?:页面|重试)?$""")
@@ -168,21 +168,42 @@ internal object DirectoryPlaceholder {
         "vod_play_list","vod_play_from","action","url","link","qr","qrcode","type_id")
     private fun message(value: String): DirectoryFault? {
         val title = value.trim()
-        if (title.isEmpty() || title.length > 96) return null
+        if (title.isEmpty() || title.length > 96 ||
+            ("加载" !in title && "初始化" !in title && "读取" !in title && "更新失败" !in title)) return null
         return when {
             loading.matches(title) -> DirectoryFault.STARTING
-            ("组件" in title || "插件" in title) &&
-                ("加载失败" in title || "初始化失败" in title || "更新失败" in title) &&
-                listOf("登录","授权","扫码","绑定","点击").none { it in title } -> DirectoryFault.UPDATE
+            ("组件" in title || "插件" in title || "爬虫" in title) &&
+                ("加载失败" in title || "初始化失败" in title || "更新失败" in title || "读取失败" in title) &&
+                promptWords.none { it in title } -> DirectoryFault.UPDATE
             else -> null
         }
     }
 
+    /** Even a mixed list can contain a startup notice before the real cards.
+     * Never discard an actionable row, a poster or a status in a film's remarks. */
+    fun rowStatus(row: JSONObject, single: Boolean): DirectoryFault? {
+        val name = row.optString("vod_name").ifBlank { row.optString("name") }
+        val notice = message(name)
+        if (notice == null && (!single || !waitingForVerification(row,name))) return null
+        if (protectedFields.any { !row.isNull(it) && row.optString(it).isNotBlank() }) return null
+        val id = row.optString("vod_id").ifBlank { row.optString("id") }.trim()
+        if (id.startsWith('{') || id.startsWith('[') || "://" in id) return null
+        val note = row.optString("vod_remarks").ifBlank { row.optString("remarks") }
+        if (note.isNotBlank() && promptWords.any { it in note }) return null
+        return notice ?: DirectoryFault.VERIFICATION
+    }
+
     fun status(raw: String): DirectoryFault? {
-        if (raw.length > 32 * 1024 || ("加载" !in raw && "初始化" !in raw && "更新失败" !in raw &&
+        if (raw.length > 32 * 1024 || ("加载" !in raw && "初始化" !in raw && "更新失败" !in raw && "读取" !in raw &&
             "验证" !in raw && "\\u" !in raw)) return null
         val doc = runCatching { DirectoryHome.document(raw) }.getOrNull() ?: return message(raw)
-        val data = DirectoryHome.payload(doc)
+        var data = doc
+        for (depth in 0..4) {
+            try { cn.liuguang.cinema.data.CatalogCodec.verifyStatus(data) }
+            catch (_: cn.liuguang.cinema.data.UserProblem) { return null }
+            if (depth == 4 || DirectoryHome.rows(data) != null) break
+            data = data.optJSONObject("data") ?: data.optJSONObject("result") ?: break
+        }
         val rows = DirectoryHome.rows(data)
         if (rows == null || rows.length() == 0) {
             if (listOf("class","classes","type_list").any { (data.optJSONArray(it)?.length() ?: 0) > 0 || (doc.optJSONArray(it)?.length() ?: 0) > 0 }) return null
@@ -192,19 +213,11 @@ internal object DirectoryPlaceholder {
         if (rows.length() > 8) return null
         var status: DirectoryFault? = null
         for (i in 0 until rows.length()) {
-            val title = when (val row = rows.opt(i)) {
-                is String -> row
-                is JSONObject -> {
-                    if (protectedFields.any { !row.isNull(it) && row.optString(it).isNotBlank() }) return null
-                    val id = row.optString("vod_id").ifBlank { row.optString("id") }.trim()
-                    if (id.startsWith('{') || id.startsWith('[') || "://" in id) return null
-                    val name = row.optString("vod_name").ifBlank { row.optString("name") }
-                    if (rows.length() == 1 && waitingForVerification(row,name)) return DirectoryFault.VERIFICATION
-                    name
-                }
-                else -> return null
-            }
-            val notice = message(title) ?: return null
+            val notice = when (val row = rows.opt(i)) {
+                is String -> message(row)
+                is JSONObject -> rowStatus(row,rows.length() == 1)
+                else -> null
+            } ?: return null
             if (status != null && status != notice) return null
             status = notice
         }
@@ -232,9 +245,22 @@ internal object DirectoryHome {
         cn.liuguang.cinema.data.CatalogCodec.parse(raw,"directory.home").categories.isNotEmpty()
     }.getOrDefault(false)
 
-    fun merge(raw: String, fallback: () -> String): String {
+    fun merge(raw: String, lastAttempt: Boolean = false, fallback: () -> String): String {
         val notice = DirectoryPlaceholder.status(raw)
-        if (notice != null && !hasCategories(raw)) return raw
+        if (notice != null && !hasCategories(raw)) {
+            // Some components publish their recommendations separately while
+            // homeContent keeps its initial spinner. Try that native API once.
+            if (notice != DirectoryFault.STARTING || !lastAttempt) return raw
+            val extra = try { fallback() }
+                catch (e: InterruptedException) { throw e }
+                catch (e: java.util.concurrent.CancellationException) { throw e }
+                catch (_: Exception) { return raw }
+                catch (_: LinkageError) { return raw }
+            if (DirectoryPlaceholder.status(extra) != null) return raw
+            val page = try { cn.liuguang.cinema.data.CatalogCodec.parse(extra,"directory.home") }
+                catch (_: Exception) { return raw }
+            return if (page.films.isNotEmpty() || page.categories.isNotEmpty()) extra else raw
+        }
         val doc = document(raw)
         val target = payload(doc)
         if (notice != null) {
@@ -326,7 +352,10 @@ open class DirectoryService : Service() {
                     val lane = if (isolated) "" else request.optString("api")
                     lease = runtimes.acquire(key,lane) { DirectoryRuntime(applicationContext, isolated) }
                     runtime = lease.value
-                    Spider.installDirectoryTransport(if (isolated) transport(network) else nativeClient(request.optString("_directoryDns")))
+                    val mapped = !isolated && request.optBoolean("_cookieMap")
+                    runtime.cookieBridge(if (mapped) network else null)
+                    val native = if (isolated) null else nativeClient(request.optString("_directoryDns"))
+                    Spider.installDirectoryTransport(if (native == null || mapped) transport(network,native) else native)
                     com.github.catvod.utils.Notify.clear()
                     val spider = runtime.obtain(archive, request)
                     acquired = spider
@@ -381,6 +410,7 @@ open class DirectoryService : Service() {
                     pending.remove(requestId,work)
                     window?.close()
                     DirectoryWindow.leave()
+                    runtime?.cookieBridge(null)
                     runCatching { runtime?.release(acquired) }
                     com.github.catvod.utils.Notify.clear()
                     com.github.catvod.Init.init(null)
@@ -399,20 +429,22 @@ open class DirectoryService : Service() {
         var retries = 0
         while (true) {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
-            val answer = dispatch(spider,q)
+            val answer = dispatch(spider,q,lastAttempt = retries == startupDelays.size)
             val status = DirectoryPlaceholder.status(answer) ?: return answer
-            if (status != DirectoryFault.STARTING || retries++ >= 4) throw DirectoryPlaceholder.Notice(status)
-            Thread.sleep(1200L)
+            if (status != DirectoryFault.STARTING || retries == startupDelays.size) throw DirectoryPlaceholder.Notice(status)
+            Thread.sleep(startupDelays[retries++])
         }
     }
 
-    private fun dispatch(spider: Spider, q: JSONObject): String {
+    private val startupDelays = longArrayOf(250L,650L,1400L,2500L)
+
+    private fun dispatch(spider: Spider, q: JSONObject, lastAttempt: Boolean = false): String {
         val value = q.getString("value")
         val page = q.getInt("page").toString()
         return when (q.getString("op")) {
             "home" -> {
                 val raw = spider.homeContent(true).orEmpty().ifBlank { "{}" }
-                DirectoryHome.merge(raw) { spider.homeVideoContent().orEmpty() }
+                DirectoryHome.merge(raw,lastAttempt) { spider.homeVideoContent().orEmpty() }
             }
             "category" -> {
                 val filters = q.getJSONObject("filters")
@@ -539,8 +571,11 @@ open class DirectoryService : Service() {
         }
     }
 
-    private fun transport(network: IReadPublic): OkHttpClient = directClient.newBuilder().addInterceptor { chain ->
+    private fun transport(network: IReadPublic, native: OkHttpClient? = null): OkHttpClient =
+        (native ?: directClient).newBuilder().addInterceptor { chain ->
         val req = chain.request()
+        if (native != null && req.headers("Cookie").none { "lg_site=" in it }) return@addInterceptor chain.proceed(req)
+        if (native != null && req.headers("Cookie").size != 1) throw IOException("站点账号引用无效")
         if (req.method !in setOf("GET", "POST", "PUT", "HEAD", "PATCH", "DELETE")) throw IOException("不支持的请求方式")
         val headers = JSONObject().apply { req.headers.names().forEach { put(it, req.header(it)) } }
         val body = if (req.method in setOf("POST", "PUT", "PATCH", "DELETE")) {

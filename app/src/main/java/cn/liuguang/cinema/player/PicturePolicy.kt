@@ -44,9 +44,9 @@ internal object PicturePolicy {
         else -> f.colorInfo?.colorSpace == C.COLOR_SPACE_BT2020 || f.colorInfo?.hdrStaticInfo != null
     }
     fun fits(width: Int, height: Int) = width > 0 && height > 0 &&
-        maxOf(width,height) <= 2048 && minOf(width,height) <= 1088
+        maxOf(width,height) <= 1920 && minOf(width,height) <= 1080
     fun intensive(f: Format) = nativeSignal(f) || f.frameRate >= 48f ||
-        f.width.toLong() * f.height > 2048L * 1088 || f.bitrate >= 35_000_000
+        f.width > 0 && f.height > 0 && !fits(f.width,f.height) || f.bitrate >= 35_000_000
 
     /** Only a PQ/HLG compatible base layer can be treated as HDR on non-DV hardware.
      * Dolby Vision profile 5 is not ordinary BT.2020 and must never be recolored as PQ. */

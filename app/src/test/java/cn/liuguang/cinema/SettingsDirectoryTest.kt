@@ -8,10 +8,10 @@ import org.junit.Test
 class SettingsDirectoryTest {
     @Test fun commonTasksOpenTheirOwningSection() {
         val targets = listOf(
-            Triple(Screen.PlayerSettings,"common","弱网优化 自动画质 解码方式 画中画"),
+            Triple(Screen.PlayerSettings,"common","弱网优化 自动画质 解码方式 画中画 应用内小窗 迷你窗口"),
             Triple(Screen.PlayerSettings,"control","续播 片头 片尾 临时加速 倍速"),
             Triple(Screen.PlayerSettings,"picture","HDR 画面比例 清晰度增强 色彩还原"),
-            Triple(Screen.PlayerSettings,"network","线路 UA 预存 缓冲"),
+            Triple(Screen.PlayerSettings,"network","线路 UA 预存 缓冲 净化 M3U8 广告 插播"),
             Triple(Screen.PlayerSettings,"sound","音轨 同时播放"),
             Triple(Screen.Settings,"display","小屏 布局 海报 玻璃"),
             Triple(Screen.Settings,"network","网络 网盘加速 DNS DoH"),
@@ -48,7 +48,9 @@ class SettingsDirectoryTest {
         assertEquals(playbackGroups.keys.toList(),SettingsDirectory.topics(Screen.PlayerSettings).map { it.id })
         val keys = playbackGroups.values.flatten()
         assertEquals(keys.distinct(),keys)
-        assertEquals(20,keys.size)
+        assertEquals(22,keys.size)
+        assertEquals(1,keys.count { it=="playback.cleanHls" })
+        assertEquals(1,keys.count { it=="player.inline" })
         assertTrue(SettingsDirectory.related(Screen.Settings," ").isEmpty())
     }
 }

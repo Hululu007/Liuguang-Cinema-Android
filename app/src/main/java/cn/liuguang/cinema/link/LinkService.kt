@@ -188,8 +188,12 @@ class LinkService : Service() {
                         failures < 8 || pending != null -> 3200L
                         else -> 9000L
                     }
-                    val woke = withTimeoutOrNull(wait) { networkSignal.receive() } != null
-                    if (woke) {
+                    // A destroyed service can close the channel between the last socket
+                    // callback and the suspension. Closed is terminal, not a retry signal.
+                    val wake = withTimeoutOrNull(wait) { networkSignal.receiveCatching() }
+                    current.ensureActive()
+                    if (wake?.isClosed==true) return@collectLatest
+                    if (wake?.isSuccess==true) {
                         failures = 0
                         while (networkSignal.tryReceive().isSuccess) { /* Drain coalesced callbacks. */ }
                     }
@@ -206,8 +210,8 @@ class LinkService : Service() {
             runCatching { getSystemService(ConnectivityManager::class.java)?.unregisterNetworkCallback(callback) }
         }
         networkCallback = null
-        networkSignal.close()
         scope.cancel()
+        networkSignal.close()
         if (!CinemaData.vault.flag("link.enabled") && !status.value.startsWith("配对未完成")) status.value = "已关闭"
         syncStatus.value = "连接后自动同步"
         stopForeground(STOP_FOREGROUND_REMOVE)

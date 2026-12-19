@@ -14,6 +14,9 @@ import cn.liuguang.cinema.platform.AuthorizationService
 import cn.liuguang.cinema.ui.directAvailable
 import cn.liuguang.cinema.ui.QrAlbum
 import cn.liuguang.cinema.player.MediaNetwork
+import cn.liuguang.cinema.player.BufferPlan
+import cn.liuguang.cinema.player.PlaybackOptions
+import cn.liuguang.cinema.player.VideoSwitch
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.ui.installedClient
@@ -196,9 +199,58 @@ class LoginFlowDeviceTest {
         }
     }
 
+    /** A throwaway catalog exercises exactly the production resolution and refresh
+     * paths without importing anything into the account-bearing test install. */
+    @Test fun currentBiliAccess() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("biliAccess") == "1")
+        check(BuildConfig.DEBUG && app.packageName == "cn.liuguang.cinema.qa.debug")
+        runBlocking {
+            foreground()
+            val vault = CinemaData.vault
+            val session = vault.string("bili.session")
+            report("bili present=${session.isNotEmpty()} private=${vault.flag("private")}")
+            assumeTrue(session.isNotEmpty() && !vault.flag("private"))
+            val valid = BiliSessionCheck.verify(session)
+            check(valid.id == BiliClient.profile(vault)?.id)
+            report("bili verified=true member=${valid.vip}")
+            val catalog = Catalog(app,vault)
+            try {
+                val sources = listOf("csp_BiliGuard","csp_HBBiliYSCAT","csp_BiliYsAmns")
+                    .mapIndexed { n,name -> Site("local-$n","channel","哔哩哔哩",3,name) }
+                val mixed = Site("https://example.org/root","plain","综合",1,"https://example.org/api")
+                val peer = sources.first().copy(source="paired",fromPeer=true)
+                catalog.entries.value = listOf(Repository("local","QA",org.json.JSONObject(),sources + mixed + peer,emptyList()))
+                withTimeout(110_000) {
+                    val card = catalog.biliDirectory().query(sources[0],CatalogRequest("home"),userSession=session).films.first { it.id.startsWith("BV") || it.id.startsWith("av") }
+                    val targets = sources.map { catalog.biliDirectory().query(it,CatalogRequest("detail",card.id),userSession=session).films.single() }
+                    val first = targets.first()
+                    val entry = first.lines.single().episodes.first()
+                    val page = first.webPage + "?p=1"
+                    val composite = singleFilm("站点返回的官方页面",page,mixed.hash)
+                    val guest = catalog.preparePlayback(Playback(first.copy(site=peer.hash)))
+                    check(guest.biliAccess?.allowed == false && !requireNotNull(guest.biliAccess).signedIn)
+                    check(runCatching { catalog.refreshBili(vault,guest) }.exceptionOrNull() is UserProblem)
+                    report("bili guest=true video=${guest.streams.size} audio=${guest.audioStreams.size}")
+                    for ((n,film) in (targets+composite).withIndex()) {
+                        val resolved = catalog.preparePlayback(Playback(film))
+                        check(resolved.biliAccess?.signedIn == true && resolved.biliAccess?.episodeId == entry.url)
+                        check(resolved.headers.keys.none { it.equals("cookie",true) } && resolved.headers.values.none { session in it })
+                        check(resolved.streamHeaders.isEmpty() && session !in resolved.stream && session !in resolved.audioStream)
+                        report("bili method=$n account=true video=${resolved.streams.size} audio=${resolved.audioStreams.size} hd=${resolved.streams.any { it.height>=1080 }}")
+                        if (n == targets.size) {
+                            val renewed = catalog.refreshBili(vault,resolved)
+                            check(renewed.biliAccess?.episodeId == entry.url && renewed.biliAccess?.signedIn == true)
+                            decode(renewed)
+                        }
+                    }
+                }
+            } finally { catalog.dispose() }
+        }
+    }
+
     @Test fun authorizedBiliSources() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("verifiedPlayback") == "1")
-        check(BuildConfig.DEBUG && app.packageName == "cn.liuguang.cinema.loginqa.debug")
+        check(BuildConfig.DEBUG && app.packageName in setOf("cn.liuguang.cinema.loginqa.debug","cn.liuguang.cinema.qa.debug"))
         runBlocking {
             foreground()
             val vault = CinemaData.vault
@@ -209,7 +261,9 @@ class LoginFlowDeviceTest {
                 Site("local-$i","channel","哔哩哔哩",3,api).also { check(it.bili) }
             }
             val failures = arrayListOf<String>()
+            val verifyIndex = InstrumentationRegistry.getArguments().getString("verifyIndex") == "1"
             for ((i,site) in sites.withIndex()) {
+                if (verifyIndex && i != 1) continue
                 var stage = "search"
                 try {
                     withTimeout(55_000) {
@@ -223,12 +277,13 @@ class LoginFlowDeviceTest {
                         val premium = episodes.indexOfFirst { "会员" in it.name }
                         report("bili=$i episodes=${episodes.size} memberEpisode=${premium >= 0}")
                         stage = "play"
-                        val item = BiliClient.resolve(vault,Playback(film,index=premium.coerceAtLeast(0)),personal=true)
+                        val item = BiliClient.resolve(vault,Playback(film,index=premium.coerceAtLeast(0)),personal=true,owner=site)
+                        check(item.biliAccess?.signedIn==true && item.biliAccess?.owner===site)
                         check(item.stream.startsWith("https://") && item.headers.keys.none { it.equals("cookie",true) })
                         check(item.headers.values.none { it.contains(session) })
-                        report("bili=$i qualities=${item.streams.size} audio=${item.audioStreams.size} hd=${item.streams.any { "1080" in it.name || "4K" in it.name }}")
+                        report("bili=$i qualities=${item.streams.size} audio=${item.audioStreams.size} lossless=${item.audioStreams.any { it.name.contains("Hi-Res") }} dolby=${item.audioStreams.any { it.name.contains("杜比") }} hd=${item.streams.any { "1080" in it.name || "4K" in it.name }}")
                         stage = "decode"
-                        decode(item)
+                        decode(item,verifyIndex)
                     }
                 } catch (e: Exception) {
                     if (e is CancellationException && e !is TimeoutCancellationException) throw e
@@ -247,15 +302,55 @@ class LoginFlowDeviceTest {
         }
     }
 
-    private suspend fun decode(item: Playback) = withContext(Dispatchers.Main) {
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    private suspend fun decode(item: Playback, verifyIndex: Boolean = false) = withContext(Dispatchers.Main) {
         val texture = SurfaceTexture(false)
         val surface = Surface(texture)
-        val player = ExoPlayer.Builder(app).build()
+        val control = VideoSwitch()
+        var rejected = false
+        control.open { rejected = true }
+        val plan = BufferPlan.plan(2,false,false,false,256)
+        val player = ExoPlayer.Builder(app).setTrackSelector(plan.selector(app,PlaybackOptions(),control)).build()
         try {
-            val factory = DefaultMediaSourceFactory(MediaNetwork.source(item))
-            val video = factory.createMediaSource(MediaItem.fromUri(item.stream))
+            val network = MediaNetwork.source(item)
+            val factory = DefaultMediaSourceFactory(network)
+            val set = if (verifyIndex) cn.liuguang.cinema.player.IndexedVideo.build(item) else null
+            if (verifyIndex) {
+                report("index provided=${item.streams.count { it.index != null }} compatible=${set?.choices?.size ?: 0}")
+                report("index base=${item.streams.indexOfFirst { it.url==item.stream }} public=${item.publicOnly} personal=${item.biliAccess!=null} unique=${item.streams.distinctBy { it.url }.size}")
+                report("index tiers=" + item.streams.joinToString(",") { "${it.height}/${it.fps.toInt()}/${it.index?.codec?.substringBefore('.') ?: "-"}/${it.bps/1000}/${it.url.all { ch -> ch.code in 33..126 }}" })
+                check(set != null)
+            }
+            val first = set?.takeIf { InstrumentationRegistry.getArguments().getString("pinStart") == "1" }
+                ?.choices?.minByOrNull { kotlin.math.abs(it.height-480) }
+            if (first != null) control.pinIndexed(requireNotNull(set.idFor(first.url)))
+            val video = set?.source(network,MediaItem.fromUri(item.stream),cn.liuguang.cinema.player.StreamRetry(false))
+                ?: factory.createMediaSource(MediaItem.fromUri(item.stream))
             player.volume = 0f
             player.setVideoSurface(surface)
+            // Decoder input may change seconds before the frame reaches the surface.
+            val frame = java.util.concurrent.atomic.AtomicReference<androidx.media3.common.Format>()
+            if (set != null) player.setVideoFrameMetadataListener { _, _, format, _ ->
+                if (frame.get() !== format) frame.set(format)
+            }
+            if (set != null) player.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                private var samples = 0
+                private var prior = 0L
+                private var previous = 0
+                override fun onLoadCompleted(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                        loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo,
+                        mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData) {
+                    if (mediaLoadData.trackType != androidx.media3.common.C.TRACK_TYPE_VIDEO) return
+                    val h = mediaLoadData.trackFormat?.height ?: return
+                    val start = mediaLoadData.mediaStartTimeMs
+                    val end = mediaLoadData.mediaEndTimeMs
+                    if (samples < 18 && (h != previous || loadEventInfo.loadDurationMs > 660 || start < 15000))
+                        report("segments h=$h from=$start to=$end at=${player.currentPosition} reserve=${player.totalBufferedDuration} cost=${loadEventInfo.loadDurationMs} bytes=${loadEventInfo.bytesLoaded} prev=$prior")
+                    previous = h
+                    if (end > 0) prior = end
+                    samples++
+                }
+            })
             player.setMediaSource(if (item.audioStream.isEmpty()) video else MergingMediaSource(video,
                 factory.createMediaSource(MediaItem.fromUri(item.audioStream))))
             player.prepare()
@@ -267,6 +362,63 @@ class LoginFlowDeviceTest {
                 }
             }
             report("bili decoded=true frames=${player.videoDecoderCounters?.renderedOutputBufferCount} height=${player.videoFormat?.height}")
+            if (set != null) {
+                val before = player.videoFormat
+                fun diagnosticId(id:String?) = id?.takeIf { it.matches(Regex("[0-9:.-]*(lgv)?[0-9]{1,3}")) } ?: "other"
+                val group = player.currentTracks.groups.first { it.type == androidx.media3.common.C.TRACK_TYPE_VIDEO }
+                report("index output=${diagnosticId(before?.id)} bps=${before?.bitrate} pin=${first?.height} manual=${control.manual} rejected=$rejected")
+                report("index selected=" + (0 until group.length).joinToString(",") {
+                    "${diagnosticId(group.getTrackFormat(it).id)}/${group.getTrackFormat(it).height}/${group.isTrackSelected(it)}"
+                })
+                if (first != null) {
+                    check(control.manual && set.choice(before?.id) == first && set.choice(frame.get()?.id) == first)
+                    report("index initialPin=${first.height}")
+                }
+                val other = (0 until group.length).filter { group.isTrackSupported(it) && group.isTrackSelected(it) && group.getTrackFormat(it).height != before?.height }
+                    .minByOrNull { kotlin.math.abs(group.getTrackFormat(it).height - 720) } ?: error("no supported alternative")
+                val audio = player.audioDecoderCounters
+                val initial = player.currentPosition
+                var stalls = 0
+                var underruns = 0
+                var waiting = -1L
+                var maxWait = 0L
+                player.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+                    override fun onPlaybackStateChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,state: Int) {
+                        if (state == androidx.media3.common.Player.STATE_BUFFERING) {
+                            stalls++
+                            waiting = eventTime.realtimeMs
+                            report("index waitingAt=${player.currentPosition} reserve=${player.totalBufferedDuration} height=${player.videoFormat?.height} buffered=${player.bufferedPosition}")
+                        } else if (state == androidx.media3.common.Player.STATE_READY && waiting >= 0) {
+                            maxWait = maxOf(maxWait,eventTime.realtimeMs-waiting)
+                            waiting = -1L
+                            report("index readyAt=${player.currentPosition} reserve=${player.totalBufferedDuration} maxWait=$maxWait height=${player.videoFormat?.height}")
+                        }
+                    }
+                    override fun onAudioUnderrun(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime,
+                                                 bufferSize: Int,bufferSizeMs: Long,elapsedSinceLastFeedMs: Long) { underruns++ }
+                })
+                val to = group.getTrackFormat(other)
+                report("index auto=${group.isAdaptiveSupported} target=${to.height} initial=$initial reserve=${player.totalBufferedDuration}")
+                check(control.pin(group,other))
+                withTimeout(18_000) {
+                    while (frame.get()?.height != to.height || player.currentPosition < initial+2500) {
+                        player.playerError?.let { report("bili switchError=${it.errorCode}"); error("switch") }
+                        delay(80)
+                    }
+                }
+                report("index height=${frame.get()?.height} reserve=${player.totalBufferedDuration} elapsed=${player.currentPosition-initial} audioRetained=${player.audioDecoderCounters===audio} stalls=$stalls underruns=$underruns")
+                check(!rejected && underruns == 0 && stalls == 0 && player.audioDecoderCounters === audio)
+                control.automatic()
+                val resumed = player.currentPosition
+                withTimeout(8000) {
+                    while (player.currentPosition < resumed + 2900) {
+                        player.playerError?.let { error("auto decode") }
+                        delay(100)
+                    }
+                }
+                report("index automatic=${!control.manual} height=${frame.get()?.height} audioRetained=${player.audioDecoderCounters===audio} stalls=$stalls underruns=$underruns")
+                check(!control.manual && !rejected && underruns == 0 && stalls == 0 && player.audioDecoderCounters === audio)
+            }
         } finally {
             player.release()
             surface.release()

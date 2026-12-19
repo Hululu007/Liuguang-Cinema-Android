@@ -228,6 +228,7 @@ internal object DirectoryInitPolicy {
  * through Init.class.getResourceAsStream(), even for an otherwise valid directory. */
 internal class DirectoryRuntime(private val baseContext: Context, private val isolated: Boolean = true) {
     private val app = DirectoryContext(baseContext, isolated)
+    fun cookieBridge(network: IReadPublic?) = app.setCookieBridge(network)
     fun openWindow(ticket: String, bridge: IReadPublic) =
         if (isolated) null else DirectoryWindow.open(ticket,app,bridge)
     private var session: String? = null

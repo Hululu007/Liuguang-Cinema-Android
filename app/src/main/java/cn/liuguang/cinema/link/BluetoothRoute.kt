@@ -42,7 +42,7 @@ internal object BluetoothRoute {
     }
 
     fun permitted(context: Context) = Build.VERSION.SDK_INT < 31 ||
-        context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) == PackageManager.PERMISSION_GRANTED
+        runCatching { context.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT)==PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
     @SuppressLint("MissingPermission")
     private fun paired(context: Context): List<BluetoothDevice> {

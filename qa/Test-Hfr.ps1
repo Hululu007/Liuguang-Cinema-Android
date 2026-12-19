@@ -1,20 +1,24 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Serial,
-    [ValidateSet('cast','normal','burst','auto','scarce','weak','redirect','masked')][string[]]$Case=@('cast','normal','burst','auto','scarce'),
+    [ValidateSet('cast','normal','baseline','burst','auto','scarce','weak','redirect','masked','reject')][string[]]$Case=@('cast','normal','burst','auto','scarce'),
     [string]$Adb='adb',
     [string]$Media
 )
-# This script only accepts the isolated guest variant. The fixture server and
+# The rejection scenario requires the isolated guest app, all other
+# scenarios require the isolated playback QA app. The fixture server and
 # the USB reverse survive for precisely the duration of this test run.
 $ErrorActionPreference='Stop'
 $adbPath=(Get-Command $Adb -CommandType Application | Select-Object -First 1).Source
 $node=(Get-Command node -CommandType Application | Select-Object -First 1).Source
-$pkg='cn.liuguang.cinema.qa.debug'
+$pkg=if ($Case -contains 'reject') {
+    if ($Case.Count -ne 1) {throw 'Run the inventory-only quality test separately'}
+    'cn.liuguang.cinema.inventoryqa.debug'
+} else {'cn.liuguang.cinema.qa.debug'}
 $runner="$pkg.test/androidx.test.runner.AndroidJUnitRunner"
 if ($Serial -notmatch '^[a-zA-Z0-9._:-]+$' -or (& $adbPath -s $Serial get-state) -ne 'device') { throw 'An online adb device is required' }
 if (!(& $adbPath -s $Serial shell pm list instrumentation | Select-String -SimpleMatch $runner)) { throw 'Install the isolated QA APK and its instrumentation first' }
-$standard=@{weak='adaptiveWeakNetwork'; redirect='oneTimeManifestRedirectPreservesTheRelativeSegmentBase'; masked='playlistUnderMp4DoesNotEnterTheProgressiveCache'}
+$standard=@{reject='rejectedQualityKeepsPlaying'; weak='adaptiveWeakNetwork'; redirect='oneTimeManifestRedirectPreservesTheRelativeSegmentBase'; masked='playlistUnderMp4DoesNotEnterTheProgressiveCache'}
 $ordinary=$standard.ContainsKey($Case[0])
 if ($Case | Where-Object {$standard.ContainsKey($_) -ne $ordinary}) {throw 'Run ordinary and HFR fixture sets separately'}
 $group=if ($ordinary) {'media'} else {'hfr'}
@@ -44,11 +48,12 @@ try {
     $reverse=$true
     foreach ($mode in $Case) {
         $method=if ($ordinary) {$standard[$mode]} elseif ($mode -eq 'cast') {'castInPlayer'} else {'highFrameRate'}
-        $network=switch($mode) {'cast' {'normal'} 'auto' {'burst'} default {$mode}}
+        $network=switch($mode) {'cast' {'normal'} 'baseline' {'normal'} 'auto' {'burst'} default {$mode}}
+        $guard=[int]($mode -ne 'baseline')
         $abr=[int]($mode -in 'auto','scarce')
         $report="$scratch/test.txt"
-        $argsList=@('-s',$Serial,'shell','am','instrument','-w','-r','-e','physicalQa','1','-e','media','1','-e','hfr','1',
-            '-e','network',$network,'-e','abr',$abr,'-e','class',"'cn.liuguang.cinema.PlayerDeviceTest#$method'",$runner)
+        $argsList=@('-s',$Serial,'shell','am','instrument','-w','-r','-e','physicalQa','1','-e','qualityFaults',[int]($mode -eq 'reject'),'-e','media','1','-e','hfr','1',
+            '-e','network',$network,'-e','guard',$guard,'-e','abr',$abr,'-e','class',"'cn.liuguang.cinema.PlayerDeviceTest#$method'",$runner)
         $test=Start-Process $adbPath -WindowStyle Hidden -PassThru -ArgumentList $argsList -RedirectStandardOutput $report -RedirectStandardError "$scratch/test.err"
         for ($k=0;$k -lt 50 -and !$test.HasExited;$k++) {
             if (Select-String -LiteralPath $report -Pattern 'foreground-ready|INSTRUMENTATION_CODE' -Quiet) { break }
@@ -61,9 +66,9 @@ try {
         if (!$test.WaitForExit(155000)) {throw "Guest test timed out in $mode"}
         $test.WaitForExit()
         $output=Get-Content -LiteralPath $report
-        $output | Select-String -Pattern '^QA (cast|hfr|ABR|Decoder|Clock|HLS untyped)|^OK |^INSTRUMENTATION_STATUS: stack=|^Tests run:|^FAILURES' |
+        $output | Select-String -Pattern '^QA (cast|hfr|ABR|Decoder|Clock|HLS untyped|reject)|^OK |^INSTRUMENTATION_STATUS: stack=|^Tests run:|^FAILURES' |
             ForEach-Object { $_.Line.Substring(0,[Math]::Min(220,$_.Line.Length)) }
-        if ($test.ExitCode -or !($output -match '^OK \(1 test\)') -or !($output -match '^QA (cast overlay|hfr summary|ABR summary|HLS untyped redirect)')) { $failures += $mode }
+        if ($test.ExitCode -or !($output -match '^OK \(1 test\)') -or !($output -match '^QA (cast overlay|hfr summary|ABR summary|HLS untyped redirect|reject rollback=true)')) { $failures += $mode }
     }
     if ($failures.Count) { throw "Playback checks failed for $($failures -join ', ')" }
 } finally {

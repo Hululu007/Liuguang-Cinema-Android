@@ -66,10 +66,11 @@ class PlayerDeviceTest {
         val settings = mapOf("engine" to "exo","decoder" to "hardware","color" to "auto","render" to "surface",
             "backgroundMode" to "pause","speed" to "1.0","private" to "true","preload" to "false",
             "routes" to "manual","weak" to "false","adaptive" to "true","buffer" to "1","next" to "false",
-            "intro" to "0","outro" to "0","musicOrder" to "Sequence","faceDown" to "false","mix" to "true","tunnel" to "false","aac" to "true")
-        val before = settings.keys.associateWith { store.string(it) }
-        settings.forEach { (k,v) -> store.put(k,v) }
+            "intro" to "0","outro" to "0",HlsPlayback.KEY to "true",EpisodeTiming.MASTER to "true",EpisodeTiming.DEFAULT to "",
+            "musicOrder" to "Sequence","faceDown" to "false","mix" to "true","tunnel" to "false","aac" to "true")
+        val snapshot = PlaybackTestSettings()
         try {
+            settings.forEach { (k,v) -> snapshot.remember(store,k); store.put(k,v) }
             fun exercise() {
                 runBlocking(Dispatchers.Main) {
                     await("ready") { activity.model.ready }
@@ -87,7 +88,9 @@ class PlayerDeviceTest {
                 }
             }
             if (InstrumentationRegistry.getArguments().getString("physicalQa") == "1") {
-                check(context.packageName == "cn.liuguang.cinema.qa.debug")
+                check(context.packageName == "cn.liuguang.cinema.qa.debug" ||
+                    context.packageName == "cn.liuguang.cinema.inventoryqa.debug" &&
+                        Account.read(store).isEmpty() && store.string("bili.session").isBlank() && !store.flag("link.enabled"))
                 report("foreground-request")
                 context.startActivity(android.content.Intent(context,MainActivity::class.java)
                     .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
@@ -107,9 +110,179 @@ class PlayerDeviceTest {
                 exercise()
             }
         } finally {
-            before.forEach { (k,v) -> store.put(k,v) }
+            snapshot.restore()
             runBlocking { store.flush() }
         }
+    }
+
+    @Test fun inAppVideoAndPerEpisodeComments() = runPlayer {
+        val model=activity.model
+        fun find(root: android.view.View, type: Class<*>): android.view.View? {
+            if (type.isInstance(root)) return root
+            if (root is android.view.ViewGroup) {
+                for (i in 0 until root.childCount) find(root.getChildAt(i),type)?.let { return it }
+            }
+            return null
+        }
+        fun video()=find(activity.window.decorView,androidx.media3.ui.PlayerView::class.java)
+        fun comments()=find(activity.window.decorView,DanmakuView::class.java)
+        fun ink(): Int {
+            val view=comments() ?: return 0
+            if (view.width<=0 || view.height<=0) return 0
+            val image=android.graphics.Bitmap.createBitmap(260,150,android.graphics.Bitmap.Config.ARGB_8888)
+            val canvas=android.graphics.Canvas(image)
+            canvas.scale(260f/view.width,150f/view.height)
+            view.draw(canvas)
+            var amount=0
+            for (x in 0 until 260) for (y in 0 until 150) if (image.getPixel(x,y) ushr 24>10) amount++
+            image.recycle()
+            return amount
+        }
+        suspend fun click(description:String) {
+            val ui=runner.uiAutomation
+            fun press(n:android.view.accessibility.AccessibilityNodeInfo):Boolean {
+                if (n.packageName!=context.packageName) return false
+                if (n.contentDescription?.toString()==description && n.isVisibleToUser) {
+                    var p:android.view.accessibility.AccessibilityNodeInfo?=n
+                    while (p!=null && p.packageName==context.packageName) {
+                        if (p.isClickable) return p.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
+                        p=p.parent
+                    }
+                }
+                return (0 until n.childCount).any { n.getChild(it)?.let(::press)==true }
+            }
+            val success=withContext(Dispatchers.IO) {
+                withTimeoutOrNull(6000) {
+                    while (ui.rootInActiveWindow?.let(::press)!=true) delay(120)
+                    true
+                }
+            }
+            assertTrue(description,success==true)
+        }
+        val before=listOf("danmaku","dm.auto","dm.special","dm.source","player.inline").associateWith { store.string(it) }
+        try {
+            store.put("player.inline",null)
+            store.put("dm.auto",false) // A stale setting from the previous release must not disable the new master.
+            store.put("dm.special",true)
+            store.put("dm.source","auto")
+            store.put("danmaku",true)
+            fun payload(label:String)="<i>"+(0..50 step 3).joinToString("") {
+                """<d p="$it,7,25,16777215,0">[0.1,0.2,"1-0.9",4,"$label",12,0,0.8,0.7,3000,100]</d>"""
+            }+"</i>"
+            val film=Film("ephemeral:test","windowId","小窗测试",lines=listOf(Line("测试",
+                listOf(Episode("第01集",uri("cinema.mp4")),Episode("第02集",uri("cinema.mp4"))))))
+            val first=Playback(film,danmaku=payload("第一集显示"))
+            start(first)
+            rendered("inline-before")
+            await("first special rendered",5500) { ink()>5 }
+            val active=service.player
+            val full=requireNotNull(video())
+            val width=full.width
+            val pos=active.currentPosition
+            val frames=service.exo!!.videoDecoderCounters!!.renderedOutputBufferCount
+            model.go(Screen.PlayerSettings)
+            await("settings mini") { model.screen==Screen.PlayerSettings && video()===full && full.width in 1 until width && comments()==null }
+            await("mini clock") { active.currentPosition>pos+800 && service.exo!!.videoDecoderCounters!!.renderedOutputBufferCount>frames+2 }
+            val small=full.width
+            click("暂停小窗")
+            await("mini pause") { !active.playWhenReady }
+            click("继续小窗播放")
+            await("mini resume") { active.isPlaying }
+            click("返回播放页")
+            await("return to same player") { model.screen==Screen.Player && video()===full && full.width==width && ink()>5 }
+            assertSame(active,service.player)
+            assertEquals(1,model.stack.count { it==Screen.Player })
+            assertTrue(active.currentPosition>pos)
+            report("inline sameSurface=true width=$width mini=$small before=$pos after=${active.currentPosition} pauseReturn=true")
+            store.put("danmaku",false)
+            await("danmaku disabled") { comments()==null }
+            start(first.copy(index=1,danmaku=payload("第二集显示")))
+            rendered("inline-second")
+            assertNull(comments())
+            store.put("danmaku",true)
+            await("second special rendered",5000) { ink()>5 }
+            activity.onBackPressedDispatcher.onBackPressed()
+            await("back to mini",5000) { model.screen!=Screen.Player && video()!=null && active.playWhenReady }
+            click("关闭小窗并结束播放")
+            await("inline closed") { model.playback==null && video()==null && PlaybackService.instance.value?.current==null }
+            assertFalse(Screen.Player in model.stack)
+            store.put("player.inline",false)
+            start(first)
+            rendered("inline-opt-out")
+            model.go(Screen.Caption)
+            await("mini disabled") { video()==null && PlaybackService.instance.value?.player?.playWhenReady!=true }
+            model.back()
+            await("player still available") { model.screen==Screen.Player && video()!=null }
+            report("inline close=true disabled=true specialOnSecond=true")
+        } finally { before.forEach { (key,value) -> store.put(key,value) } }
+    }
+
+    @Test fun subtitlesFollowEpisodeAndInlineWindow() = runPlayer {
+        val model=activity.model
+        val ui=runner.uiAutomation
+        fun visible(node:android.view.accessibility.AccessibilityNodeInfo,word:String):Boolean {
+            if (node.packageName!=context.packageName) return false
+            if (node.isVisibleToUser && node.text?.toString()?.contains(word)==true) return true
+            return (0 until node.childCount).any { node.getChild(it)?.let { child -> visible(child,word) }==true }
+        }
+        suspend fun assertCaption(word:String) {
+            val found=withContext(Dispatchers.IO) {
+                withTimeoutOrNull(5000L) {
+                    while (ui.rootInActiveWindow?.let { visible(it,word) }!=true) delay(110L)
+                    true
+                }
+            }
+            val now=model.subtitleTiming.stamp(player.currentPosition)
+            val correct=model.activeCaptions?.active(now)?.contains(word)==true
+            report("caption screen=${model.screen} clock=$now owner=$correct visible=${found==true}")
+            assertTrue("subtitle not visible: $word on ${model.screen}",found==true)
+        }
+        val film=Film("ephemeral:test","caption-${UUID.randomUUID()}","字幕测试",lines=listOf(
+            Line("测试",listOf(Episode("第一集",uri("cinema.mp4")),Episode("第二集",uri("cinema.mp4"))))))
+        val srt="1\n00:00:00,000 --> 00:00:08,000\n窗外的星光\n\n2\n00:00:08,000 --> 00:01:00,000\n在海面闪烁\n\n"
+        val first=Playback(film,subtitle=srt)
+        val saved="subtitle."+first.historyKey
+        val before=listOf("subtitleAuto","subSize","subAlpha","subTone","player.inline","danmaku",saved)
+            .associateWith { store.string(it) }
+        try {
+            store.put("player.inline",true)
+            store.put("danmaku",false)
+            store.put("subtitleAuto",true)
+            start(first)
+            rendered("caption first")
+            val active=player
+            player.pause()
+            await("subtitle loaded") { model.activeCaptions?.cues?.size==2 }
+            assertCaption("窗外的星光")
+            model.subtitleTiming=SubtitleTiming(-9000,1.04f)
+            assertCaption("在海面闪烁")
+            player.play()
+            model.go(Screen.Caption)
+            await("caption settings") { model.screen==Screen.Caption && active.isPlaying }
+            store.put("subSize",20.75f)
+            store.put("subTone",2)
+            store.put("subAlpha",.86f)
+            assertCaption("在海面闪烁")
+            assertSame(active,player)
+            store.put(saved,"1\n00:00:00,000 --> 00:01:00,000\n本集已校正\n")
+            assertCaption("本集已校正")
+            assertEquals(SubtitleTiming(),model.subtitleTiming)
+            model.returnToPlayer()
+            await("back from captions") { model.screen==Screen.Player && active.isPlaying }
+            assertCaption("本集已校正")
+            store.put(saved,null)
+            await("restored provided captions") { model.activeCaptions?.cues?.size==2 }
+            store.put("subtitleAuto",false)
+            await("disabled provided captions") { model.activeCaptions==null }
+            start(first.selectEpisode(0,1).copy(subtitle=srt.replace("窗外的星光","另一集的海浪")))
+            rendered("caption next")
+            assertNull(model.activeCaptions)
+            store.put("subtitleAuto",true)
+            assertCaption("另一集的海浪")
+            assertTrue(model.activeCaptions?.key==service.current?.captionKey)
+            assertEquals(SubtitleTiming(),model.subtitleTiming)
+            report("caption visible=true speedAndDelay=true smallWindow=true savedPriority=true nextEpisode=true")
+        } finally { before.forEach { (name,value) -> store.put(name,value) } }
     }
 
     @Test fun castInPlayer() {
@@ -392,6 +565,48 @@ class PlayerDeviceTest {
         }
     }
 
+    @Test fun hlsSplicesAndClock() = runPlayer {
+        val media=movie("long.m3u8","splice")
+        start(media)
+        rendered("splice-through",5_600)
+        assertEquals(40_000L,player.duration)
+        assertEquals(2,service.hlsTimeline?.breaks)
+        assertEquals(8000L,service.hlsTimeline?.removedMs)
+        val stats=withContext(Dispatchers.IO) {
+            val url=java.net.URL(media.episode.url.substringBeforeLast('/')+"/stats")
+            val connection=url.openConnection().apply { connectTimeout=3000; readTimeout=3000 }
+            org.json.JSONObject(connection.getInputStream().bufferedReader().use { it.readText() })
+        }
+        val requests=stats.getJSONArray("requested")
+        val ids=(0 until requests.length()).map { requests.getInt(it) }
+        report("splice manifests=${stats.getInt("manifests")} requested=$ids")
+        assertEquals(1,stats.getInt("manifests"))
+        assertTrue(1 in ids && 3 in ids && 0 !in ids && 2 !in ids)
+        player.pause()
+        player.seekTo(18_000)
+        await("seek clean") { player.playbackState==Player.STATE_READY && player.currentPosition in 17_950..18_050 }
+        service.toggleHls(requireNotNull(service.current),false)
+        await("restore original") { player.duration==48_000L && player.playbackState==Player.STATE_READY }
+        report("splice original=${player.duration} position=${player.currentPosition} paused=${!player.playWhenReady}")
+        assertFalse(player.playWhenReady)
+        assertTrue(player.currentPosition in 25_900..26_100)
+        service.toggleHls(requireNotNull(service.current),true)
+        await("back to clean") { player.duration==40_000L && player.playbackState==Player.STATE_READY }
+        report("splice restored=${player.duration} position=${player.currentPosition} paused=${!player.playWhenReady}")
+        assertFalse(player.playWhenReady)
+        assertTrue(player.currentPosition in 17_900..18_100)
+        start(movie("long.m3u8","splice").copy(start=17000L,savedDuration=48000L))
+        rendered("splice resume",9000)
+        assertTrue(player.currentPosition in 9000..13000)
+        start(movie("long.m3u8","splice").copy(start=17000L))
+        rendered("splice explicit",17000)
+        assertTrue(player.currentPosition in 17000..21000)
+        start(movie("long.m3u8","splice").copy(subtitle="test.srt"))
+        rendered("splice sidecar")
+        assertEquals(48000L,player.duration)
+        assertNull(service.hlsTimeline)
+    }
+
     @Test fun unmarkedLiveWindowAndVodResume() = runPlayer {
         // A third-party catalog can supply a live HLS feed in a VOD episode.
         // Relative position zero expires first. No inferred live state can
@@ -550,6 +765,68 @@ class PlayerDeviceTest {
 
     /** Physical device only, using the isolated guest package and an explicit
      * ADB reverse for the generated fixture. No account media or device volume changes. */
+    @Test fun rejectedQualityKeepsPlaying() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("qualityFaults") == "1")
+        check(context.packageName == "cn.liuguang.cinema.inventoryqa.debug")
+        runPlayer {
+            val catalog = CinemaData.catalog
+            val initial = catalog.entries.value
+            val origin = uri("cinema.mp4")
+            val site = Site(origin,"local-reject","本地测试",1,origin)
+            val test = Repository(origin,"本地测试",org.json.JSONObject(),listOf(site),emptyList())
+            val rows = initial + test
+            val base = StreamChoice("原画",uri("long.m3u8"),1_400_000,720)
+            val deny = StreamChoice("超清",uri("cinema.mp4","deny"),2_800_000,1080)
+            val broken = StreamChoice("损坏",uri("cinema.mp4","broken"),850_000,480)
+            val slow = StreamChoice("延时",uri("cinema.mp4","hold"),700_000,360)
+            val good = StreamChoice("低档",uri("v240.m3u8"),400_000,240)
+            val movie = Playback(singleFilm("切换回退测试",base.url,site.hash),stream=base.url,
+                streams=listOf(base,deny,broken,slow,good),resolvedIndex=0)
+            catalog.entries.value = rows
+            try {
+                start(movie)
+                rendered("reject",800)
+                await("first frame metadata") { service.feedback.hasPicture }
+                check(service.feedback.notice == null)
+                val old = requireNotNull(service.current)
+                val engine = requireNotNull(service.exo)
+                val audio = engine.audioDecoderCounters
+                val mark = engine.currentPosition
+                service.changeStream(old,deny,automatic=true)
+                await("auto rejection",4500) { service.feedback.notice?.failure == true }
+                val auto = requireNotNull(service.feedback.notice)
+                check(auto.label.startsWith("自动") && service.sourceAutomatic)
+                service.feedback.clear(auto)
+                service.changeStream(old,deny,automatic=true)
+                delay(500)
+                check(service.feedback.notice == null)
+                service.changeStream(old,slow)
+                delay(130)
+                service.changeStream(old,deny)
+                await("manual rejection",4500) { service.feedback.notice?.failure == true }
+                val manual = requireNotNull(service.feedback.notice)
+                check(!manual.label.startsWith("自动") && manual.label.contains("保留"))
+                check(service.current === old && engine === service.exo && engine.audioDecoderCounters === audio)
+                check(engine.currentPosition >= mark + 300 && service.stalls == 0 && service.failure.isBlank())
+                report("reject retained=true clock=${engine.currentPosition-mark} sameAudio=true autoThrottled=true manual=true")
+                service.feedback.clear(manual)
+                service.changeStream(old,broken)
+                await("rollback",14000) { service.current !== old && service.current?.stream == base.url &&
+                    service.playing && service.feedback.notice?.label?.contains("恢复原画质") == true }
+                val restored = requireNotNull(service.current)
+                check(engine.currentPosition >= mark - 150 && service.failure.isBlank())
+                service.changeStream(restored,good)
+                await("manual success",9000) { service.visibleStream == good.url && service.feedback.notice?.failure == false }
+                check(!service.sourceAutomatic && service.playing && service.failure.isBlank())
+                report("reject rollback=true sameClock=true success=true current=${service.feedback.notice?.label}")
+                delay(700)
+                check(service.current?.stream == good.url)
+            } finally {
+                catalog.entries.compareAndSet(rows,initial)
+            }
+        }
+    }
+
     @Test fun highFrameRate() {
         val args = InstrumentationRegistry.getArguments()
         assumeTrue(args.getString("hfr") == "1")
@@ -557,6 +834,7 @@ class PlayerDeviceTest {
         val mode = args.getString("network","burst")
         check(mode in setOf("normal","burst","scarce"))
         val adaptive = args.getString("abr") == "1"
+        val protect = args.getString("guard") != "0"
         val source = if (adaptive) "hfr" else "v1440"
         val session = UUID.randomUUID().toString().take(8)
         val uri = "http://127.0.0.1:41793/$mode/$session/$source.m3u8"
@@ -575,7 +853,7 @@ class PlayerDeviceTest {
             }
         capabilities.forEach { report("hfr decoder $it") }
         runPlayer {
-            store.put("weak","true")
+            store.put("weak",protect.toString())
             store.put("routes","auto")
             store.put("buffer","2")
             store.put("adaptive",adaptive.toString())
@@ -613,8 +891,10 @@ class PlayerDeviceTest {
                 var minReserve = Long.MAX_VALUE
                 var samples = 0
                 var high = 0
+                var guarded = 0
                 while (SystemClock.elapsedRealtime()-ready < 82_000L && exo.currentPosition < 46_500L &&
                        exo.playbackState != Player.STATE_ENDED && service.failure.isEmpty()) {
+                    if (service.protecting) guarded++
                     val video = exo.videoDecoderCounters
                     val format = exo.videoFormat
                     val height = format?.height ?: 0
@@ -634,7 +914,7 @@ class PlayerDeviceTest {
                 val counters = exo.videoDecoderCounters
                 val frames = counters?.renderedOutputBufferCount ?: 0
                 val audio = exo.audioDecoderCounters?.renderedOutputBufferCount ?: 0
-                report("hfr summary mode=$mode auto=$adaptive levels=$heights pos=${exo.currentPosition} elapsed=$elapsed reserve=$minReserve high=$high/$samples")
+                report("hfr summary mode=$mode auto=$adaptive levels=$heights pos=${exo.currentPosition} elapsed=$elapsed reserve=$minReserve high=$high/$samples protection=$protect active=$guarded")
                 report("hfr rendered=$frames drop=${counters?.droppedBufferCount} skip=${counters?.skippedOutputBufferCount} audio=$audio stalls=${service.stalls} underruns=$underruns")
                 assertTrue("Decoder failed",service.failure.isEmpty())
                 assertTrue("Both clocks must advance",audio > 500 && frames > 500 && exo.currentPosition >= 45_000L)
@@ -650,6 +930,7 @@ class PlayerDeviceTest {
                             heights.drop(down+2).any { it > heights[down+1] })
                     }
                 }
+                if (mode == "normal" || !protect) assertEquals("Fast network changed policy",0,guarded)
                 assertEquals("Audio buffer ran dry",0,underruns)
                 assertEquals("Playback stalled",0,service.stalls)
             } finally {
@@ -833,6 +1114,41 @@ class PlayerDeviceTest {
         }
     }
 
+    @Test fun preserveScenesAndContinueManualOrder() = runPlayer {
+        val film = Film("test-series","scene-test","保留片段测试",lines=listOf(Line("测试",
+            listOf(3,1,2).map { Episode("第${it}集",uri("cinema.mp4")) })))
+        val index = film.lines.single().episodeIndex
+        val timing = EpisodeTiming(intro=12500,tail=9500,own=true,
+            keepOpening=true,opening=3100,keepEnding=true,ending=3000)
+        try {
+            timing.save(store,film)
+            store.episodeOrders.save(film,0,index.encode(listOf(2,0)))
+            store.flush()
+            val restored=withContext(Dispatchers.IO) { Vault(context).episodeOrders.get(film,0) }
+            assertEquals(listOf(2,0,1),restored.indices)
+            start(Playback(film,index=2))
+            rendered("Opening before credits",450)
+            assertTrue("opening retained",player.currentPosition<3100)
+            rendered("Skipped only the marked intro",12800,9500)
+            val duration=player.duration
+            assertTrue(duration>24000)
+            player.seekTo(duration-9300)
+            await("Post-credits scene") { player.isPlaying && player.currentPosition>=duration-3100 }
+            assertEquals(2,service.current!!.index)
+            player.seekTo(duration-8750)
+            delay(1250)
+            assertTrue("manual replay must not trigger twice",player.currentPosition<duration-5000)
+            assertTrue(service.advance(1))
+            await("Pinned episode not physical index") { service.current?.index==0 && service.playing }
+            rendered("Second opening",300)
+            assertTrue(player.currentPosition<3100)
+            report("Opening, ending, manual replay and durable reordered playback passed")
+        } finally {
+            store.episodeOrders.save(film,0,null)
+            EpisodeTiming().save(store,film)
+        }
+    }
+
     @Test fun speedLoopAndSleepRespectTransitions() = runPlayer {
         store.put("next",true)
         val film = Film("test-series","timer","播放计划",lines = listOf(Line("main",
@@ -870,14 +1186,14 @@ class PlayerDeviceTest {
         check(android.os.Build.FINGERPRINT.contains("sdk") && WarmCache.unmetered(context))
         val sample=movie("cinema.mp4",site="test-series")
         val limit=1024L*1024+12_345
-        val options=PlaybackOptions(preload=true)
+        val options=PlaybackOptions(preload=true,weakNetwork=false)
         suspend fun usage()=withContext(Dispatchers.IO) { WarmCache.bytes(context) }
         val before=usage()
         assertFalse(WarmCache.preload(context,sample,options.copy(weakNetwork=true),limit))
         assertFalse(WarmCache.preload(context,sample.copy(headers=mapOf("Origin" to "https://example.org")),options,limit))
         assertFalse(WarmCache.preload(context,sample,options,8L*1024*1024+1))
         assertEquals(before,usage())
-        assertTrue(WarmCache.preload(context,sample,options,limit))
+        assertTrue(WarmCache.preload(context,sample,options.copy(weakNetwork=true),limit,reserveChecked=true))
         val stored=usage()-before
         assertEquals(limit,stored)
         assertTrue(WarmCache.preload(context,sample,options,limit))

@@ -49,8 +49,9 @@ internal data class DiscoveryRows(val titles: List<DiscoveryTitle>,val retry: ((
     } else emptyList()
     val scope = model.searchScope
     val hints=if(suggest && edited && term.isNotBlank()) key(term,scope,model.searchSubset,revision,generation,library) {
-        val names by produceState(model.instantPredictions(term,scope,library=library)) {
-            delay(360)
+        val names by produceState<List<String>>(emptyList()) {
+            value=model.instantPredictions(term,scope,library=library)
+            delay(320)
             model.streamPredictions(term,scope,library) { value=it }
         }
         names.map { DiscoveryTitle(it,"","",it) }

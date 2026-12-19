@@ -32,7 +32,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import cn.liuguang.cinema.player.PlaybackService
 import com.google.zxing.BarcodeFormat
 import com.journeyapps.barcodescanner.BarcodeEncoder
 import coil3.compose.AsyncImage
@@ -332,10 +331,8 @@ internal object BiliPreferences {
         SavedToggle(model, "danmaku","载入弹幕","使用视频对应的公开弹幕",true)
     }
     if (loggingOut) Confirm("退出哔哩哔哩？","将移除此设备的登录会话和个人列表。已保存的播放历史与本地收藏单独管理。","退出",{ loggingOut = false }) {
-        if (PlaybackService.instance.value?.current?.film?.site == "bili") PlaybackService.instance.value?.end()
-        BiliClient.clearCache()
-        model.catalog.clearLookupCache()
         store.put("bili.session",null); store.put("bili.profile",null); profile = null
+        model.catalog.accountChanged(LoginSite.BILI)
         folders = emptyList(); folder = 0; input = ""; term = ""; reset(); loggingOut = false
     }
 }

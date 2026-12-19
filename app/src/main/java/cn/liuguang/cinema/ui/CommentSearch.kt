@@ -27,12 +27,13 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         CommentCatalog(
             credentials = { state.store.string(CommentCatalog.KEY) },
             relay = { state.store.string(CommentCatalog.RELAY_KEY) }
-        )
+        ).also { it.archive=state.store.commentSession(refresh=true) }
     }
     val revision by state.store.revision.collectAsState()
     val pref = remember(revision) { CommentPreference.read(state.store) }
     val selected = remember { mutableIntStateOf(if (item.film.site == "bili") 3 else 0) }
     val preferred = remember { CommentMatcher.episodeNumber(item) }
+    val edition = remember(item.film,item.line,item.index) { CommentEdition(item) }
     val options = remember(pref) { listOf(pref.aggregate) + CommentSource.entries.map { listOf(it) } }
     val sources = options[selected.intValue]
     val bili = selected.intValue == 3
@@ -113,7 +114,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 submit {
                     val result = client.search(term,sources)
                     currentCoroutineContext().ensureActive()
-                    shows = result.shows
+                    shows = result.shows.sortedByDescending(edition::accepts)
                     status = when {
                         result.unavailable.size == 1 && sources.size == 1 -> result.failures.values.first()
                         result.unavailable.size == sources.size -> "来源暂不可用，请核对输入或更换来源"
@@ -128,13 +129,14 @@ import kotlinx.coroutines.flow.distinctUntilChanged
         val series = show
         if (series == null) {
             itemsIndexed(shows) { _, entry ->
-                Entry(entry.title,listOf(entry.source.label,entry.year).filter { it.isNotBlank() }.joinToString(" · "),Icons.Outlined.Forum) {
+                val caution = if (edition.accepts(entry)) "" else " · 可能是其他版本"
+                Entry(entry.title,entry.description+caution,Icons.Outlined.Forum) {
                     open(entry)
                 }
             }
         } else {
             item {
-                Entry(series.title,"${series.source.label} · 返回片名列表",Icons.Outlined.SwapHoriz) {
+                Entry(series.title,"${series.description} · 返回片名列表",Icons.Outlined.SwapHoriz) {
                     work?.cancel(); work = null; show = null; episodes = emptyList(); status = ""
                 }
             }
@@ -142,8 +144,10 @@ import kotlinx.coroutines.flow.distinctUntilChanged
                 TextButton({ open(series,true) }) { Text("加载完整选集") }
             }
             itemsIndexed(episodes) { _, episode ->
-                val same = episode.number != null && episode.number == preferred
-                Entry(episode.title,if (same) "与当前集数相同" else "加载本集弹幕",
+                val same = edition.accepts(series) && edition.compatibleLength(episode,state.duration) &&
+                    episode.number != null && episode.number == preferred
+                val length = if (episode.durationMs>0) formatTime(episode.durationMs)+" · " else ""
+                Entry(episode.title,length+if (same) "与当前集数相同" else "加载本集弹幕",
                     if (same) Icons.Outlined.CheckCircle else Icons.Outlined.ChatBubbleOutline) {
                     if (state.engine.current?.historyKey == item.historyKey) {
                         state.attach(client, CommentMatch(series.source,episode,series.title))
@@ -157,7 +161,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 
 @Composable internal fun FollowComments(state: Overlay, item: Playback) {
     val window = state.window ?: return
-    if (!state.showComments || state.activity.inPip) return
+    if (!state.showComments || state.activity.inPip || !state.model.showing(cn.liuguang.cinema.Screen.Player)) return
     LaunchedEffect(window,item.historyKey) {
         fun current() = state.window === window && item.historyKey == state.engine.current?.historyKey
         snapshotFlow { state.commentStyle.stamp(state.pos).coerceAtLeast(0L) }
@@ -197,10 +201,25 @@ import kotlinx.coroutines.flow.distinctUntilChanged
     ChoiceRow("弹幕来源",choices.values.toList(),choices.keys.indexOf(settings.source)) {
         store.put("dm.source",choices.keys.elementAt(it))
     }
+    Text("开启弹幕后，每集优先读取来源弹幕。智能匹配会在需要时查询片名，无痕模式下不自动查询。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+    val cache=remember(revision) { store.flag("dm.cache",true) }
+    var used by remember { mutableStateOf<Long?>(null) }
+    var clearing by remember { mutableStateOf(false) }
+    val scope=rememberCoroutineScope()
+    LaunchedEffect(cache) { used=store.commentArchive.size() }
     Panel {
-        Toggle("视频播放自动载入弹幕","开启弹幕后自动按顺序匹配并载入，换集自动同步（无痕模式除外）。",settings.auto) {
-            store.put("dm.auto",it)
+        Toggle("缓存在线弹幕","保留 48 小时，未匹配结果保留 15 分钟。最多 160 项、96 MiB，无痕模式下停用。",cache) {
+            store.put("dm.cache",it)
         }
+        TextButton({
+            clearing=true
+            scope.launch {
+                try {
+                    used=store.commentArchive.clear()
+                    model.alert(if (used==0L) "弹幕缓存已清理" else "部分缓存未清理，可稍后重试")
+                } finally { clearing=false }
+            }
+        },Modifier.focusRing(),enabled=!clearing) { Text("清理弹幕缓存"+(used?.let { " · "+formatBytes(it) } ?: "")) }
     }
     if (settings.source==CommentPreference.AUTO) {
         Text("智能匹配顺序",style=typography.titleMedium)
@@ -258,11 +277,11 @@ internal class CommentRequest(val key: String, val automatic: Boolean, val prefe
 
 @Composable internal fun SmartComments(state: Overlay, item: Playback, pref: CommentPreference, privateMode: Boolean) {
     val request=state.request ?: return
-    val visible=state.showComments && !state.activity.inPip
+    val visible=state.showComments && !state.activity.inPip && state.model.showing(cn.liuguang.cinema.Screen.Player)
     LaunchedEffect(item.historyKey,request,visible,pref,privateMode) {
         fun current() = state.request===request && state.engine.current?.historyKey==request.key
         if (!current()) return@LaunchedEffect
-        if (!visible || pref!=request.preferences || request.automatic && (!pref.auto || privateMode)) {
+        if (!visible || pref!=request.preferences || request.automatic && privateMode) {
             state.cancelMatch()
             return@LaunchedEffect
         }
@@ -273,7 +292,10 @@ internal class CommentRequest(val key: String, val automatic: Boolean, val prefe
         val api=CommentCatalog(
             credentials={ state.store.string(CommentCatalog.KEY) },
             relay={ state.store.string(CommentCatalog.RELAY_KEY) }
-        )
+        ).also {
+            it.archive=state.store.commentSession(refresh=!request.automatic)
+            if (request.automatic && pref.source==CommentPreference.AUTO) it.health=state.store.commentHealth
+        }
         try {
             if (groups.isEmpty()) throw UserProblem(if (pref.source==CommentPreference.DANDAN)
                 "请先设置弹弹play 凭据或签名中继" else "请先启用弹幕来源")
@@ -283,26 +305,6 @@ internal class CommentRequest(val key: String, val automatic: Boolean, val prefe
             ensureActive()
             if (!current()) return@LaunchedEffect
             if (found==null) {
-                // Desktop parity: if online matching finds no hit and the site supplied a danmaku URL, load it as fallback.
-                if (item.danmaku.web() && item.film.site != "bili") {
-                    val raw = runCatching {
-                        withContext(Dispatchers.IO) {
-                            CommentPayload.decode(Net.read(item.danmaku, limit = CommentPayload.LIMIT).bytes)
-                        }
-                    }.getOrNull().orEmpty()
-                    if (raw.isNotBlank() && current()) {
-                        val cues = withContext(Dispatchers.Default) {
-                            TimedText.comments(if (raw.trimStart().startsWith("<")) raw else RepositoryInput.normalizeJson(raw), "", "")
-                        }
-                        if (cues.isNotEmpty() && current()) {
-                            state.clearComments()
-                            state.comments = cues
-                            state.lastMatchedPref = pref
-                            state.commentStatus = "来源自带 · ${cues.size} 条"
-                            return@LaunchedEffect
-                        }
-                    }
-                }
                 state.lastMatchedPref = pref
                 throw UserProblem("未找到确定的分集，请手动搜索")
             }

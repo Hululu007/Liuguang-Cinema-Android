@@ -57,6 +57,36 @@ class CloudRangeProxyTest {
     private fun get(url: String,range: String? = null) = client.newCall(Request.Builder().url(url)
         .apply { if (range != null) header("Range",range) }.build()).execute()
 
+    @Test fun shortStartupAndSeekRangesGrowInPlaceWithoutLosingBytes() {
+        val original = Random(492).nextBytes(7 * 1024 * 1024 + 34)
+        val seen = CopyOnWriteArrayList<IntRange>()
+        upstream.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val range = requireNotNull(request.getHeader("Range")).removePrefix("bytes=")
+                val first = range.substringBefore('-').toInt()
+                val last = range.substringAfter('-').toInt()
+                seen += first..last
+                return MockResponse().setResponseCode(206)
+                    .setHeader("Content-Range","bytes $first-$last/${original.size}")
+                    .setHeader("ETag","\"same\"")
+                    .setBody(Buffer().write(original,first,last-first+1))
+            }
+        }
+        val route = proxy.register(upstream.url("/movie.mkv").toString(),emptyMap(),CloudSettings.Accel(true,3,2))
+        for (first in listOf(0,1234567,original.size - 2_200_007)) {
+            seen.clear()
+            get(route,"bytes=$first-").use { r ->
+                assertEquals(206,r.code)
+                assertArrayEquals(original.copyOfRange(first,original.size),r.body!!.bytes())
+            }
+            val parts = seen.filter { it.last != 0 }.sortedBy { it.first }
+            assertEquals(first until first+192*1024,parts.first())
+            assertTrue(parts.zipWithNext().all { (a,b) -> b.first == a.last+1 })
+            assertEquals(original.lastIndex,parts.last().last)
+            assertTrue(parts.any { it.last-it.first > 500*1024 })
+        }
+    }
+
     @Test fun ignoredRangeAfterSuccessfulProbeDoesNotReplayTheFilePrefix() {
         val url = route { if (it.getHeader("Range") == "bytes=0-0") slice(0,0) else full() }
         val offset = 2*block+19
@@ -448,6 +478,11 @@ class CloudRangeProxyTest {
         val plan = cn.liuguang.cinema.player.CloudPlayback.adjustPlan(base,CloudSettings.Accel(true,6,8),true)
         assertTrue(plan.bytes - base.bytes <= 16*1024*1024)
         assertTrue(plan.ceiling - base.ceiling <= 16*1024*1024)
+        assertTrue(plan.start > base.start && plan.resume > plan.start && plan.resume <= plan.min)
+        val weak = cn.liuguang.cinema.player.BufferPlan.plan(2,false,true,false,256)
+        val low = cn.liuguang.cinema.player.CloudPlayback.adjustPlan(weak,CloudSettings.Accel(true,3,2),true)
+        assertTrue(low.start >= plan.start && low.resume >= weak.resume)
+        assertEquals(base.start,cn.liuguang.cinema.player.CloudPlayback.adjustPlan(base,CloudSettings.Accel(true,1,1),true).start)
         val old = route { valid(it) }
         proxy.clearRoutes()
         val fresh = route { valid(it) }

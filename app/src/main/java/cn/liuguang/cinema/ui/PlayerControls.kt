@@ -169,10 +169,10 @@ private fun Modifier.onPointerEvent(type: PointerEventType, callback: AwaitPoint
     }
 }
 
-@Composable internal fun Preview(item: Playback, mark: Long, network: Boolean, modifier: Modifier) {
+@Composable internal fun Preview(item: Playback, mark: Long, network: Boolean, modifier: Modifier, original:Long=mark) {
     val context = LocalContext.current
     var frame by remember(item) { mutableStateOf<android.graphics.Bitmap?>(null) }
-    val second = mark / 1000
+    val second = original / 1000
     LaunchedEffect(item, second) {
         delay(115)
         frame = MediaExtras.preview(context, item, second * 1000, network)

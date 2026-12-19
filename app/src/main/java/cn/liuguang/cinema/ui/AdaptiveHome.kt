@@ -195,7 +195,7 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
     val repositories by model.catalog.entries.collectAsState()
     val films = page.current.films
     val revision by model.store.libraryRevision.collectAsState()
-    val recent = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(4) }
+    val recent = remember(revision) { model.store.bookmarked("history").recentWorks(4) }
     val density = LocalDensity.current
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }
     val horizontal = layout.width > layout.height && layout.width >= 545.dp

@@ -119,12 +119,12 @@ private val shadow = Shadow(Color.Black.copy(.8f), Offset(0f,1.5f),4f)
         }
         if (!service.buffering && service.failure.isBlank()) Row(Modifier.align(Alignment.Center).absoluteOffset(x = centerX, y = (-9).dp),
             verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(if (portrait) 10.dp else 32.dp)) {
-            if (item.live && multiple || item.index > 0)
+            if (item.live && multiple || service.canAdvance(-1))
                 LensButton(Icons.Outlined.SkipPrevious,if (item.live) "上个频道" else "上一集") { tune(-1) }
             else if (!item.live && state.duration > 0) LensButton(Icons.Outlined.Replay10,"后退十秒") { state.seek(state.pos-10000) }
             else Spacer(Modifier.size(48.dp))
             PlayButton(state,focus)
-            if (item.live && multiple || item.index < item.currentLine.episodes.lastIndex)
+            if (item.live && multiple || service.canAdvance(1))
                 LensButton(Icons.Outlined.SkipNext,if (item.live) "下个频道" else "下一集") { tune(1) }
             else if (!item.live && state.duration > 0) LensButton(Icons.Outlined.Forward10,"快进十秒") { state.seek(state.pos+10000) }
             else Spacer(Modifier.size(48.dp))

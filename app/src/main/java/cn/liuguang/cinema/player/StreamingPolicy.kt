@@ -25,18 +25,19 @@ import javax.net.ssl.SSLException
 data class PlaybackOptions(
     val engine: String = "exo", val decoder: String = "hardware", val rendering: String = "surface",
     val ratio: Int = 0, val background: String = "pause", val mix: Boolean = false, val tunnel: Boolean = false,
-    val aac: Boolean = false, val multiplier: Int = 2, val weakNetwork: Boolean = false, val agent: String = "",
+    val aac: Boolean = false, val multiplier: Int = 2, val weakNetwork: Boolean = true, val agent: String = "",
     val routes: String = "auto", val preload: Boolean = true, val adaptive: Boolean = true, val color: String = "auto",
-    val clarity: Boolean = false, val restoreColor: Boolean = false
+    val clarity: Boolean = false, val restoreColor: Boolean = false, val cleanHls:Boolean = true
 ) {
     val surface get() = rendering == "surface" || color == "hdr" || tunnel && decoder != "soft" && engine == "exo"
     companion object {
         fun read(store: Vault) = PlaybackOptions(store.string("engine","exo"),store.string("decoder","hardware"),
             store.string("render","surface"),store.string("aspect").toIntOrNull()?.coerceIn(0,3) ?: 0,
             store.string("backgroundMode","pip"),store.flag("mix"),store.flag("tunnel"),store.flag("aac"),
-            store.string("buffer").toIntOrNull()?.coerceIn(1,4) ?: 2,store.flag("weak"),
+            store.string("buffer").toIntOrNull()?.coerceIn(1,4) ?: 2,store.flag("weak",true),
             store.string("ua").takeIf { it.length <= 300 && it.all { c -> c.code in 32..126 } }.orEmpty(),
-            store.string("routes","auto"),store.flag("preload", true),store.flag("adaptive",true),store.string("color","auto"),store.flag("clarity"),store.flag("restoreColor"))
+            store.string("routes","auto"),store.flag("preload", true),store.flag("adaptive",true),store.string("color","auto"),store.flag("clarity"),store.flag("restoreColor"),
+            store.flag(HlsPlayback.KEY,true))
     }
 }
 data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: Int,
@@ -61,8 +62,9 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
             .setBackBuffer(back,false).build()
         return if (live) base else StreamLoadControl(this,base)
     }
-    fun selector(context: Context, options: PlaybackOptions): DefaultTrackSelector {
-        val selector = DefaultTrackSelector(context, AdaptiveVideo.Factory(this))
+    internal fun selector(context: Context, options: PlaybackOptions,
+                          videoSwitch: VideoSwitch? = null): DefaultTrackSelector {
+        val selector = DefaultTrackSelector(context, AdaptiveVideo.Factory(this,videoSwitch?.control ?: AdaptiveVideo.Control()))
         val builder = selector.buildUponParameters().setTunnelingEnabled(options.tunnel && options.decoder != "soft" && options.surface)
             // Keep adaptive steps on a compatible decoder. A manual choice can still switch codecs.
             .setAllowVideoMixedMimeTypeAdaptiveness(false)
@@ -90,22 +92,26 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
                 bytes,if (weak) .57f else .76f,0,ceiling,live)
         }
         fun choose(context: Context, options: PlaybackOptions, live: Boolean): BufferPlan {
+            // Link capabilities describe a radio, not the media origin. Every
+            // source starts with the same fast plan. LinkGuard needs evidence.
             val ram = context.getSystemService(ActivityManager::class.java)
-            val network = context.getSystemService(ConnectivityManager::class.java)
-            val kbps = network.getNetworkCapabilities(network.activeNetwork)?.linkDownstreamBandwidthKbps ?: 0
-            return plan(options.multiplier,live,options.weakNetwork || kbps in 1..2600,ram.isLowRamDevice,ram.memoryClass)
+            return plan(options.multiplier,live,false,ram.isLowRamDevice,ram.memoryClass)
         }
     }
 }
 
 /** Only transient transfer failures are retried. Refusals, bad certificates and cancellation are terminal. */
-class StreamRetry(private val weak: Boolean) : DefaultLoadErrorHandlingPolicy(if (weak) 6 else 3) {
+class StreamRetry(private val underPressure: () -> Boolean) : DefaultLoadErrorHandlingPolicy(3) {
+    constructor(weak: Boolean) : this({ weak })
+    override fun getMinimumLoadableRetryCount(dataType: Int) = if (underPressure()) 6 else 3
     override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
         val ex = loadErrorInfo.exception
-        if (loadErrorInfo.errorCount > if (weak) 6 else 3) return C.TIME_UNSET
+        if (loadErrorInfo.errorCount > if (underPressure()) 6 else 3) return C.TIME_UNSET
         val status = (ex as? HttpDataSource.InvalidResponseCodeException)?.responseCode
         if (status != null && status !in setOf(408, 429, 500, 502, 503, 504)) return C.TIME_UNSET
-        if (generateSequence<Throwable>(ex) { it.cause }.take(12).any { it is SSLException || it is CancellationException || it is cn.liuguang.cinema.data.DiscProblem }) return C.TIME_UNSET
+        if (generateSequence<Throwable>(ex) { it.cause }.take(12).any { it is SSLException ||
+                it is CancellationException || it is cn.liuguang.cinema.data.DiscProblem ||
+                it is java.io.InterruptedIOException && it !is java.net.SocketTimeoutException }) return C.TIME_UNSET
         if (super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET) return C.TIME_UNSET
         return minOf(5600L, 350L shl (loadErrorInfo.errorCount - 1).coerceIn(0,4))
     }
@@ -169,13 +175,14 @@ object WarmCache {
             }
             .setFlags(CacheDataSource.FLAG_IGNORE_CACHE_ON_ERROR)
     internal fun unmetered(context: Context): Boolean {
-        val network = context.getSystemService(ConnectivityManager::class.java)
-        val caps = network.getNetworkCapabilities(network.activeNetwork)
-        return !network.isActiveNetworkMetered &&
-            caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+        return try {
+            val network = context.getSystemService(ConnectivityManager::class.java) ?: return false
+            val caps = network.getNetworkCapabilities(network.activeNetwork)
+            !network.isActiveNetworkMetered && caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) == true
+        } catch (_: SecurityException) { false }
     }
-    suspend fun preload(context: Context, play: Playback, options: PlaybackOptions, bytes: Long) = withContext(Dispatchers.IO) {
-        if (!eligible(play) || !options.preload || options.weakNetwork || bytes !in 1..8L * 1024 * 1024 ||
+    suspend fun preload(context: Context, play: Playback, options: PlaybackOptions, bytes: Long, reserveChecked: Boolean = false) = withContext(Dispatchers.IO) {
+        if (!eligible(play) || !options.preload || options.weakNetwork && !reserveChecked || bytes !in 1..8L * 1024 * 1024 ||
             !unmetered(context) || context.cacheDir.usableSpace < 512L * 1024 * 1024) return@withContext false
         val probe = ManifestProbe.forItem(play)
         val data = source(context,play,options.agent,probe).createDataSource()

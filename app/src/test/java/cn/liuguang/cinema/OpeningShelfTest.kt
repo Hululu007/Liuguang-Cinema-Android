@@ -11,6 +11,31 @@ class OpeningShelfTest {
     private val home = CatalogPage(categories=listOf("","a","a","b","c","d").map { Category(it,it) })
     private val empty = CatalogPage()
 
+    @Test fun aColdNativeTableCanFillOnceButPromptsAndExplicitRefreshesAreNotRepeated() = runBlocking {
+        val native = site.copy(type=3,api="csp_Directory",jar="https://example.org/a.jar")
+        val calls = mutableListOf<Boolean>()
+        val result = native.enterHome(false) { reload ->
+            calls += reload
+            if (reload) home else empty
+        }
+        assertSame(home,result)
+        assertEquals(listOf(false,true),calls)
+        for (target in listOf(site,native.copy(fromPeer=true),native.copy(api="csp_Setting"))) {
+            assertSame(empty,target.enterHome(false) { check(!it); empty })
+        }
+        for (initial in listOf(page,home)) assertSame(initial,native.enterHome(false) { check(!it); initial })
+        var reads = 0
+        native.enterHome(true) { reads++; empty }
+        assertEquals(1,reads)
+        try {
+            native.enterHome(false) { reads++; throw UserProblem("请授权") }
+            fail()
+        } catch (_: UserProblem) { assertEquals(2,reads) }
+        val cancelled = launch(start=CoroutineStart.UNDISPATCHED) { native.enterHome(false) { reads++; empty } }
+        cancelled.cancelAndJoin()
+        assertEquals(3,reads)
+    }
+
     @Test fun aNativeHomeNeverStartsCategoryProbes() = runBlocking {
         val value = site.openingShelf(page) { error("unexpected request") }
         assertSame(page,value.page)

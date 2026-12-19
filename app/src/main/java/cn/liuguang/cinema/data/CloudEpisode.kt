@@ -6,7 +6,29 @@ import org.json.JSONObject
 import org.json.JSONTokener
 
 /** Kept in memory only for the active sheet or its login round-trip. */
-internal class ShareRequest(val address: String, val episode: CloudEpisode? = null, val useSite: (() -> Unit)? = null)
+internal class ShareRequest(
+    val address: String, val episode: CloudEpisode? = null,
+    val site: Site? = null, val playVerified: ((Playback) -> Unit)? = null,
+    val useSite: (() -> Unit)? = null
+)
+
+/** The same policy applies to an explicit selection and the next episode.
+ * Never replace a native UC route or an explicit site permission choice. */
+internal fun Catalog.linkedCloud(store: Vault, site: Site, request: Playback) =
+    CloudEpisode.linked(site,request,authorized(site),store.flag("private")) { type ->
+        siteAccounts.status(site,LoginSite.of(type)) == SiteAccess.NATIVE && CloudCredentials.saved(store,type)
+    }
+
+/** Keep the catalog's title, queue, selection and clock. A private playback
+ * address belongs to this one confirmed file, never to the catalog row. */
+internal fun Playback.withCloudFile(file: Playback): Playback {
+    require(file.film.site.startsWith("server:") && file.episode.url.web() && !live && cacheId.isBlank())
+    return selectEpisode(line,index,start).copy(
+        savedDuration=savedDuration, stream=file.episode.url, resolvedIndex=index,
+        headers=file.headers, audio=file.audio, driveSubtitles=file.driveSubtitles,
+        cloudSource=file.film.site, publicOnly=true
+    )
+}
 
 /**
  * A site may identify a file in a public share, but it never supplies the
@@ -30,7 +52,53 @@ internal class CloudEpisode private constructor(
         private val columns = Regex(
             """([a-fA-F0-9]{32})(\+\+|~~)[a-fA-F0-9]{32}\2([a-fA-F0-9]{12,13})\2[A-Za-z0-9+/_=-]{44}\2([^\r\n]{1,512})"""
         )
+        // Share-first five-column native layout. Never use a component's file token, label or session.
+        private val shareFirst = Regex("""([a-fA-F0-9]{12,13})\+([a-fA-F0-9]{32})\+[a-fA-F0-9]{32}\+[^+\r\n]{1,16}\+[^\r\n]{16,2048}""")
         private val jsonWrapper = Regex("(?i)^(quark|uc|baidu|ali|alipan)@")
+
+        private val cloudFile = Regex("[a-fA-F0-9]{32}")
+        private val cloudCode = Regex("[a-fA-F0-9]{12,13}")
+        private val shortBaidu = Regex("1?[a-zA-Z0-9_-]{22}")
+        private val shareCode = Regex("[a-zA-Z0-9]{4}")
+
+        // A compact directory row carries a provider and a stringified second
+        // record. Interpret only known field layouts; every file and share
+        // token still has to come from the official listing.
+        private fun compact(row: JSONObject, hint: Provider?): CloudEpisode? {
+            if (row.length() !in 2..4 || row.keys().asSequence().any { it !in setOf("a","b","c","d") }) return null
+            val type = provider(row.opt("a") as? String ?: return null) ?: return null
+            if (type != hint) return null
+            val child = when(val data = row.opt("b")) {
+                is String -> asObject(data.trim()) ?: return null
+                is JSONObject -> data
+                else -> return null
+            }
+            fun string(key: String): String = (child.opt(key) as? String).orEmpty()
+            fun number(key: String): String = when (val value = child.opt(key)) {
+                is String, is Long, is Int -> value.toString()
+                else -> ""
+            }
+            when (type) {
+                Provider.QUARK, Provider.UC -> {
+                    if (child.length() != 5 || !child.has("e") || !string("a").matches(cloudFile) ||
+                        !string("b").matches(cloudFile) || !string("c").matches(cloudCode) ||
+                        string("d").isBlank() || string("a")==string("b")) return null
+                    val link = CloudShare.parse(type.web+"s/"+string("c")) ?: return null
+                    return CloudEpisode(link,string("a"),"",0)
+                }
+                Provider.BAIDU -> {
+                    val short = string("e")
+                    val code = string("f")
+                    if (child.length() != 7 || !child.has("g") || string("b").isBlank() ||
+                        !number("a").matches(numeric) || !number("c").matches(numeric) || !number("d").matches(numeric) ||
+                        !short.matches(shortBaidu) || !child.has("f") || code.isNotBlank() && !code.matches(shareCode)) return null
+                    val id = if (short.length==22) "1$short" else short
+                    val link = CloudShare.parse(type.web+"s/"+id+if(code.isEmpty()) "" else "?pwd=$code") ?: return null
+                    return CloudEpisode(link,number("a"),"",0)
+                }
+                else -> return null
+            }
+        }
 
         private fun provider(value: String): Provider? = when (value.lowercase()) {
             "quark" -> Provider.QUARK
@@ -74,15 +142,21 @@ internal class CloudEpisode private constructor(
             if (!authorized || privateMode || site.fromPeer || !site.requiresDirectory || request.film.site != site.hash ||
                 request.live || request.cacheId.isNotBlank() || request.cast != null || request.stream.isNotEmpty()) return null
             val type = lineService(request.currentLine.name)
-            if (type == LoginSite.BILI) return null
+            if (type == LoginSite.BILI || type == LoginSite.UC) return null
             val episode = parse(request.episode.url,type?.provider) ?: return null
-            return episode.takeIf { saved(it.link.provider) }
+            // UC repositories can negotiate their own player or present more
+            // than one choice. Never preempt that flow, even on an unlabelled line.
+            return episode.takeIf { it.link.provider != Provider.UC && saved(it.link.provider) }
         }
 
         fun parse(raw: String, hint: Provider?): CloudEpisode? {
             if (raw.length !in 16..8192 || hint?.server == true) return null
             val text = raw.trim()
             if (hint == Provider.QUARK || hint == Provider.UC) {
+                shareFirst.matchEntire(text)?.groupValues?.let { parts ->
+                    val link = CloudShare.parse(hint.web+"s/"+parts[1]) ?: return null
+                    return CloudEpisode(link,parts[2],"",0)
+                }
                 columns.matchEntire(text)?.groupValues?.let { parts ->
                     val link = CloudShare.parse(hint.web+"s/"+parts[3]) ?: return null
                     val parent = if (parts[2] == "++") parts[4].takeIf {
@@ -95,6 +169,7 @@ internal class CloudEpisode private constructor(
             val indicated = wrapper?.let { provider(it.groupValues[1]) }
             if (indicated != null && hint != null && indicated != hint) return null
             val row = asObject(text.drop(wrapper?.value?.length ?: 0)) ?: return null
+            if (row.has("a") && row.has("b")) return compact(row,hint ?: indicated)
             var ambiguous = false
             fun field(vararg keys: String): String {
                 val values = keys.filter { !row.isNull(it) }.map { key ->

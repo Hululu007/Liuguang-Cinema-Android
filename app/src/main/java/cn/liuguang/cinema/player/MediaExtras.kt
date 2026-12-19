@@ -58,13 +58,7 @@ object MediaExtras {
     suspend fun readText(context: Context, uri: Uri): String = withContext(Dispatchers.IO) {
         val data = context.contentResolver.openInputStream(uri)?.use { it.bounded(5_242_880) }
             ?: throw UserProblem("无法读取文件，请重新选择")
-        val utf8 = String(data, Charsets.UTF_8)
-        when {
-            utf8.startsWith("\uFEFF") -> utf8.drop(1)
-            data.size >= 2 && data[0] == 0xff.toByte() && data[1] == 0xfe.toByte() -> String(data, Charsets.UTF_16)
-            utf8.contains('\uFFFD') -> String(data, charset("GB18030"))
-            else -> utf8
-        }
+        CaptionFiles.decode(data)
     }
     suspend fun matchLyrics(title: String, artist: String): String {
         val url = "https://lrclib.net/api/search".toHttpUrl().newBuilder()

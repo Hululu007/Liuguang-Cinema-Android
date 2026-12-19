@@ -55,7 +55,7 @@ internal data class BiliVerificationRequest(val url: String, val query: String, 
 internal object SearchSettings {
     const val KEY = "search.concurrency"
     const val DEFAULT = 8
-    const val MAX = 32
+    const val MAX = 36
     fun parse(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, MAX) ?: DEFAULT
     fun read(store: Vault): Int = parse(store.string(KEY))
 }
@@ -142,7 +142,35 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         private set
     var detail by mutableStateOf<DetailState?>(null)
     var playback by mutableStateOf<Playback?>(null)
+    internal var subtitleTiming by mutableStateOf(cn.liuguang.cinema.player.SubtitleTiming())
+    internal var activeCaptions by mutableStateOf<cn.liuguang.cinema.player.LoadedCaptions?>(null)
+    internal var biliPrompt by mutableStateOf<BiliLoginPrompt?>(null)
+    internal var biliRefresh by mutableStateOf<Playback?>(null)
     var playingVisible by mutableStateOf(false)
+    // The full player, in-app window and system PiP share one owner. A return must
+    // never resolve a new URL, seek to a saved mark or leave two players in Back.
+    internal fun returnToPlayer() {
+        val active=cn.liuguang.cinema.player.PlaybackService.instance.value?.current
+        if (active==null && playback==null) return
+        if (active!=null && !preparingPlayback) playback=active
+        playingVisible=true
+        go(Screen.Player)
+    }
+    internal fun minimizeVideo(): Boolean {
+        if (screen!=Screen.Player || playback?.audio!=false || !store.flag("player.inline",true) ||
+            stack.size<2 || playback?.cast!=null) return false
+        playingVisible=true
+        return back()
+    }
+    internal fun endVideo() {
+        biliPrompt = null
+        if (playback?.cast!=null) receiver.cancel()
+        cn.liuguang.cinema.player.PlaybackService.instance.value?.end()
+        playback=null
+        activeCaptions=null
+        playingVisible=false
+        stack.removeAll { it==Screen.Player }
+    }
     // Unknown until the player has chosen a split or immersive layout.
     // Keep the previous bars while the service is binding to the window.
     var splitPlayer by mutableStateOf<Boolean?>(null)
@@ -152,6 +180,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         private set
     internal var biliVerification by mutableStateOf<BiliVerificationRequest?>(null)
         private set
+    internal var managingSite by mutableStateOf<Site?>(null)
     internal var spiderAction by mutableStateOf<cn.liuguang.cinema.ui.SpiderActionRequest?>(null)
         private set
     fun openSpiderAction(site: Site, title: String, payload: String, initialResponse: Boolean = false) {
@@ -190,6 +219,25 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     var reduced by mutableStateOf(false)
     var optics by mutableStateOf("auto")
     var zoom by mutableStateOf("中")
+    internal var outgoingShare by mutableStateOf<cn.liuguang.cinema.platform.ShareDraft?>(null)
+    internal fun shareFilm(state: DetailState) {
+        val episode=state.film.lines.getOrNull(state.line)?.episodes?.getOrNull(state.index)
+        val service=cn.liuguang.cinema.player.PlaybackService.instance.value
+        val playing=service?.current
+        val position=when {
+            episode==null || store.flag("private") -> 0L
+            playing!=null && playing.film.identity==state.film.identity && playing.line==state.line &&
+                playing.index==state.index -> service.handoffPosition()
+            else -> resumeFor(state,episode.name).takeUnless { it.finished }?.position ?: 0L
+        }
+        outgoingShare=cn.liuguang.cinema.platform.ShareDraft(state.film,state.line,state.index,position)
+    }
+    internal fun sharePlayback(item: Playback) {
+        val service = cn.liuguang.cinema.player.PlaybackService.instance.value
+        val position = service?.takeIf { it.current === item }?.handoffPosition() ?: 0L
+        outgoingShare = cn.liuguang.cinema.platform.ShareDraft(item.film,item.line,item.index,position)
+    }
+
     var pendingShare by mutableStateOf("")
     internal var viewingShare by mutableStateOf<ShareRequest?>(null)
     internal var shareInput: String?
@@ -231,6 +279,15 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     private var autoUpdateChecked = false
 
     init {
+        viewModelScope.launch {
+            store.roomRevision.collect {
+                val active = cn.liuguang.cinema.player.PlaybackService.instance.value?.current ?: playback
+                if (active?.biliAccess?.usable(store) == false) {
+                    endVideo()
+                    alert("账号或隐私模式已变化，请重新打开哔哩哔哩视频")
+                }
+            }
+        }
         cn.liuguang.cinema.player.MagnetStream.clearStale(app)
         viewModelScope.launch(Dispatchers.IO) { UpdateTransfer.prune(app.cacheDir,BuildConfig.VERSION_CODE) }
         viewModelScope.launch {
@@ -299,6 +356,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
 
     fun go(target: Screen) {
         if (target == screen) return
+        biliPrompt = null
         settingsTarget = null
         toolProvider = null
         resolving?.cancel()
@@ -308,9 +366,16 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             leaveDetails()
             if (stack.size > 1) stack.removeRange(1,stack.size)
             stack[0] = target
-        } else stack.add(target)
+        } else {
+            if (target==Screen.Player) {
+                stack.removeAll { it==Screen.Player }
+                playingVisible=true
+            }
+            stack.add(target)
+        }
     }
     fun back(): Boolean {
+        if (biliPrompt != null) { biliPrompt = null; return true }
         resolving?.cancel()
         if (wallpaper != null) { wallpaper = null; return true }
         if (picker) { picker = false; return true }
@@ -655,7 +720,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 val needHome = category.isEmpty() && !more
                 val preferDouban = needHome && !site.ownRecommendations && !store.flag("private") && RecommendationSettings.preferDouban(store)
                 val preferredHome = if (needHome && preferDouban) coroutineScope {
-                    val homeTask = async { catalog.query(site, CatalogRequest("home"), reload = refresh) }
+                    val homeTask = async { site.enterHome(refresh) { catalog.query(site,CatalogRequest("home"),reload=it) } }
                     val rows = try {
                         withTimeoutOrNull(2500) { discovery.popular { !store.flag("private") && RecommendationSettings.preferDouban(store) } }.orEmpty()
                     } catch (e: CancellationException) {
@@ -666,8 +731,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     val douban = DoubanRecommendations.films(rows)
                     if (douban.isEmpty()) home else home.copy(films = douban)
                 } else {
-                    val home = if (needHome) catalog.query(site, CatalogRequest("home"), reload = refresh) else old.home
-                    home
+                    if (needHome) site.enterHome(refresh) { catalog.query(site,CatalogRequest("home"),reload=it) } else old.home
                 }
                 val (actual,result) = if (needHome && filters.isEmpty()) {
                     site.openingShelf(preferredHome) { request -> catalog.query(site,request,reload = refresh) }
@@ -757,6 +821,13 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             sites=previous?.sites.orEmpty())
         val batch = SearchBatch(viewModelScope,initial,available,pages,SearchSettings.read(store),
             query = { site,number,reload -> catalog.query(site,CatalogRequest("search",term,number),reload = reload) },
+            secondary = { site,alternate,number,reload ->
+                currentCoroutineContext().ensureActive()
+                if (catalog.generation.value!=revision || catalog.find(site.hash)!==site ||
+                    !catalog.authorized(site) || !matchesScope(site.hash,searchScope,searchSubset))
+                    throw CancellationException()
+                catalog.query(site,CatalogRequest("search",alternate,number),reload=reload)
+            },
             publish = publish@{ value ->
                 if (revision != catalog.generation.value && ranked.any { catalog.find(it.hash) !== it }) {
                     searching?.cancel()
@@ -897,8 +968,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         val peers = when {
             swap && previous != null -> alternateChoices(previous,film)
             screen == Screen.Detail && previous?.film?.identity == film.identity -> previous.alternatives
-            fromSearch -> groupSearch((aggregate ?: search).results).firstOrNull { hit -> hit.choices.any { it.identity == film.identity } }
-                ?.choices.orEmpty().filter { it.identity != film.identity }
+            fromSearch -> film.switchCandidates((aggregate ?: search).results)
             else -> emptyList()
         }.filter { choice -> catalog.find(choice.site)?.let { it.changeable && catalog.authorized(it) } == true }
         if (screen == Screen.Detail && !swap && previous != null && previous.film.identity != film.identity)
@@ -919,10 +989,11 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     else -> catalog.detail(site,film)
                 }
                 ensureActive()
-                val full = base.copy(picture = base.picture.ifEmpty { film.picture }, wide = base.wide.ifEmpty { film.wide },
+                val full = CoverArt.withPosterBackup(base.copy(picture = base.picture.ifEmpty { film.picture }, wide = base.wide.ifEmpty { film.wide },
                     score = base.score.ifEmpty { film.score },
                     remark = base.remark.ifEmpty { film.remark }, year = base.year.ifBlank { film.year },
-                    area = base.area.ifBlank { film.area }, description = base.description.ifBlank { film.description })
+                    area = base.area.ifBlank { film.area }, description = base.description.ifBlank { film.description }),
+                    previous?.film?.takeIf { swap })
                 val resume = store.resume(full)
                 val prior = previous?.takeIf { swap && it.film.sameWorkAs(full) }
                 val priorLine = prior?.film?.lines?.getOrNull(prior.line)
@@ -930,13 +1001,15 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 val wanted = priorEpisode?.name ?: resume.episode
                 val choice = matchEpisode(full,priorLine?.name ?: resume.line,wanted)
                 val line = choice?.first ?: full.lines.indexOfFirst { it.name == resume.line }.coerceAtLeast(0)
-                val index = choice?.second ?: 0
+                val index = choice?.second ?: if (full.lines.isEmpty()) 0 else withContext(Dispatchers.Default) {
+                    store.episodeOrders.get(full,line).indices.firstOrNull() ?: 0
+                }
                 val handoff = if (choice != null && priorEpisode != null)
                     resumeFor(prior,priorEpisode.name).takeIf { !it.finished && it.position > 0 }
                         ?.copy(line = full.lines[line].name, episode = full.lines[line].episodes[index].name) else null
                 if (wanted.isNotEmpty() && choice == null && full.lines.isNotEmpty()) message = "未找到唯一的同名分集，请重新选择"
                 detail = DetailState(full, line, index, error = if (site == null && full.lines.isEmpty()) "该来源已移除或需要重新打开" else "",
-                    handoff = handoff, alternatives = peers)
+                    handoff = handoff, alternatives = if (fromSearch) full.switchCandidates(peers) else peers)
                 val metadata = site?.recommendationShelf == true && full.lines.isEmpty() && !site.fromPeer
                 if (!fromSearch && !swap && site != null && (site.changeable || metadata) && !site.curated &&
                     !site.settingsDirectory && !store.flag("private"))
@@ -981,25 +1054,42 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             catch (ex: Exception) { if (isActive) detail = DetailState(film, error = ex.forUser(),alternatives = peers) }
         }
     }
+    internal fun saveEpisodeOrder(film: Film, line: Int, code: String?) {
+        val orders = store.episodeOrders
+        val active = cn.liuguang.cinema.player.PlaybackService.instance.value
+        val state = detail?.takeIf { it.film.identity == film.identity &&
+            it.film.lines.getOrNull(it.line) != null && it.handoff == null &&
+            active?.current?.film?.identity != film.identity && store.resume(it.film).episode.isBlank() }
+        val wasFirst = state != null && orders.get(state.film,state.line).indices.firstOrNull() == state.index
+        orders.save(film,line,code)
+        if (wasFirst) orders.get(state.film,state.line).indices.firstOrNull()?.let {
+            detail = state.copy(index = it)
+        }
+        active?.refreshEpisodeOrder(film.identity)
+    }
+
     fun chooseLine(line: Int) {
         val state = detail ?: return
         val selected = state.film.lines.getOrNull(state.line)?.episodes?.getOrNull(state.index)?.name
         val target = state.film.lines.getOrNull(line) ?: return
         val position = selected?.let { matchEpisode(state.film, target.name, it, onlyLine = line)?.second } ?: -1
-        detail = state.copy(line = line, index = position.coerceAtLeast(0),
+        detail = state.copy(line = line, index = if (position >= 0) position else
+            store.episodeOrders.get(state.film,line).indices.firstOrNull() ?: 0,
             handoff = if (position >= 0) state.handoff?.copy(line = target.name, episode = target.episodes[position].name) else null)
         if (position < 0) message = "这条线路没有同名分集，请重新选择"
     }
-    private fun hintsKey(scope: String) = listOf(scope,store.flag(FilmDiscovery.SUGGEST),
+    private fun hintsKey(scope: String) = listOf(scope,if (scope==CUSTOM_SCOPE) searchSubset.sorted().joinToString(",") else "",
+        store.flag(FilmDiscovery.SUGGEST),
         store.flag(FilmDiscovery.SITE_HINTS),store.biliRevision.value,store.driveRevision.value).joinToString("|")
-    internal fun instantPredictions(term: String, scope: String = searchScope, remote: List<String> = emptyList(),
+    internal suspend fun instantPredictions(term: String, scope: String = searchScope, remote: List<String> = emptyList(),
                                     library: List<Film> = emptyList()): List<String> {
         if (term.isBlank() || store.flag("private")) { predictionCache.clear(); return emptyList() }
         val history = store.array("searches").strings()
         val local = sequenceOf(page.current.films,page.home.films,library,search.results).flatten()
             .filter { matchesScope(it.site,scope,searchSubset) }.map { it.name }.take(500).toList()
         val cached = predictionCache.names(catalog.generation.value,hintsKey(scope),term)
-        return rankPredictions(term,history,local,remote + cached)
+        val online=remote+cached
+        return withContext(Dispatchers.Default) { rankPredictions(term,history,local,online) }
     }
     internal suspend fun streamPredictions(term: String, scope: String, library: List<Film> = emptyList(),
                                             update: (List<String>) -> Unit) {
@@ -1012,7 +1102,11 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         fun current() = screen == Screen.Search && query.trim() == term && searchScope == scope &&
             searchSubset == subset && catalog.generation.value == revision && !store.flag("private") && key == hintsKey(scope)
         if (!current()) return
-        if (predictionCache.fresh(revision,key,term)) { update(instantPredictions(term,scope,library=library)); return }
+        if (predictionCache.fresh(revision,key,term)) {
+            val choices=instantPredictions(term,scope,library=library)
+            if (current()) update(choices)
+            return
+        }
         val pool = mutableListOf<String>()
         var received = false
         suspend fun publish(names: List<String>) {
@@ -1020,7 +1114,9 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             if (!current()) return
             received = true
             pool += names
-            update(instantPredictions(term,scope,pool.distinct(),library))
+            val receivedCount=pool.size
+            val choices=instantPredictions(term,scope,pool.distinct(),library)
+            if (current() && pool.size==receivedCount) update(choices)
         }
         supervisorScope {
             if (common) launch {
@@ -1045,7 +1141,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         currentCoroutineContext().ensureActive()
         if (current() && received) predictionCache.put(revision,key,term,pool)
     }
-    fun alternateChoices(previous: DetailState, target: Film) = (previous.alternatives + previous.film)
+    fun alternateChoices(previous: DetailState, target: Film) = (listOf(previous.film) + previous.alternatives)
         .filter { it.site != target.site }.distinctBy(Film::identity)
     suspend fun sourceOptions(film: Film, force: Boolean = false, onFound: (List<Film>) -> Unit) {
         val existing = detail?.takeIf { it.film.identity == film.identity }?.alternatives.orEmpty()
@@ -1056,24 +1152,37 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         val name = film.name.trim()
         if (name.isEmpty()) return
+        val cached = (aggregate ?: search).takeIf { it.revision == catalog.generation.value &&
+            it.results.any { row -> row.identity == film.identity } }?.results.orEmpty()
+        val candidates = film.switchCandidates(cached).filter { row ->
+            catalog.find(row.site)?.let { it.changeable && catalog.authorized(it) } == true
+        }
+        if (!force && candidates.isNotEmpty()) {
+            onFound(candidates)
+            return
+        }
+        val priority = (listOfNotNull(catalog.find(film.site)) + candidates.mapNotNull { catalog.find(it.site) }).toSet()
         val sites = searchOrder(catalog.sites().filter { catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it) }, selected,
-            store.array("pinnedSites").strings(), emptyMap(), catalog.find(film.site)).take(36)
+            store.array("pinnedSites").strings(), emptyMap(), catalog.find(film.site))
+            .sortedByDescending { it in priority || it.hash in searchSubset }.take(36)
         val slots = Semaphore(SearchSettings.read(store))
-        supervisorScope {
+        withTimeoutOrNull(18_000L) {
             for (site in sites) launch {
                 try {
                     val query = CatalogRequest("search",name)
                     val found = slots.withPermit {
-                        withTimeoutOrNull(12_000L) {
-                            val hit = catalog.query(site,query,reload = force).films.filter { it.sameWorkAs(film) }.singleOrNull()
-                                ?: return@withTimeoutOrNull null
+                        withTimeoutOrNull(12_000L) querySite@ {
+                            val hits = film.switchCandidates(catalog.query(site,query,reload = force).films)
+                            if (hits.size != 1) return@querySite hits.take(6)
+                            val hit = hits.single()
                             val full = if (hit.lines.any { it.episodes.isNotEmpty() }) hit
                                 else catalog.detail(site,hit,reload = force)
-                            full.takeIf { it.sameWorkAs(film) && it.lines.any { line -> line.episodes.isNotEmpty() } }
+                            listOfNotNull(full.takeIf { it.sameWorkAs(film) &&
+                                it.lines.any { line -> line.episodes.isNotEmpty() } })
                         }
                     }
                     ensureActive()
-                    if (catalog.find(site.hash) === site && found != null) onFound(listOf(found))
+                    if (catalog.find(site.hash) === site && catalog.authorized(site) && !found.isNullOrEmpty()) onFound(found)
                 } catch (ex: CancellationException) { throw ex }
                 catch (_: Exception) { /* Preserve results from other independent sources. */ }
             }
@@ -1146,7 +1255,9 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         val i = index ?: state.index
         val episode = state.film.lines.getOrNull(state.line)?.episodes?.getOrNull(i) ?: return null
         val resume = resumeFor(state,episode.name)
-        return Playback(state.film, state.line, i, if (resume.finished || !store.flag("resume",true)) 0 else resume.resumePosition, headers = catalog.find(state.film.site)?.headers.orEmpty())
+        val start=if (resume.finished || !store.flag("resume",true)) 0L else resume.resumePosition
+        return Playback(state.film, state.line, i, start, headers = catalog.find(state.film.site)?.headers.orEmpty(),
+            savedDuration=if (start>0 && state.handoff==null) resume.duration else 0L)
     }
     fun playMusic(songs: List<Film>, track: Film, shuffled: Boolean = false) {
         val mode = if (shuffled) QueueOrder.Shuffle else
@@ -1170,8 +1281,22 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     fun requestPlay(value: Playback, accept: () -> Boolean = { true }, onReady: (Playback) -> Unit = {}) =
         resolvePlayback(accept, onReady) { value }
 
+    internal fun resumeEpisode(next: Playback, issue: SitePlaybackInteractionException?, share: String?, accept: () -> Boolean) {
+        if (!accept()) return
+        if (share != null) {
+            resolving?.cancel()
+            preparingPlayback = false
+            ++playbackAttemptId
+            try { presentShare(share,next.film.site) }
+            catch (e: UserProblem) { alert(e.forUser()) }
+            return
+        }
+        resolvePlayback(accept,{},initialIssue=issue) { next }
+    }
+
     // External metadata shares the resolver job so back, navigation and newer media cancel it.
     private fun resolvePlayback(accept: () -> Boolean, onReady: (Playback) -> Unit, useSite: Boolean = false,
+                                offerLogin: Boolean = true, initialIssue: SitePlaybackInteractionException? = null,
                                 input: suspend () -> Playback) {
         val owner = ++playbackAttemptId
         resolving?.cancel()
@@ -1183,30 +1308,38 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             currentCoroutineContext().ensureActive()
             val rawUrl = value.episode.url
             val site = if (!useSite) catalog.find(value.film.site) else null
-            val linked = site?.let {
-                CloudEpisode.linked(it,value,catalog.authorized(it),store.flag("private")) { type ->
-                    CloudCredentials.saved(store,type)
-                }
-            }
-            if (site != null && linked != null) {
-                if (!accept()) return@work
+            val linked = if (initialIssue == null) site?.let { catalog.linkedCloud(store,it,value) } else null
+            fun offerFile(source: Site, episode: CloudEpisode, original: Playback, fallback: (() -> Unit)?) {
+                if (!accept() || owner != playbackAttemptId) return
                 resolving = null
                 val origin = screen
                 val before = detail
+                fun stillSelected() = owner == playbackAttemptId && screen == origin && detail === before &&
+                    accept() && !store.flag("private") && catalog.find(source.hash) === source && catalog.authorized(source)
                 shareNeedsLogin = false
-                viewingShare = ShareRequest(linked.link.official,linked) {
-                    if (owner == playbackAttemptId && screen == origin && detail === before && accept() &&
-                        catalog.find(site.hash) === site && catalog.authorized(site))
-                        resolvePlayback(accept,onReady,useSite=true) { value }
-                    else alert("站点或播放内容已变更，请重新选择")
-                }
+                viewingShare = ShareRequest(episode.link.official,episode,source,playVerified = { file ->
+                    if (stillSelected()) {
+                        val joined = original.withCloudFile(file)
+                        if (showPlayer(joined)) onReady(joined)
+                    } else alert("站点或播放内容已变更，请重新选择")
+                }, useSite = fallback?.let { retry -> {
+                    if (stillSelected()) retry() else alert("站点或播放内容已变更，请重新选择")
+                } })
+            }
+            if (site != null && linked != null) {
+                offerFile(site,linked,value) { resolvePlayback(accept,onReady,useSite=true) { value } }
                 return@work
             }
-            if (CloudShare.parse(rawUrl) != null && !value.live && value.cacheId.isEmpty()) {
+            val share = CloudShare.parse(rawUrl)
+            val nativeShare = share != null && catalog.find(value.film.site)?.let {
+                !it.fromPeer && it.requiresDirectory && (share.provider == Provider.UC || useSite ||
+                    catalog.siteAccounts.status(it,LoginSite.of(share.provider)) != SiteAccess.NATIVE)
+            } == true
+            if (initialIssue == null && share != null && !nativeShare && !value.live && value.cacheId.isEmpty()) {
                 if (accept()) presentShare(rawUrl,value.film.site,CloudEpisode.parse(rawUrl,null))
                 return@work
             }
-            if (cn.liuguang.cinema.player.MagnetStream.isMagnet(rawUrl) && !value.live && value.cacheId.isEmpty()) {
+            if (initialIssue == null && cn.liuguang.cinema.player.MagnetStream.isMagnet(rawUrl) && !value.live && value.cacheId.isEmpty()) {
                 message = "正在解析磁力节点，请稍候…"
                 val opened = cn.liuguang.cinema.player.MagnetStream.open(
                     getApplication(), rawUrl, value.film.name, value.film.picture
@@ -1219,18 +1352,36 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             }
             var qualityHeaders: Map<String, Map<String, String>> = emptyMap()
             val prepared = try {
+                // Consume the site's original response exactly once. Reissuing
+                // the player action can invalidate the QR code already shown.
+                if (initialIssue != null) throw initialIssue
                 when {
                     value.film.site == "bili" && rawUrl.startsWith("bili:") -> BiliClient.resolve(store,value)
                     else -> catalog.preparePlayback(value,recoverEmpty=store.string("routes","auto")=="auto",
                         gesture=true) { qualityHeaders = it }
                 }
+            } catch (e: BiliPermissionProblem) {
+                currentCoroutineContext().ensureActive()
+                if (!offerLogin || !accept() || !catalog.biliOrigin(store,value.film) ||
+                    (!e.expired && store.string("bili.session").isNotBlank())) throw e
+                val origin = screen
+                val id = detail?.film?.identity
+                val source = catalog.find(value.film.site)
+                resolving = null
+                playbackIssue = e.forUser()
+                askBiliLogin(e,valid = {
+                    owner == playbackAttemptId && screen == origin && detail?.film?.identity == id && accept() &&
+                        catalog.find(value.film.site) === source && catalog.biliOrigin(store,value.film)
+                }) { resolvePlayback(accept,onReady,useSite,offerLogin=false) { value } }
+                return@work
             } catch (e: SitePlaybackInteractionException) {
                 currentCoroutineContext().ensureActive()
                 if (!accept() || catalog.find(e.site.hash) !== e.site || !catalog.authorized(e.site)) return@work
                 val episode = if (!useSite && !store.flag("private")) e.linkedEpisode() else null
-                if (episode != null && CloudCredentials.saved(store,episode.link.provider)) {
-                    resolving = null
-                    presentShare(episode.link.official,e.site.hash,episode)
+                if (episode != null && episode.link.provider != Provider.UC &&
+                    catalog.siteAccounts.status(e.site,LoginSite.of(episode.link.provider)) in setOf(SiteAccess.NATIVE,SiteAccess.LINKED) &&
+                    CloudCredentials.saved(store,episode.link.provider)) {
+                    offerFile(e.site,episode,e.request) { resolvePlayback(accept,onReady,useSite=true) { value } }
                     return@work
                 }
                 val currentScreen = screen

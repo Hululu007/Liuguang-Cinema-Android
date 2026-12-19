@@ -34,8 +34,9 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             if (used >= 24_000_000L) break
             val loaded = group.map { row -> async { readSharedRepository(row) } }.awaitAll()
             for (repo in loaded.filterNotNull()) {
-                used += repo.raw.toString().length
-                if (used <= 24_000_000L) imports += repo
+                if (used + repo.catalogBytes > 24_000_000L) continue
+                used += repo.catalogBytes
+                imports += repo
             }
         }
         ensureActive()
@@ -45,7 +46,13 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             var applied = added
             var pending = missing.size - added
             var changed = false
-            for ((key,value) in choices) {
+            val restore=choices.toMutableMap()
+            if ("intro" in restore || "outro" in restore) {
+                val old=restore["timing.global"] ?: store.string("timing.global")
+                restore["timing.global"]=cn.liuguang.cinema.player.EpisodeTiming.migrate(
+                    old,restore.remove("intro").orEmpty(),restore.remove("outro").orEmpty())
+            }
+            for ((key,value) in restore) {
                 if (store.string(key) == value) continue
                 store.put(key,value)
                 changed = true
@@ -97,8 +104,8 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
 
     companion object {
         private val booleans = setOf("motion","next","resume","awake","adaptive","tilt","gestureBoost","gestureLight",
-            "subtitlePlain","danmaku","mix","tunnel","aac","weak","faceDown","preload","filter",
-            "dm.outline","dm.bold","dm.scroll","dm.top","dm.bottom","dm.colorful")
+            "subtitlePlain","subtitleAuto","subBold","danmaku","mix","tunnel","aac","weak","faceDown","preload","filter",
+            "dm.outline","dm.bold","dm.scroll","dm.top","dm.bottom","dm.colorful","dm.reverse","dm.special","dm.cache","dm.shadow","player.inline")
         private val values = mapOf(
             "size" to setOf("小","中","大"), "optics" to setOf("auto","rest","off"),
             "theme" to Appearance.fixed + "system",
@@ -109,25 +116,36 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             "backgroundMode" to setOf("pause","pip","audio"), "buffer" to setOf("1","2","3","4"),
             "speed" to setOf("0.5","0.75","1.0","1.25","1.5","1.75","2.0","2.5","3.0"),
             "seek" to setOf("5","10","15","30"),
-            "dm.speed" to setOf("0.6","0.8","1.0","1.25","1.5"),
-            "dm.area" to setOf("25","50","75","100"), "dm.density" to setOf("0","1","2","3"),
-            "dm.color" to setOf("0","1","2","3")
+            "subTone" to setOf("0","1","2","3"),
+            "dm.density" to setOf("0","1","2","3"),
+            "dm.color" to setOf("0","1","2","3","4")
         )
-        private val fields = booleans + values.keys + setOf("intro","outro","scale","danmakuSize","danmakuAlpha","subSize","dm.advance")
+        private val fields = booleans + values.keys + (LinkedChoices.keys.filterNot {
+            it.startsWith("pc.") || it=="updates.autoCheck" || it=="discovery.suggest" || it=="discovery.popular"
+        }) + setOf("intro","outro","scale","danmakuSize","danmakuAlpha","subSize","subAlpha","subBackground","subPosition","dm.advance",
+            "dm.speed","dm.area","dm.spacing","dm.stroke","dm.tint")
         private fun valid(key: String, value: String) = when (key) {
             in booleans -> value == "true" || value == "false"
             "intro","outro" -> value.length in 1..3 && value.toIntOrNull() in 0..600
-            "scale","subSize","danmakuSize" -> {
+            "dm.area" -> value.length in 2..3 && value.toIntOrNull() in 10..100
+            "dm.tint" -> value.length in 1..8 && value.toIntOrNull() in 0..0xffffff
+            "scale","subSize","subAlpha","subBackground","subPosition","danmakuSize","dm.speed","dm.spacing","dm.stroke" -> {
                 val range = when (key) {
+                    "dm.speed" -> cn.liuguang.cinema.player.DanmakuStyle.speeds
+                    "dm.spacing" -> cn.liuguang.cinema.player.DanmakuStyle.spacings
+                    "dm.stroke" -> cn.liuguang.cinema.player.DanmakuStyle.strokes
                     "scale" -> TextSizes.scale
                     "subSize" -> TextSizes.subtitles
+                    "subAlpha" -> .25f..1f
+                    "subBackground" -> 0f..1f
+                    "subPosition" -> 0f..0.4f
                     else -> TextSizes.comments
                 }
                 value.length in 1..12 && value.toFloatOrNull()?.let { it.isFinite() && it in range } == true
             }
             "danmakuAlpha" -> value.length in 2..3 && value.toIntOrNull() in 51..255
             "dm.advance" -> value.length in 1..6 && value.toIntOrNull() in -15000..15000
-            else -> values[key]?.contains(value) == true
+            else -> values[key]?.contains(value) == true || key in LinkedChoices.keys && value!=LinkedChoices.RESET && LinkedChoices.valid(key,value)
         }
         fun capture(store: Vault, catalog: Catalog): PortableLibrary {
             val repos = catalog.entries.value
@@ -149,7 +167,8 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
                         if (row.valid(kind,now) && row.filmId == entry.text("identity")) out += row
                     }
                 }
-                fields.associateWith { store.string(it) }.filter { (k,v) -> valid(k,v) }
+                fields.filter { ChoiceRecord.key(it)==it && it!="intro" && it!="outro" }
+                    .associateWith { store.string(it) }.filter { (k,v) -> valid(k,v) }
             }
             return PortableLibrary(out,prefs)
         }
@@ -164,7 +183,8 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
             require(doc.getInt("schema") == 1)
             val raw = doc.getJSONObject("settings")
             val settings = fields.filter(raw::has).associateWith { raw.getString(it) }
-            require(settings.size == raw.length() && settings.all { (k,v) -> valid(k,v) })
+            require(settings.size == raw.length() && settings.keys.map(ChoiceRecord.Companion::key).distinct().size==settings.size &&
+                settings.all { (k,v) -> valid(k,v) })
             val list = doc.getJSONArray("rows")
             require(list.length() <= 2380)
             val rows = list.objects().map(SyncRow::read)
@@ -188,7 +208,7 @@ internal suspend fun readSharedRepository(row: SyncRow): Repository? {
         require(SyncRow.publicRepository(answer.url))
         val config = RepositoryInput.document(RepositoryTransport.content(answer),answer.url)
         val repo = CatalogCodec.repository(row.id,row.title,config,fromPeer = true,address = answer.url)
-        repo.takeIf { it.sites.isNotEmpty() || it.lives.isNotEmpty() }
+        repo.takeIf { it.hasContent }
     } catch (e: CancellationException) { throw e }
     catch (_: Exception) { null }
 }

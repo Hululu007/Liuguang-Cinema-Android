@@ -41,6 +41,10 @@ private fun amount(bytes: Long) = when {
     val guide = rememberPermissionGuide(active)
     fun allowed() = runCatching { context.packageManager.canRequestPackageInstalls() }.getOrDefault(false)
     var canInstall by remember(active) { mutableStateOf(active==UpdateStage.Ready && allowed()) }
+    androidx.lifecycle.compose.LifecycleResumeEffect(active) {
+        if (active==UpdateStage.Ready) canInstall=allowed()
+        onPauseOrDispose { }
+    }
     val grant = rememberLauncherForActivityResult(ActivityResultContracts.StartActivityForResult()) {
         canInstall = allowed()
         if (!canInstall) model.alert("尚未允许此来源，安装包已保留")
@@ -88,7 +92,10 @@ private fun amount(bytes: Long) = when {
                         guide.explain(PermissionUse.Install, settings = true) {
                             runCatching { grant.launch(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                                 ("package:"+context.packageName).toUri())) }
-                                .onFailure { model.alert("请在系统设置中允许此安装来源，或使用发布页") }
+                                .onFailure {
+                                    if (!cn.liuguang.cinema.platform.SystemIntegration.openApplicationSettings(context))
+                                        model.alert(if (tv) "系统不允许在此更新，可用手机扫码查看发布页" else "系统未开放安装设置，可前往发布页")
+                                }
                         }
                     } else scope.launch {
                         val apk=updates.verifiedFile() ?: return@launch

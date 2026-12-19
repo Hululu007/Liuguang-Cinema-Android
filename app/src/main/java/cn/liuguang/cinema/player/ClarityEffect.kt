@@ -60,15 +60,49 @@ internal abstract class PictureEffect(private val fragment: String) : GlEffect {
     }
 }
 
+/** Source rate is a hint about quantization, never a reason to raise gain
+ * on a starved stream. Unknown bitrate uses the neutral profile. */
+internal object ClarityTuning {
+    fun gain(width: Int, height: Int, fps: Float, bitrate: Int): Float {
+        if (!PicturePolicy.fits(width,height) || fps >= 48f || bitrate >= 35_000_000) return 0f
+        val side = minOf(width,height)
+        val strength = when {
+            side <= 480 -> 1.22f
+            side <= 720 -> 1.22f - .18f*(side-480)/240f
+            else -> 1.04f - .22f*((side-720)/360f).coerceAtMost(1f)
+        }
+        if (bitrate <= 0 || !fps.isFinite() || fps < 1f) return strength * .92f
+        val bpp = bitrate / (width.toFloat()*height*fps)
+        val detail = ((bpp-.012f)/.065f).coerceIn(0f,1f)
+        return strength * (.64f + .36f*detail*detail*(3f-2f*detail))
+    }
+
+    fun approach(current: Float, target: Float): Float =
+        if (current < 0f || target <= 0f || kotlin.math.abs(target-current) < .004f) target
+        else current + (target-current)*.32f
+}
+
 internal class ClarityEffect : PictureEffect("shaders/clarity.frag") {
+    @Volatile private var target = -1f
+    // Only the GL thread touches these two values.
+    private var strength = -1f
+    private var baseline = 0f
+
+    fun input(format: androidx.media3.common.Format) {
+        target = ClarityTuning.gain(format.width,format.height,format.frameRate,format.bitrate)
+    }
     override fun configure(shader: GlProgram, width: Int, height: Int) {
         if (!PicturePolicy.fits(width,height)) throw VideoFrameProcessingException("Large frame")
         shader.setFloatsUniform("uPixel",floatArrayOf(1f/width,1f/height))
-        shader.setFloatUniform("uStrength",when {
-            minOf(width,height) < 576 -> 1.10f
-            minOf(width,height) <= 720 -> .94f
-            else -> .72f
-        })
+        baseline = ClarityTuning.gain(width,height,-1f,-1)
+        if (strength < 0f) strength = target.takeIf { it >= 0f } ?: baseline
+        shader.setFloatUniform("uStrength",strength)
+    }
+    override fun bind(shader: GlProgram) {
+        val goal = target.takeIf { it >= 0f } ?: baseline
+        if (strength == goal) return
+        strength = ClarityTuning.approach(strength,goal)
+        shader.setFloatUniform("uStrength",strength)
     }
 }
 

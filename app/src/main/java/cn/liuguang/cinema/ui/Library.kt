@@ -152,11 +152,11 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
             .onFailure { runCatching { picker.launch(arrayOf("video/*")) }.onFailure { model.alert("设备没有可用的视频选择器") } }
     }
     fun pickFiles() {
-        runCatching { picker.launch(arrayOf("video/*","audio/*","application/ogg","application/x-iso9660-image","application/x-iso-image","application/octet-stream")) }.onFailure { model.alert("设备没有提供文件选择器") }
+        runCatching { picker.launch(arrayOf("video/*","audio/*","application/ogg","application/x-iso9660-image","application/x-iso-image","application/octet-stream")) }.onFailure { model.alert("设备没有文件选择器，可使用媒体服务器或从文件管理器打开视频") }
     }
     fun pickFolder() {
         guide.explain(PermissionUse.LibraryFolder) {
-            runCatching { tree.launch(null) }.onFailure { model.alert("设备没有提供目录选择器") }
+            runCatching { tree.launch(null) }.onFailure { model.alert("系统无法授权目录，可单独选择文件或使用媒体服务器") }
         }
     }
     fun switch(index: Int) {

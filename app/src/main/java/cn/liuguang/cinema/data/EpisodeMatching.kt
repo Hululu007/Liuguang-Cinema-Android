@@ -7,6 +7,24 @@ import java.util.Locale
  * parts must never become episode numbers just because they contain digits. */
 private val sizeTag = Regex("""[\[【(]\s*\d+(?:\.\d+)?\s*[KMGT]I?B\s*[\]】)]""")
 private val extension = Regex("""\.(?:MP4|MKV|TS|M2TS|WEBM|MOV|AVI|FLV|WMV|RMVB|M4V|M3U8|MPG|MPEG)$""")
+// Some file pickers append the full parent path to a filename. Keep the
+// original for history and long presses, and use only unambiguous path hints.
+private val folderLabel = Regex("""(?:【([^【】\r\n]{1,512})】|\[([^\[\]\r\n]{1,512})])$""")
+private val folderSeason = Regex("""(?<![A-Z0-9])S([0-9]{1,3})(?![A-Z0-9])""")
+internal fun cloudFileParts(name: String): Pair<String,String>? {
+    if (name.length !in 7..2048) return null
+    val value = name.trim()
+    if (!value.endsWith('】') && !value.endsWith(']')) return null
+    val match = folderLabel.find(value) ?: return null
+    val path = match.groupValues[1].ifEmpty { match.groupValues[2] }
+    val file = value.substring(0,match.range.first).trimEnd()
+    if ('/' !in path && '\\' !in path || !extension.containsMatchIn(file.uppercase(Locale.ROOT))) return null
+    return file to path
+}
+
+internal fun cloudFileSize(name: String): String? =
+    sizeTag.find(name.uppercase(Locale.ROOT))?.value?.let { it.substring(1,it.lastIndex).trim() }
+
 private val extra = Regex("""预告|預告|花絮|彩蛋|幕后|番外|特典|特别篇|特别版|先导|解说|删减片段|完整版合集|剧场版|上集|下集|上篇|下篇|(?:^|[ ._\[(【-])(?:SP\d*|OVA|TRAILER|PART\s*\d+|上|中|下)(?:$|[ ._\])】-])""")
 private const val numeral = "[0-9零〇一二三四五六七八九十百千两]"
 private val seasonEpisode = Regex("""(?<![A-Z0-9])S([0-9]{1,3})[ ._-]*E(?:P(?:ISODE)?)?[ ._-]*([0-9]{1,5})(?![0-9])""")
@@ -48,6 +66,24 @@ private fun number(raw: String): Int? {
 }
 
 internal fun episodeKey(name: String): String {
+    val fileRow = cloudFileParts(name)
+    if (fileRow != null) {
+        val (file,path) = fileRow
+        val hint = Normalizer.normalize(path,Normalizer.Form.NFKC).uppercase(Locale.ROOT).replace('/',' ').replace('\\',' ')
+        val label = "name:" + cleanEpisode(name)
+        if (extra.containsMatchIn(hint) || ranges.containsMatchIn(hint) || localEpisode.containsMatchIn(hint) ||
+            seasonEpisode.containsMatchIn(hint) || explicitEpisode.containsMatchIn(hint)) return label
+        val seasons = localSeason.findAll(hint).map { number(it.groupValues[1]) }.plus(
+            folderSeason.findAll(hint).map { it.groupValues[1].toInt() }).toSet()
+        if (null in seasons || seasons.size > 1) return label
+        val key = episodeKey(file)
+        if (!key.startsWith("episode:")) return label
+        val season = seasons.singleOrNull() ?: return key
+        val base = cleanEpisode(file)
+        if ((seasonEpisode.containsMatchIn(base) || localSeason.containsMatchIn(base) || crossEpisode.containsMatchIn(base)) &&
+            !key.startsWith("episode:$season:")) return label
+        return "episode:$season:" + key.substringAfterLast(':')
+    }
     val normalized = cleanEpisode(name)
     val literal = "name:$normalized"
     if (normalized.isEmpty() || extra.containsMatchIn(normalized)) return literal

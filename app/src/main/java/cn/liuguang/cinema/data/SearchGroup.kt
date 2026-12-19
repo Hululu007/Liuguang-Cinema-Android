@@ -40,3 +40,53 @@ private fun canGroup(group: List<Film>): Boolean {
     }
     return true
 }
+
+/** Grouped search keeps different cuts visible. The switcher can also offer the
+ * individual cuts for explicit selection, ordered by available evidence. Never
+ * carry progress until the chosen detail and both episode identities are checked. */
+internal fun Film.switchCandidates(rows: List<Film>): List<Film> {
+    val target = this
+    if (target.isCatalogAction || target.isCatalogFolder || target.work.title.isEmpty()) return emptyList()
+    val desired = lines.maxOfOrNull { it.episodes.size } ?: 0
+    fun score(candidate: Film): Int {
+        val other = candidate.work
+        var result = 0
+        if (work.year.isNotEmpty() && work.year == other.year) result += 12
+        if (work.directors.isNotEmpty() && work.directors.any { it in other.directors }) result += 10
+        if (picture.isNotBlank() && picture == candidate.picture) result += 7
+        if (remark.isNotBlank() && remark == candidate.remark) result += 4
+        if (desired > 1 && candidate.lines.any { it.episodes.size == desired }) result += 3
+        if (work.region.isNotEmpty() && work.region == other.region) result += 2
+        return result
+    }
+    return rows.asSequence().filter {
+        it.site != site && !it.isCatalogFolder && !it.isCatalogAction && sameWorkAs(it)
+    }.distinctBy(Film::identity).map { it to score(it) }.sortedByDescending { it.second }.map { it.first }.toList()
+}
+
+
+// A source hand-off leaves independent per-site records. Give the newest one
+// a single home tile only with positive work metadata. Do not merge the vault.
+internal fun List<Film>.recentWorks(limit:Int):List<Film> {
+    if (limit<=0) return emptyList()
+    val seen=hashSetOf<String>()
+    val result=ArrayList<Film>(minOf(size,limit))
+    fun catalog(f:Film)=f.site!="local" && !f.site.startsWith("server:") && !f.site.startsWith("ephemeral:")
+    for (film in this) {
+        if (!seen.add(film.identity)) continue
+        if (catalog(film) && film.work.year.isNotEmpty() && film.work.directors.isNotEmpty() &&
+            result.any { old ->
+                old.site!=film.site && catalog(old) && old.work.year==film.work.year &&
+                    old.work.directors.isNotEmpty() && old.sameWorkAs(film) &&
+                    (old.genre.isBlank() || film.genre.isBlank() || old.genre==film.genre)
+            }) continue
+        result+=film
+        if (result.size==limit) break
+    }
+    return result
+}
+
+/** A failed prepare often reports zero, even when we handed off mid-episode. Once
+ * ready, a seek to zero is intentional and must be honored. */
+internal fun Playback.handoffPosition(position: Long, prepared: Boolean, rolling: Boolean): Long =
+    if (live || rolling) 0L else position.coerceAtLeast(if (prepared) 0L else start.coerceAtLeast(0L))

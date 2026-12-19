@@ -26,6 +26,23 @@ import java.util.WeakHashMap;
 final class DirectoryContext extends Application {
     private final Map<String, Preferences> stores = new HashMap<>();
     private final boolean isolated;
+    private final ThreadLocal<IReadPublic> cookieBridge = new ThreadLocal<>();
+    void setCookieBridge(IReadPublic network) {
+        if (network == null || isolated) cookieBridge.remove();
+        else cookieBridge.set(network);
+    }
+    private String mapped(String key, boolean write, String value) {
+        IReadPublic bridge = cookieBridge.get();
+        if (bridge == null || key == null || key.length() > 32 ||
+                !key.toLowerCase(java.util.Locale.ROOT).contains("cookie")) return null;
+        // Never send oversized writes across Binder. Preserve unrelated
+        // private keys even when their names happen to contain "cookie".
+        if (value != null && value.length() > 4096) return mapped(key, false, null) == null ? null : "";
+        try {
+            String result = bridge.cookie(key, write, value == null ? "" : value);
+            return "-".equals(result) ? null : (result == null ? "" : result);
+        } catch (android.os.RemoteException ex) { return ""; }
+    }
     private File scratchRoot;
     private String archiveKey;
     private boolean persistent;
@@ -224,16 +241,26 @@ final class DirectoryContext extends Application {
         return true;
     }
 
-    private static final class Preferences implements SharedPreferences {
+    private final class Preferences implements SharedPreferences {
         private Map<String, Object> data = new HashMap<>();
         private final Set<OnSharedPreferenceChangeListener> listeners = Collections.newSetFromMap(new WeakHashMap<>());
-        @Override public synchronized Map<String, ?> getAll() { return new HashMap<>(data); }
-        @Override public synchronized boolean contains(String key) { return data.containsKey(key); }
+        @Override public synchronized Map<String, ?> getAll() {
+            Map<String, Object> out = new HashMap<>(data);
+            if (cookieBridge.get() != null) out.keySet().removeIf(key -> mapped(key,false,null) != null);
+            return out;
+        }
+        @Override public synchronized boolean contains(String key) {
+            String token = mapped(key,false,null);
+            return token == null ? data.containsKey(key) : !token.isEmpty();
+        }
         @Override public synchronized boolean getBoolean(String key, boolean empty) { return (Boolean) data.getOrDefault(key, empty); }
         @Override public synchronized int getInt(String key, int empty) { return (Integer) data.getOrDefault(key, empty); }
         @Override public synchronized long getLong(String key, long empty) { return (Long) data.getOrDefault(key, empty); }
         @Override public synchronized float getFloat(String key, float empty) { return (Float) data.getOrDefault(key, empty); }
-        @Override public synchronized String getString(String key, String empty) { return (String) data.getOrDefault(key, empty); }
+        @Override public synchronized String getString(String key, String empty) {
+            String token = mapped(key,false,null);
+            return token == null ? (String) data.getOrDefault(key,empty) : token.isEmpty() ? empty : token;
+        }
         @SuppressWarnings("unchecked")
         @Override public synchronized Set<String> getStringSet(String key, Set<String> empty) {
             return (Set<String>) data.getOrDefault(key, empty);
@@ -280,7 +307,13 @@ final class DirectoryContext extends Application {
                 Set<String> changed;
                 synchronized (Preferences.this) {
                     Map<String,Object> next = clear ? new HashMap<>() : new HashMap<>(data);
-                    pending.forEach((key,value) -> { if (value == null) next.remove(key); else next.put(key,value); });
+                    pending.forEach((key,value) -> {
+                        if (value == null || value instanceof String) {
+                            String token = mapped(key,true,(String)value);
+                            if (token != null) { next.remove(key); return; }
+                        }
+                        if (value == null) next.remove(key); else next.put(key,value);
+                    });
                     if (!fits(next)) return false;
                     changed = new HashSet<>(data.keySet());
                     changed.addAll(next.keySet());

@@ -625,7 +625,13 @@ private fun CloudFileCard(
                                     playingId = file.id
                                     playback = scope.launch {
                                         try {
-                                            val value = Servers.play(account, file, model.store)
+                                            val sameFolder=if (term.isBlank() && !file.audio && account.type !in setOf(Provider.JELLY,Provider.EMBY))
+                                                result.items.filter { !it.directory && it.size<=cn.liuguang.cinema.player.CaptionFiles.LIMIT }
+                                            else emptyList()
+                                            val subtitles=withContext(Dispatchers.Default) {
+                                                cn.liuguang.cinema.player.CaptionFiles.siblings(file.name,sameFolder,RemoteFile::name,RemoteFile::id)
+                                            }
+                                            val value = Servers.play(account, file, model.store).copy(driveSubtitles=subtitles)
                                             ensureActive()
                                             model.play(value)
                                         } catch (ex: Exception) {

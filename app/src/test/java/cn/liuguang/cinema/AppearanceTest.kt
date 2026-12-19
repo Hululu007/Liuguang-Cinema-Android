@@ -50,9 +50,9 @@ class AppearanceTest {
     @Test fun concurrentSliderChangesDoNotResetUntouchedSettings() {
         val original = DanmakuStyle()
         val result = original.copy(size=24.37f).changesFrom(original) +
-            original.copy(alpha=169).changesFrom(original) +
+            original.copy(opacity=.66347f).changesFrom(original) +
             original.copy(advanceMs=-1234).changesFrom(original)
-        assertEquals(mapOf("danmakuSize" to 24.37f,"danmakuAlpha" to 169,"dm.advance" to -1234),result)
+        assertEquals(mapOf("dm.size" to 24.37f,"dm.opacity" to .66347f,"dm.advanceMs" to -1234),result)
     }
 
     @Test fun sliderCoverageAndNumbersStayStableAtEdgesAndZero() {

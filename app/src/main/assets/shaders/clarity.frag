@@ -23,16 +23,34 @@ void main() {
     float lo = min(c, min(min(n,s), min(w,e)));
     float hi = max(c, max(max(n,s), max(w,e)));
     float span = hi - lo;
-    float fine = c - .25 * (n + s + w + e);
-    float medium = c - .25 * (readY(dx * 2.0) + readY(-dx * 2.0) +
-                             readY(dy * 2.0) + readY(-dy * 2.0));
-    float support = smoothstep(.008, .046, max(abs(n-s), abs(w-e)));
-    float gate = smoothstep(.012, .065, span) * (1.0 - smoothstep(.42, .88, span));
-    float room = smoothstep(.025, .13, c) * (1.0 - smoothstep(.80, .97, c));
-    float gain = uStrength * gate * support * room / (1.0 + 1.55 * span);
-    float limit = min(.055, span * .22);
-    float delta = clamp((fine + .36 * medium) * gain, max(-limit, lo - c), min(limit, hi - c));
-    float ratio = clamp(1.0 + delta / max(.025, c), .84, 1.14);
+    // Use the same nine samples for both scales. A coherent contour has
+    // similar signed gradients at one and two texels. Spurious single-pixel
+    // changes and ringing usually disagree or reverse direction.
+    float nn = readY(-2.0*dy), ss = readY(2.0*dy);
+    float ww = readY(-2.0*dx), ee = readY(2.0*dx);
+    vec2 nearEdge = vec2(e-w, s-n);
+    vec2 farEdge = vec2(ee-ww, ss-nn);
+    float energy = dot(nearEdge,nearEdge);
+    float align = max(dot(nearEdge,farEdge),0.0) *
+        inversesqrt((energy + .00018)*(dot(farEdge,farEdge) + .0004));
+    float guide = smoothstep(.16,.91,align);
+    // Estimate curvature across an edge instead of sharpening texture
+    // running along it. Fall back to equal weights near the noise floor.
+    vec2 weights = (nearEdge * nearEdge + .0001) / (energy + .0002);
+    float fine = c - .5 * dot(weights,vec2(w+e,n+s));
+    float medium = c - .5 * dot(weights,vec2(ww+ee,nn+ss));
+    float agreement = smoothstep(.0,.00024,fine*medium);
+    float band = fine + .68 * medium * agreement;
+    float support = smoothstep(.0001,.0025,energy) * (.12 + .88 * guide);
+    float gate = smoothstep(.014,.060,span) * (1.0 - smoothstep(.43,.80,span));
+    float room = smoothstep(.035,.12,c) * (1.0 - smoothstep(.84,.975,c));
+    float value = band * uStrength * gate * support * room / (1.0 + .90 * span);
+    // A soft knee, then a hard local bound. Flat fields stay unchanged and
+    // high-contrast titles don't acquire bright or dark outlines.
+    float limit = max(.0001,min(.078,span * .30));
+    float delta = value * limit * inversesqrt(limit*limit + value*value);
+    delta = clamp(delta,lo-c,hi-c);
+    float ratio = clamp(1.0 + delta / max(.025, c), .81, 1.17);
     float peak = max(src.r, max(src.g, src.b));
     float linearGain = min(ratio * ratio, 1.0 / max(.0001, peak));
     gl_FragColor = vec4(src.rgb * linearGain, src.a);

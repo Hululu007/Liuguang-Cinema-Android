@@ -9,9 +9,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 private const val MAX_AUTO_LINES = 3
 
-/** The site explicitly returned an empty address. Never use an HTTP, permission,
- * authorization or decoder failure as a signal that an address was missing. */
-internal class EmptyPlaybackAddress : UserProblem("站点没有返回可播放地址，请切换线路")
+/** Only a local response with explicit playback intent may signal a missing
+ * direct stream. HTTP, authorization and decoder errors remain distinct. */
+internal sealed class MissingDirectStream(message: String) : UserProblem(message)
+internal class EmptyPlaybackAddress : MissingDirectStream("站点没有返回可播放地址，请切换线路")
+internal class UnsupportedDirectAddress : MissingDirectStream("线路只返回了播放标识，无法直接播放，请切换线路")
 
 internal fun Playback.sameEpisodeRoutes(site: Site): Sequence<Playback> = sequence {
     if (site.hash != film.site || !site.changeable || site.fromPeer || site.bili || site.settingsDirectory ||
@@ -58,7 +60,7 @@ internal suspend fun resolveSameEpisode(
     checkSession: () -> Unit, timeoutMs: Long = 4800,
     resolve: suspend (Playback) -> Playback
 ): Playback {
-    val failure = try { return resolve(initial) } catch (e: EmptyPlaybackAddress) { e }
+    val failure = try { return resolve(initial) } catch (e: MissingDirectStream) { e }
     if (!automatic || site == null) throw failure
     val alternate = withTimeoutOrNull(timeoutMs) {
         val failed = (initial.unavailableLines + initial.line).toMutableSet()
@@ -66,8 +68,9 @@ internal suspend fun resolveSameEpisode(
             currentCoroutineContext().ensureActive()
             checkSession()
             val resolved = try { resolve(next) }
-                catch (_: EmptyPlaybackAddress) { failed += next.line; continue }
+                catch (_: MissingDirectStream) { failed += next.line; continue }
                 catch (_: SitePlaybackInteractionException) { break }
+                catch (_: BiliPermissionProblem) { break }
             currentCoroutineContext().ensureActive()
             checkSession()
             val uri = resolved.episode.url

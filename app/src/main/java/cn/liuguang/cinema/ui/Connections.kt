@@ -104,7 +104,7 @@ import kotlinx.coroutines.withContext
                                 else -> model.importSource("file:" + text.sha256(), text, "粘贴的仓库")
                             }
                         }
-                        Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
+                        Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert(if(tv) "系统没有文件选择器，可使用旁边的扫码推送或输入仓库地址" else "找不到文件选择器，可输入仓库地址") } }
                         if (tv) Action("扫码推送", Icons.Outlined.QrCode2, modifier = Modifier.weight(1f), enabled = !model.busy) { model.promptTvPush = true }
                     }
                     Text("每行一条仓库链接。本机站点组件自动校验并启用；电脑同步的组件需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
@@ -134,8 +134,18 @@ import kotlinx.coroutines.withContext
                 }
                 if (expanded != repo.id) return@forEach
                 val activeSites = repo.sites.filter { it.name.contains(keyword.trim(),true) }
-                item(key = repo.id + "-find") { QuickSearch(keyword,"筛选 ${repo.sites.size} 个站点") { keyword = it } }
-                if (activeSites.isEmpty()) item { Hint("没找到匹配的站点") }
+                val modules = repo.uzModules.filter { it.contains(keyword.trim(),true) }
+                item(key = repo.id + "-find") {
+                    QuickSearch(keyword,if (repo.uzModules.isNotEmpty()) "筛选站点和 UZ 扩展" else "筛选 ${repo.sites.size} 个站点") { keyword = it }
+                }
+                if (activeSites.isEmpty() && modules.isEmpty()) item { Hint("没找到匹配的站点") }
+                if (modules.isNotEmpty()) {
+                    item { Hint("以下 ${modules.size} 个扩展依赖 UZ 运行环境，仅展示清单，不参与搜索与播放。") }
+                    items(modules.chunked(6)) { group ->
+                        Text(group.joinToString("\n"),Modifier.padding(horizontal = 14.dp),
+                            style = typography.bodyMedium,color = palette.onSurfaceVariant)
+                    }
+                }
                 items(activeSites) { site ->
                     val authorized = remember(generation, site) { model.catalog.authorized(site) }
                     Panel {
@@ -152,6 +162,8 @@ import kotlinx.coroutines.withContext
                         }
                         if (site.requiresDirectory && authorized) {
                             FlowRow(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (SiteAccounts.eligible(site) && !model.store.flag("private"))
+                                    TextButton({ model.managingSite = site }) { Text("本站账号") }
                                 TextButton({ model.prepareDirectories(listOf(repo),site,update=true) }) { Text("核对更新") }
                                 TextButton({
                                     model.catalog.revoke(site)

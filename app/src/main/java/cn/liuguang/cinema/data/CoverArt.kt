@@ -132,7 +132,8 @@ object CoverArt {
         override fun toString() = "ParsedCover(custom=$custom)"
     }
 
-    class Hints internal constructor(internal val poster: ParsedCover?,internal val landscape: ParsedCover?) {
+    class Hints internal constructor(internal val poster: ParsedCover?,internal val landscape: ParsedCover?,
+                                     internal val backup:String="") {
         override fun toString() = "CoverHints"
     }
 
@@ -151,6 +152,16 @@ object CoverArt {
             webPage=film.webPage.takeIf(Net::isPublicEndpoint).orEmpty())
     }
 
+    /** A switch may supply only an unavailable poster. Keep a separate, memory-only
+     * fallback for the same work, never copy the old site's request headers. */
+    internal fun withPosterBackup(film:Film,previous:Film?):Film {
+        if (previous==null || !film.publicOnly || !previous.publicOnly || previous.work.year.isEmpty() ||
+            film.work.year!=previous.work.year || !film.sameWorkAs(previous)) return film
+        val poster=wireUrl(previous.picture)
+        if (poster.isBlank() || poster==film.picture || poster==film.wide || !Net.isPublicEndpoint(poster)) return film
+        return film.copy(artHints=Hints(film.artHints?.poster,film.artHints?.landscape,poster))
+    }
+
     internal fun candidates(film: Film,wide: Boolean): List<ParsedCover> {
         val publicOnly = film.publicOnly || film.site == "widget"
         val result = ArrayList<ParsedCover>(3)
@@ -167,6 +178,7 @@ object CoverArt {
         if (wide) add(film.wide,film.artHints?.landscape)
         add(film.picture,film.artHints?.poster)
         if (!wide) add(film.wide,film.artHints?.landscape)
+        if (publicOnly) film.artHints?.backup?.let { add(it,null) }
         return if (result.size < 2) result else result.distinct()
     }
 
@@ -467,10 +479,31 @@ object CoverArt {
         cacheScope.launch {
             imageClient
             SingletonImageLoader.get(app).diskCache
+            cn.liuguang.cinema.platform.ShareExport.prune(app)
         }
     }
 
     /** Builds a Coil ImageRequest with normalized URL, inline header preservation, and SSRF tagging. */
+    /** Reuse the exact encoded image. Do not rasterize, recompress or remove metadata. */
+    internal suspend fun originalBytes(context: Context, film: Film, cover: ParsedCover, limit: Int): ByteArray {
+        val publicOnly = film.publicOnly || film.site == "widget"
+        if (film.site=="local" && cover.url.startsWith("content://")) {
+            return context.contentResolver.openInputStream(android.net.Uri.parse(cover.url))?.use { it.bounded(limit) }
+                ?: throw IOException("本地封面不可用")
+        }
+        val disk = SingletonImageLoader.get(context).diskCache
+        val snapshot = try { disk?.openSnapshot(cover.key(publicOnly)) } catch (_: IOException) { null }
+        if (snapshot != null) snapshot.use {
+            return it.data.toFile().inputStream().use { stream -> stream.bounded(limit) }
+        }
+        val request = okhttp3.Request.Builder().url(cover.url).apply {
+            if (publicOnly) header(INTERNAL_PUBLIC_ONLY,"1")
+            cover.referer?.let { header("Referer",it) }
+            cover.userAgent?.let { header("User-Agent",it) }
+        }.build()
+        return with(Net) { transport.newCall(request).fetch(limit).second.bytes }
+    }
+
     fun request(context: Context, raw: String, publicOnly: Boolean): ImageRequest? =
         request(context,parse(raw),publicOnly)
 

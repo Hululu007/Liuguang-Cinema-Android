@@ -502,6 +502,11 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
             val loginSite = view.suggestedLogin
             if (loginSite != null) {
                 HorizontalDivider(color = palette.outlineVariant.copy(.45f))
+                if (loginSite != LoginSite.ALI && model.catalog.siteGrant(request.site) != null && !model.store.flag("private")) {
+                    Action("管理本站账号",Icons.Outlined.VerifiedUser,enabled=!busy,modifier=Modifier.fillMaxWidth()) {
+                        model.managingSite = request.site
+                    }
+                }
                 Text(
                     "内置${loginSite.label}授权使用官方二维码和已校验客户端。登录信息仅存本机；无痕和跨端联动不复用，站点专用登录仍可能需要单独扫码。",
                     style = typography.bodySmall,

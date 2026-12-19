@@ -26,6 +26,15 @@ import org.junit.Test
 
 /** inspect is static. scenarios is opt-in and requires a disposable debug installation. */
 class DirectoryInventoryDeviceTest {
+    @Test fun journey() {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("journey")=="1")
+        val app=InstrumentationRegistry.getInstrumentation().targetContext
+        check(BuildConfig.DEBUG && inventoryGuest(app.packageName) && args.getString("physicalQa")=="1")
+        val urls=if (args.getString("importSources")=="1") inputs(app) else null
+        InventoryJourney().run(urls)
+    }
+
     private fun inputs(app: android.content.Context): List<String> {
         val input = File(app.cacheDir,"qa-configs.txt")
         return try {
@@ -804,7 +813,18 @@ class DirectoryInventoryDeviceTest {
                                                     val director = sample.work.directors.any { it in returned.work.directors }
                                                     val page = sample.webPage.web() && sample.webPage == returned.webPage
                                                     val title = sample.name.trim() == returned.name.trim()
-                                                    log("$key identity cover=$cover year=$year director=$director page=$page title=$title")
+                                                    val share = CloudShare.parse(id) != null
+                                                    val image = Net.isPublicEndpoint(sample.picture)
+                                                    val simple = sample.id.matches(Regex("""[A-Za-z0-9+_@.=|:/%-]{16,160}"""))
+                                                    val proof = runCatching { DetailIdentity.bind(CatalogPage(films=listOf(returned)),sample.id,sample,site) }.isSuccess
+                                                    val kinds = listOf(sample,returned).joinToString(",") {
+                                                        it.vodTag.takeIf { v -> v in setOf("file","video","folder","action","") } ?: "other"
+                                                    }
+                                                    val img = sample.picture.toHttpUrlOrNull()
+                                                    val uri = id.toHttpUrlOrNull()
+                                                    log("$key identity cover=$cover year=$year director=$director page=$page title=$title share=$share image=$image simple=$simple " +
+                                                        "proof=$proof tags=$kinds subpath=${sample.id.startsWith('/')} artLen=${img?.encodedPath?.length} " +
+                                                        "fragments=${img?.fragment!=null},${uri?.fragment!=null} protocol=${site.protocol}")
                                                     if (ancestors.isNotEmpty()) {
                                                         val parent = ancestors.last()
                                                         val mediaName = listOf("全部","合集","播放","正片","线路","资源","选择","网盘","文件","搜索")

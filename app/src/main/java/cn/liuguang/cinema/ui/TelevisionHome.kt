@@ -44,7 +44,7 @@ import android.view.KeyEvent as NativeKey
     val books by model.store.libraryRevision.collectAsState()
     val recent = remember(books) { if(model.store.flag("private")) emptyList() else
         model.store.bookmarked("history").filter { model.store.resume(it).let { r -> r.position>0 && !r.finished } }
-            .distinctBy(Film::identity).take(25) }
+            .recentWorks(25) }
     val groups = remember(page.home) {
         val all = page.home.categories.distinctBy { it.id }
         if (page.home.films.isNotEmpty() || all.isEmpty()) listOf(Category("","精选推荐")) + all.filter { it.id.isNotBlank() }

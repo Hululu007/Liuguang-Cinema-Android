@@ -309,6 +309,22 @@ class LinkedDeviceTest {
                 assertEquals(41412L,store.resume(movie).position)
                 if (store.bookmarked("favorites").none { it.identity == movie.identity }) store.toggleFavorite(movie)
                 store.put("next",false)
+                val choicesFile=File(app.filesDir,"preferences-v2.txt")
+                val contract=if (choicesFile.isFile && android.os.Build.HARDWARE in setOf("ranchu","goldfish")) {
+                    val sample=try { choicesFile.readLines().associate { it.substringBefore('=') to it.substringAfter('=') } }
+                        finally { choicesFile.delete() }
+                    check(sample.keys==LinkedChoices.keys)
+                    sample.filterKeys { it !in setOf("theme","scale","resume","motion","next") }.toSortedMap()
+                } else emptyMap()
+                val work="order."+"a".repeat(64)
+                val episodeOrder=JSONObject().put("b".repeat(64),"c".repeat(64)).toString()
+                val series="timing.show."+"d".repeat(64)
+                if (contract.isNotEmpty()) {
+                    val mobile=contract.entries.filterIndexed { index,_ -> index%2==1 }
+                        .associate { (k,v) -> k to ChoiceRecord(v,System.currentTimeMillis()) }
+                    store.mergePreferences(mobile + (work to ChoiceRecord(episodeOrder,System.currentTimeMillis())))
+                    store.flush()
+                }
                 store.put("link.scopes",ALL)
                 val connections = AtomicInteger()
                 val wireless = AtomicInteger()
@@ -356,6 +372,14 @@ class LinkedDeviceTest {
                     assertTrue(store.flag("motion"))
                     assertEquals(1.0843f,store.string("scale").toFloat(),0.00001f)
                     assertTrue(store.flag("resume"))
+                    if (contract.isNotEmpty()) {
+                        store.flush()
+                        // Read through a fresh vault to exercise the actual encrypted record format.
+                        val restored=Vault(app).preferenceSnapshot()
+                        for ((id,value) in contract) assertEquals(id,value,restored[id]?.value)
+                        assertEquals(episodeOrder,restored[work]?.value)
+                        assertEquals(contract.getValue("timing.global"),restored[series]?.value)
+                    }
                     val received = store.bookmarked("history").single { it.id == "pc-17" }
                     assertEquals(24120L,store.resume(received,"第1集").position)
                     val favorites = store.bookmarked("favorites")

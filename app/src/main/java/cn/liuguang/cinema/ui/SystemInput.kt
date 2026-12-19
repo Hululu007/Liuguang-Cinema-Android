@@ -8,9 +8,9 @@ import android.net.Uri
 import androidx.activity.result.contract.ActivityResultContract
 
 /** Read a document through its provider. Never infer filesystem paths from a returned URI. */
-private fun request(types: Array<String>, multiple: Boolean, persist: Boolean): Intent {
+private fun request(context: Context, types: Array<String>, multiple: Boolean, persist: Boolean): Intent {
     val allowed = types.filter { it.isNotBlank() }.distinct()
-    return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+    val document=Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
         addCategory(Intent.CATEGORY_OPENABLE)
         type = allowed.singleOrNull() ?: "*/*"
         if (allowed.size > 1) putExtra(Intent.EXTRA_MIME_TYPES, allowed.toTypedArray())
@@ -18,6 +18,15 @@ private fun request(types: Array<String>, multiple: Boolean, persist: Boolean): 
         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
         if (persist) addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     }
+    // Some television builds ship a file manager without DocumentsUI. A one-time
+    // content grant is sufficient for a single import. Never persist it implicitly.
+    fun resolves(intent:Intent)=runCatching { intent.resolveActivity(context.packageManager)!=null }.getOrDefault(false)
+    if (resolves(document)) return document
+    val once=Intent(document).apply {
+        action=Intent.ACTION_GET_CONTENT
+        flags=Intent.FLAG_GRANT_READ_URI_PERMISSION
+    }
+    return if (resolves(once)) once else document
 }
 
 internal fun Uri?.providerItem() = this?.takeIf { it.scheme == "content" && !it.authority.isNullOrEmpty() }
@@ -35,11 +44,11 @@ internal fun pickedUris(resultCode: Int, data: Intent?, limit: Int): List<Uri> {
     return chosen.toList()
 }
 internal class ReadDocument(private val persist: Boolean = false) : ActivityResultContract<Array<String>, Uri?>() {
-    override fun createIntent(context: Context, input: Array<String>) = request(input,false,persist)
+    override fun createIntent(context: Context, input: Array<String>) = request(context,input,false,persist)
     override fun parseResult(resultCode: Int, intent: Intent?) = pickedUris(resultCode,intent,1).firstOrNull()
 }
 internal class ReadMedia : ActivityResultContract<Array<String>, List<Uri>>() {
-    override fun createIntent(context: Context, input: Array<String>) = request(input,true,true)
+    override fun createIntent(context: Context, input: Array<String>) = request(context,input,true,true)
     override fun parseResult(resultCode: Int, intent: Intent?) = pickedUris(resultCode,intent,1000)
 }
 

@@ -1,11 +1,11 @@
-﻿#requires -Version 7.4
+#requires -Version 7.4
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Apk,
     [switch]$Signed,
     [string]$UpgradeFrom,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedCertificate,
-    [string]$Tag = 'v3.0.4',
+    [string]$Tag = 'v3.0.6',
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )
 $ErrorActionPreference = 'Stop'

@@ -2,6 +2,7 @@ package cn.liuguang.cinema.data
 
 import org.json.JSONArray
 import org.json.JSONObject
+import okio.utf8Size
 import java.net.URI
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.security.MessageDigest
@@ -199,6 +200,11 @@ data class Repository(val origin: String, val name: String, val raw: JSONObject,
                       val ads: List<String> = emptyList()) {
     // Discovered URLs retain the public network boundary across refreshes and restarts.
     val publicOrigin get() = fromPeer || nested
+    internal val uzModules by lazy { SubscriptionManifest.moduleNames(raw) }
+    // Parsed documents do not mutate. A refresh gets a new repository and size.
+    // Count encoded bytes without allocating another byte array on every import.
+    internal val catalogBytes by lazy { raw.toString().utf8Size() }
+    internal val hasContent get() = sites.isNotEmpty() || lives.isNotEmpty() || uzModules.isNotEmpty()
     val id by lazy { origin.sha256() }
     fun json() = JSONObject().put("origin",origin).put("name",name).put("config",raw).put("fromPeer",fromPeer)
         .put("base",base).put("backup",backup).put("automatic",automatic).put("usingBackup",usingBackup)
@@ -294,8 +300,9 @@ private fun Film.linkedEpisodes(allowLookup: Boolean, complete: Boolean): JSONOb
         .put("vod_play_url", groups.joinToString("$$$"))
 }
 
-data class Episode(val name: String, val url: String)
+data class Episode(val name: String, val url: String, internal val publicPart: Int = 0)
 data class Line(val name: String, val episodes: List<Episode>) {
+    internal val episodeIndex by lazy(LazyThreadSafetyMode.PUBLICATION) { EpisodeIndex(episodes) }
     // Build once when a user switches lines or restores progress. -1 denotes ambiguity.
     private val positions by lazy(LazyThreadSafetyMode.PUBLICATION) {
         val result = HashMap<String,Int>()
@@ -316,11 +323,12 @@ data class Film(
     val actor: String = "", val director: String = "", val description: String = "",
     val lines: List<Line> = emptyList(), val lyrics: String = "", val webPage: String = "", val sidecar: String = "",
     val publicOnly: Boolean = false, val vodTag: String = "", val genre: String = "",
-    // Present only after the viewer selected a file entry inside a real folder.
-    // Empty until its first detail is verified. Never accepted from a site response.
+    // Local detail identity for a file inside a folder or a verified canonical share.
+    // Only a selected folder file starts with an empty marker. Never accepted from a site.
     val folderDetailKey: String? = null,
     val catalogAction: CatalogAction? = null, val directoryIcon: DirectoryIcon? = null,
-    val artHints: CoverArt.Hints? = null
+    val artHints: CoverArt.Hints? = null,
+    val localSubtitles: Map<String,String> = emptyMap()
 ) {
     internal val isCatalogAction get() = catalogAction != null || vodTag.equals("action",true) ||
         id.trimStart().startsWith("{") && id.contains("actionId")
@@ -350,7 +358,10 @@ data class Film(
     fun bookmark() = wire(false).put("site", site).put("web", webPage).also {
         if (publicOnly) it.put("publicOnly",true)
         folderDetailKey?.takeIf { key -> key.length == 64 }?.let { key -> it.put("folderDetailKey",key) }
-        if (site == "local") it.put("sidecar", sidecar).put("vod_lyrics", lyrics)
+        if (site == "local") {
+            it.put("sidecar", sidecar).put("vod_lyrics", lyrics)
+            if (localSubtitles.isNotEmpty()) it.put("localSubtitles",JSONObject(localSubtitles))
+        }
     }
 }
 
@@ -366,28 +377,46 @@ internal fun workTitle(name: String): String = java.text.Normalizer.normalize(na
 internal class WorkMatch(film: Film) {
     val title = workTitle(film.name)
     val year = film.year.trim().takeIf { it.length == 4 && it.all { digit -> digit in '0'..'9' } }.orEmpty()
-    val region = film.area.trim().replace("中国大陆", "大陆").replace("中国香港", "香港").replace("中国台湾", "台湾")
+    val region = film.area.trim()
+        .replace("中国大陆","大陆").replace("中国内地","大陆").replace("内地","大陆")
+        .replace("中国香港","香港").replace("中国台湾","台湾").let {
+            when (it) {
+                "中国" -> "大陆"
+                "港剧" -> "香港"
+                "台剧" -> "台湾"
+                "日剧","日漫" -> "日本"
+                "韩剧" -> "韩国"
+                else -> it
+            }
+        }
     val directors = if (film.director.isBlank()) emptySet() else film.director.split(directorSeparator)
         .map { it.trim().lowercase(Locale.ROOT).replace(nameSpace," ") }.filter(String::isNotEmpty).toSet()
 
-    fun matches(other: WorkMatch) = title.isNotEmpty() && title == other.title &&
-        (year.isEmpty() || other.year.isEmpty() || year == other.year) &&
-        (region.isEmpty() || other.region.isEmpty() || region == other.region) &&
-        (directors.isEmpty() || other.directors.isEmpty() || directors.any { it in other.directors })
+    fun conflict(other:WorkMatch):String? = when {
+        title.isEmpty() || title!=other.title -> "片名"
+        year.isNotEmpty() && other.year.isNotEmpty() && year!=other.year -> "年份"
+        region.isNotEmpty() && other.region.isNotEmpty() && region!=other.region -> "地区"
+        directors.isNotEmpty() && other.directors.isNotEmpty() && directors.none { it in other.directors } -> "导演"
+        else -> null
+    }
+    fun matches(other: WorkMatch) = conflict(other)==null
 }
 
 fun Film.sameWorkAs(other: Film): Boolean = work.matches(other.work)
 
 
-data class Resume(val line: String = "", val episode: String = "", val position: Long = 0L, val duration: Long = 0L) {
-    val finished get() = position > 0L && duration > 0L && position >= maxOf((duration - 3000L).toDouble(), duration * .95)
+data class Resume(val line: String = "", val episode: String = "", val position: Long = 0L, val duration: Long = 0L,
+                  val completed: Boolean? = null) {
+    val finished get() = completed ?: (position > 0L && duration > 0L && position >= maxOf((duration - 3000L).toDouble(), duration * .95))
     val resumePosition get() = position.coerceAtLeast(0L).let {
         if (duration > 0L && it >= duration) duration - minOf(1000L, duration / 2) else it
     }
     val progress get() = if (duration > 0) (position.toFloat() / duration).coerceIn(0f, 1f) else 0f
     fun json() = JSONObject().put("line", line).put("episode", episode).put("position", position).put("duration", duration)
+        .also { row -> completed?.let { row.put("completed",it) } }
     companion object {
-        fun read(obj: JSONObject?) = if (obj == null) Resume() else Resume(obj.text("line"), obj.text("episode"), obj.optLong("position"), obj.optLong("duration"))
+        fun read(obj: JSONObject?) = if (obj == null) Resume() else Resume(obj.text("line"), obj.text("episode"), obj.optLong("position"), obj.optLong("duration"),
+            if (obj.has("completed")) obj.optBoolean("completed") else null)
     }
 }
 
@@ -409,7 +438,8 @@ class Broadcast(val stations: List<Channel>, val source: String, val guide: Map<
         return rows.firstOrNull { now in it.start until it.end }
     }
 }
-data class StreamChoice(val name: String, val url: String, val bps: Long = 0, val height: Int = 0, val fps: Float = 0f)
+data class StreamChoice(val name: String, val url: String, val bps: Long = 0, val height: Int = 0, val fps: Float = 0f,
+                       internal val index: cn.liuguang.cinema.player.VideoIndex? = null)
 
 data class Playback(
     val film: Film, val line: Int = 0, val index: Int = 0, val start: Long = 0, val live: Boolean = false,
@@ -425,7 +455,13 @@ data class Playback(
     val manifest: cn.liuguang.cinema.player.PreparedManifest? = null,
     /** Failed lines are scoped to this one automatic playback attempt. */
     internal val unavailableLines: Set<Int> = emptySet(),
-    internal val liveTiers: List<LiveTier> = emptyList()
+    internal val liveTiers: List<LiveTier> = emptyList(),
+    internal val driveSubtitles: List<RemoteFile> = emptyList(),
+    internal val biliAccess: BiliAccess? = null,
+    /** Nonzero only when start came from a saved clock, never an explicit seek. */
+    internal val savedDuration: Long = 0L,
+    /** Transient personal drive origin for a verified catalog episode. */
+    internal val cloudSource: String = ""
 ) {
     val stations get() = broadcast?.stations.orEmpty()
     val broadcastSource get() = broadcast?.source.orEmpty()
@@ -435,9 +471,10 @@ data class Playback(
             episode.url.substringBefore('?').substringBefore('#').endsWith(".iso",true) &&
                 (episode.url.web() || film.site=="local"))
     fun selectEpisode(line: Int, index: Int, start: Long = 0L) =
-        copy(line = line, index = index, start = start, subtitle = "", danmaku = "", stream = "", resolvedIndex = -1,
+        copy(line = line, index = index, start = start, savedDuration = 0L, subtitle = "", driveSubtitles = emptyList(), biliAccess = null, danmaku = "", stream = "", resolvedIndex = -1,
             live = live && liveTiers.isEmpty(), liveTiers = emptyList(),
-            headers = if (liveTiers.isEmpty()) headers else emptyMap(),
+            headers = if (liveTiers.isEmpty() && biliAccess == null && cloudSource.isEmpty()) headers else emptyMap(),
+            cloudSource = "",
             cacheId = "", cachedTracks = emptyList(), streams = emptyList(), audioStream = "", audioStreams = emptyList(), streamHeaders = emptyMap(), manifest = null,
             unavailableLines = emptySet())
     val currentLine get() = film.lines[line]

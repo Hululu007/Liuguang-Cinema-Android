@@ -67,7 +67,7 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
             Box(Modifier.fillMaxSize().background(palette.surface)) {
                 AuthorizationPage(model,LoginSite.of(link.provider),{ authorizing = false },{ web ->
                     model.pendingDrive = web.type
-                    model.returnShare = ShareRequest(raw,target,request.useSite?.takeIf { target != null })
+                    model.returnShare = if (target != null) request else ShareRequest(raw)
                     close()
                     model.go(Screen.Cloud)
                 }) { result ->
@@ -167,7 +167,12 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
         } else {
             Section(if (target?.matches(selected) == true) "已核对本集" else "选中的文件",action = "返回目录") { if (job == null) { choice = null; message = "" } }
             Text(selected.file.name,style = typography.titleMedium)
-            val cached = current.api.cached(selected)
+            val receipt = remember(account,link,selected) {
+                if (link != null && account != null) DriveCopies.index(account,link,selected.file) else null
+            }
+            val savedHere = current.api.cached(selected)
+            val earlier = remember(receipt,revision) { DriveCopies.find(model.store,receipt,selected.file) }
+            val cached = savedHere ?: earlier
             when {
                 link?.provider == Provider.ALI || current.api.pending(selected) -> {
                     Hint(if (link?.provider == Provider.ALI) "先在阿里云盘中保存文件，再到个人网盘按片名查找。"
@@ -180,20 +185,29 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
                 }
                 account == null -> Action("连接${link?.provider?.label.orEmpty()}",Icons.Outlined.Cloud,true) { login() }
                 else -> {
+                    if (savedHere == null && earlier != null && receipt != null && message.isNotBlank()) {
+                        Action("文件已移除？忘记这条转存记录",enabled = job == null) {
+                            DriveCopies.forget(model.store,receipt,earlier.id)
+                            message = ""
+                        }
+                    }
                     Hint(if (cached == null) "将此文件保存在「${account.name} / 流光影院」，如有需要会新建目录。文件会占用网盘空间，播放结束后保留。"
                         else "文件已保存到所选个人网盘，可以重试播放。")
                     Action(if (cached == null) "确认转存并播放" else "播放已转存文件",Icons.Outlined.PlayArrow,true,job == null,Modifier.fillMaxWidth()) {
                         saving = cached == null
                         operation {
                             if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
-                            val item = current.api.save(selected)
+                            val item = cached ?: current.api.save(selected).also {
+                                if (currentSession()) DriveCopies.remember(model.store,receipt,it.id)
+                            }
                             ensureActive()
                             if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
                             val playback = Servers.play(account,item,model.store)
                             withContext(Dispatchers.Main.immediate) {
                                 if (!currentSession()) throw UserProblem("账号已变更，请重新选择")
                                 model.shareInput = null
-                                model.play(playback)
+                                val open = request.playVerified?.takeIf { target?.matches(selected) == true }
+                                if (open != null) open(playback) else model.play(playback)
                             }
                         }
                     }
@@ -201,6 +215,9 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
             }
         }
         if (message.isNotBlank()) Text(message,color = palette.error)
+        if (target != null && target.link.provider != Provider.ALI && request.site != null &&
+            model.catalog.siteGrant(request.site) != null && !saving && job == null && !incognito)
+            TextButton({ model.managingSite = request.site }) { Text("管理本站账号") }
         if (target != null && request.useSite != null && !saving) {
             Action("使用站点原线路",Icons.Outlined.PlayCircle,modifier=Modifier.fillMaxWidth()) {
                 close()

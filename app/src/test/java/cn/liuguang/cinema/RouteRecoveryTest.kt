@@ -33,6 +33,27 @@ class RouteRecoveryTest {
         }
     }
 
+    @Test fun unsupportedDirectSlotsCanOnlyUseConfirmedPartsAndStopAtDenials() = runBlocking {
+        val calls = mutableListOf<Int>()
+        val result = resolveSameEpisode(item,site,true,{}) { value ->
+            calls += value.line
+            if (value === item) throw UnsupportedDirectAddress()
+            value.copy(stream="https://cdn.example/file.mp4",resolvedIndex=value.index)
+        }
+        assertEquals(listOf(0,3),calls)
+        assertEquals(item.start,result.start)
+        calls.clear()
+        try {
+            resolveSameEpisode(item,site,true,{}) { value ->
+                calls += value.line
+                if (value === item) throw UnsupportedDirectAddress()
+                throw UserProblem("403")
+            }
+            fail("permission failure")
+        } catch (failure: UserProblem) { assertEquals("403",failure.message) }
+        assertEquals(listOf(0,3),calls)
+    }
+
     @Test fun onlyUniqueMatchingPartsRetainProgressAndResetOldTrackState() = runBlocking {
         val calls=mutableListOf<Int>()
         val result=resolveSameEpisode(item,site,true,{}) { value ->

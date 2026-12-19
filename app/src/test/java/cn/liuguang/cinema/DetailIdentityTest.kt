@@ -31,6 +31,66 @@ class DetailIdentityTest {
         }
     }
 
+    @Test fun nativeShareRotationPreservesTheWorkAndMatchesTheRightEpisode() {
+        val site = Site("https://example.org/base","local","测试站",3,"csp_Directory",jar="https://example.org/lib.jar")
+        val item = card.copy(site=site.hash,director="",id="c097b99f-0da7-4ab1-b098-458993216daa",picture="https://img.example.org/p/cover_45021.jpg")
+        val exact = item.copy(id="https://drive.uc.cn/s/test_123?pwd=1234",lines=detail.lines)
+        fun bind(entry: Film,key: Film=item,origin: Site?=site) =
+            DetailIdentity.bind(page(entry),key.id,key,origin).films.single()
+        val result = bind(exact)
+        assertEquals(item.id,result.id)
+        assertEquals(exact.identity,result.folderDetailKey)
+        val path = "/detail/1df9566abf554d579ab70cd.html"
+        assertEquals(path,bind(exact,item.copy(id=path)).id)
+        for (key in listOf("/$path","https://example.org$path","/../detail$path","/%2e%2E/detail$path",
+            "/folder/%2fother$path","javascript:play$path")) {
+            assertThrows(UserProblem::class.java) { bind(exact,item.copy(id=key)) }
+        }
+        val icon = "https://img.example.org/icon.png"
+        val folderMovie = exact.copy(picture=icon,vodTag="video",lines=listOf(Line("UC",listOf(Episode("正片",exact.id)))))
+        val file = item.copy(picture=icon,vodTag="file")
+        val boundFile = bind(folderMovie,file)
+        assertEquals(item.id,boundFile.id)
+        assertEquals(boundFile,bind(folderMovie,requireNotNull(DetailIdentity.bookmark(boundFile.bookmark()))))
+        val unrelated = listOf(Line("UC",listOf(Episode("正片","https://drive.uc.cn/s/other123"))))
+        assertThrows(UserProblem::class.java) { bind(exact.copy(lines=unrelated)) }
+        assertThrows(UserProblem::class.java) { bind(folderMovie.copy(vodTag="action"),file) }
+        assertEquals(detail.lines,result.lines)
+        val saved = result.bookmark()
+        assertFalse(saved.toString().contains("drive.uc.cn"))
+        assertFalse(result.wire(true).has("folderDetailKey"))
+        val reopened = requireNotNull(DetailIdentity.bookmark(saved))
+        assertEquals(result,bind(exact,reopened))
+        val replaced = exact.copy(id="https://pan.quark.cn/s/updated123",
+            picture=exact.picture+"?expires=2170000000&sign=fresh",lines=listOf(
+                Line("新增",listOf(Episode("第9集","nine"))),
+                Line("夸克",listOf(Episode("第二集","new2"),Episode("第01集","new1")))))
+        val refreshed = bind(replaced,reopened)
+        assertEquals(item.id,refreshed.id)
+        assertEquals(replaced.identity,refreshed.folderDetailKey)
+        assertEquals(1 to 1,matchEpisode(refreshed,"A","第一集"))
+        val renumbered = replaced.copy(lines=listOf(Line("夸克",listOf(Episode("第2集","2"),Episode("第3集","3")))))
+        assertNull(matchEpisode(bind(renumbered,reopened),"A","第一集"))
+        for (change in listOf(replaced.copy(year="2026"),replaced.copy(name="三体 第二季"),
+            replaced.copy(picture=item.picture+"?id=another"),replaced.copy(name="其他影片"))) {
+            assertThrows(UserProblem::class.java) { bind(change,reopened) }
+        }
+        val known = reopened.copy(director="甲")
+        val newPoster = replaced.copy(director="甲",picture="https://cdn.example.org/new/official.jpg")
+        assertEquals(item.id,bind(newPoster,known).id)
+        assertThrows(UserProblem::class.java) { bind(newPoster.copy(director="乙"),known) }
+        assertThrows(UserProblem::class.java) { bind(exact,origin=site.copy(fromPeer=true)) }
+        assertThrows(UserProblem::class.java) { bind(exact,origin=null) }
+        assertThrows(UserProblem::class.java) { DetailIdentity.bind(page(exact,exact),item.id,item,site) }
+        for (bad in listOf(exact.copy(name="三体【4K】"),exact.copy(year="2024"),exact.copy(vodTag="action"),
+            exact.copy(picture=""),exact.copy(picture=item.picture+"?other"),exact.copy(site="b"),
+            exact.copy(id="https://example.org/not-a-share"),exact.copy(lines=emptyList()))) {
+            assertThrows(UserProblem::class.java) { bind(bad) }
+        }
+        for (uri in listOf("","https://img.example.org/placeholder.png","https://img.example.org/logo.jpg","http://127.0.0.1/img.jpg"))
+            assertThrows(UserProblem::class.java) { bind(exact.copy(picture=uri),item.copy(picture=uri)) }
+    }
+
     @Test fun rejectAmbiguityAndChangedWorks() {
         fun rejects(page: CatalogPage,ref: Film?=card) {
             assertThrows(UserProblem::class.java) { DetailIdentity.bind(page,ref?.id ?: card.id,ref) }

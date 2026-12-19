@@ -45,17 +45,18 @@ internal fun searchOrder(candidates: List<Site>, selected: Site?, pinned: List<S
 }
 
 internal fun rankPredictions(query: String, history: List<String>, local: List<String>, remote: List<String>): List<String> {
-    val seen = hashSetOf<String>()
-    val scored = mutableListOf<Triple<String,Int,Int>>()
+    val matcher=SearchRelevance(query)
+    val seen=hashSetOf<String>()
+    val scored=mutableListOf<Triple<String,Int,Int>>()
     for ((tier,pool) in listOf(0 to history,1 to local,2 to remote)) for (raw in pool) {
-        val name = raw.trim()
+        val name=raw.trim()
         if (name.length !in 1..128 || name.any(Char::isISOControl) || name.contains("://")) continue
-        val prefix = name.startsWith(query,true)
-        val contains = prefix || name.contains(query,true)
-        if (tier < 2 && !contains || !seen.add(name.lowercase(java.util.Locale.ROOT))) continue
-        scored += Triple(name,tier + if (prefix) 0 else if (contains) 2 else 4,name.length)
+        val relevance=matcher.title(name)
+        if (tier<2 && relevance<530 || !seen.add(name.lowercase(java.util.Locale.ROOT))) continue
+        scored+=Triple(name,relevance-tier*12,name.length)
     }
-    return scored.sortedWith(compareBy<Triple<String,Int,Int>> { it.second }.thenBy { it.third }).take(8).map { it.first }
+    return scored.sortedWith(compareByDescending<Triple<String,Int,Int>> { it.second }.thenBy { it.third })
+        .take(8).map { it.first }
 }
 
 internal class SearchPredictions(private val clock: () -> Long = { System.nanoTime()/1_000_000 }) {

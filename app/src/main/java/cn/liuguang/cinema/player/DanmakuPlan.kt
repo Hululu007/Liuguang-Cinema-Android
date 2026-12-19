@@ -9,7 +9,27 @@ import kotlinx.coroutines.ensureActive
 internal class DanmakuPlan private constructor(
     val rows: List<Line>, val maxDuration: Long, val lineHeight: Float, val limits: Int
 ) {
-    data class Line(val cue: TimedText.Cue, val width: Float, val row: Int, val duration: Long) {
+    /** Precompute a safe travel rectangle including the rotated text bounds. */
+    class Placement(motion: TimedText.Motion, width: Float, height: Float, horizontal: Float, vertical: Float) {
+        private val radians=Math.toRadians(motion.rotation.toDouble())
+        private val cosine=kotlin.math.abs(kotlin.math.cos(radians)).toFloat()
+        private val sine=kotlin.math.abs(kotlin.math.sin(radians)).toFloat()
+        private val rotatedWidth=width*cosine + height*sine
+        private val rotatedHeight=height*cosine + width*sine
+        val scale=minOf(1f,horizontal/rotatedWidth,vertical/rotatedHeight)
+        private val left=scale*rotatedWidth*.5f
+        private val top=scale*rotatedHeight*.5f
+        private val roomX=(horizontal-2f*left).coerceAtLeast(0f)
+        private val roomY=(vertical-2f*top).coerceAtLeast(0f)
+        private val firstX=left+motion.startX*roomX
+        private val firstY=top+motion.startY*roomY
+        private val dx=(motion.endX-motion.startX)*roomX
+        private val dy=(motion.endY-motion.startY)*roomY
+        fun centerX(fraction: Float)=firstX+dx*fraction
+        fun centerY(fraction: Float)=firstY+dy*fraction
+    }
+    data class Line(val cue: TimedText.Cue, val width: Float, val row: Int, val duration: Long,
+                    val placement: Placement? = null) {
         val end = cue.start+duration
         val pinned = cue.mode == TimedText.Cue.TOP || cue.mode == TimedText.Cue.BOTTOM
         fun x(view: Int, stamp: Long): Float {
@@ -33,10 +53,11 @@ internal class DanmakuPlan private constructor(
         suspend fun build(input: List<TimedText.Cue>, style: DanmakuStyle, width: Int, height: Int,
                           lineHeight: Float, density: Float, measure: (String)->Float): DanmakuPlan {
             require(width>0 && height>0 && lineHeight>0)
-            val count = (height*(style.area/100f)/lineHeight).toInt().coerceIn(1,100)
+            val count = (height*style.coverage/lineHeight).toInt().coerceIn(1,100)
             val gap = (11+(3-style.density)*8)*density
             val capacity = intArrayOf(25,60,110,180)[style.density]
             val active = java.util.PriorityQueue<Long>()
+            val specials=java.util.PriorityQueue<Long>()
             val tails = arrayOfNulls<Line>(count)
             val lines = ArrayList<Line>()
             var previous = -1L
@@ -50,6 +71,20 @@ internal class DanmakuPlan private constructor(
                 if (active.size>=capacity) continue
                 val w = measure(cue.text)
                 if (!w.isFinite() || w<=0) continue
+                if (cue.mode==TimedText.Cue.SPECIAL) {
+                    while (specials.isNotEmpty() && specials.element()<=cue.start) specials.remove()
+                    if (specials.size>=minOf(6,count)) continue
+                    val motion=cue.motion ?: continue
+                    val duration=(cue.end-cue.start).coerceIn(200L,15000L)
+                    val area=height*style.coverage
+                    val placement=Placement(motion,w,lineHeight,width.toFloat(),area)
+                    val line=Line(cue,w,0,duration,placement)
+                    lines.add(line)
+                    active.add(line.end)
+                    specials.add(line.end)
+                    longest=maxOf(longest,duration)
+                    continue
+                }
                 val bottom = cue.mode==TimedText.Cue.BOTTOM
                 val fixed = bottom || cue.mode==TimedText.Cue.TOP
                 val duration = if (fixed) (4000.0/style.speed.coerceIn(.75f,1.5f)).roundToLong()

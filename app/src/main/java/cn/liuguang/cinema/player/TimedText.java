@@ -16,14 +16,60 @@ public final class TimedText {
         public final long start;
         public final long end;
         public final String text;
-        public static final int SCROLL = 1, BOTTOM = 4, TOP = 5, REVERSE = 6;
+        public static final int SCROLL = 1, BOTTOM = 4, TOP = 5, REVERSE = 6, SPECIAL = 7;
         public final int color;
         public final int mode;
+        public final Motion motion;
         public Cue(long start, long end, String text, int color) {
             this(start,end,text,color,SCROLL);
         }
         public Cue(long start, long end, String text, int color, int mode) {
+            this(start,end,text,color,mode,null);
+        }
+        public Cue(long start, long end, String text, int color, int mode, Motion motion) {
+            this.motion = motion;
             this.start = start; this.end = end; this.text = text; this.color = color; this.mode = mode;
+        }
+    }
+    /** Numeric mode 7 only. Never interpret commands, load fonts or execute scripts from a comment. */
+    public static final class Motion {
+        public final float startX, startY, endX, endY, fromAlpha, toAlpha, rotation;
+        public final int delay, travel;
+        public Motion(float startX, float startY, float endX, float endY, float fromAlpha, float toAlpha,
+                      float rotation, int delay, int travel) {
+            this.startX = unit(startX); this.startY = unit(startY);
+            this.endX = unit(endX); this.endY = unit(endY);
+            this.fromAlpha = unit(fromAlpha); this.toAlpha = unit(toAlpha);
+            if (!Float.isFinite(rotation) || Math.abs(rotation)>360 || delay<0 || delay>15000 ||
+                    travel<1 || travel>15000) throw new IllegalArgumentException();
+            this.rotation = rotation; this.delay = delay; this.travel = travel;
+        }
+        private static float unit(float n) {
+            if (!(n >= 0 && n <= 1)) throw new IllegalArgumentException();
+            return n;
+        }
+        private static float coordinate(double value, int span) {
+            return unit((float)(value > 1 ? value / span : value));
+        }
+        private static Motion parse(JSONArray a, int duration) {
+            if (a.length()<7 || duration<200 || duration>15000) return null;
+            try {
+                float x = coordinate(a.optDouble(0), 682), y = coordinate(a.optDouble(1), 438);
+                String[] alpha = a.optString(2).split("-", 2);
+                float from = Float.parseFloat(alpha[0]);
+                float to = alpha.length==1 ? from : Float.parseFloat(alpha[1]);
+                int delay = Math.max(0, Math.min(duration, a.optInt(10,0)));
+                int travel = Math.max(1, Math.min(duration, a.optInt(9,duration-delay)));
+                return new Motion(x,y,a.isNull(7) ? x : coordinate(a.optDouble(7),682),
+                        a.isNull(8) ? y : coordinate(a.optDouble(8),438),from,to,
+                        (float)a.optDouble(5,0),delay,travel);
+            } catch (IllegalArgumentException invalid) { return null; }
+        }
+        public float fraction(long elapsed) {
+            return Math.min(1f, Math.max(0f, (elapsed-delay)/(float)travel));
+        }
+        public float alpha(long elapsed, long duration) {
+            return fromAlpha + (toAlpha-fromAlpha)*Math.min(1f, Math.max(0f, elapsed/(float)duration));
         }
     }
     private static final Pattern TIME = Pattern.compile("(?:(\\d+):)?(\\d{1,3}):(\\d{1,2})(?:[.,:](\\d{1,3}))?");
@@ -163,17 +209,24 @@ public final class TimedText {
                             String[] words, List<Pattern> filters) {
         if (!Double.isFinite(seconds) || seconds < 0 || seconds > 86400 || raw.length()>4096) return;
         int type;
+        int life = 8000;
+        Motion motion = null;
         switch (mode.trim().toLowerCase(Locale.ROOT)) {
             case "4": case "bottom": type = Cue.BOTTOM; break;
             case "5": case "top": type = Cue.TOP; break;
             case "6": case "reverse": type = Cue.REVERSE; break;
             case "7":
                 try {
-                    Object label = new JSONArray(raw.replace("&quot;", "\"")).opt(4);
+                    if (raw.chars().filter(c -> c=='[' || c=='{').limit(16).count()>=16) return;
+                    JSONArray a = new JSONArray(raw.replace("&quot;", "\""));
+                    Object label = a.opt(4);
                     if (!(label instanceof String)) return;
                     raw = (String)label;
+                    int duration = Math.round((float)a.optDouble(3,0)*1000);
+                    motion = Motion.parse(a,duration);
+                    if (motion != null) life = duration;
                 } catch (org.json.JSONException invalid) { return; }
-                type = Cue.TOP;
+                type = motion == null ? Cue.TOP : Cue.SPECIAL;
                 break;
             case "8": case "9": case "code": case "bas": return;
             default: type = Cue.SCROLL;
@@ -188,7 +241,7 @@ public final class TimedText {
                     rgb.startsWith("0x") ? Integer.parseInt(rgb.substring(2),16) : (int)Long.parseLong(rgb);
         } catch (NumberFormatException invalid) { color = 0xffffff; }
         long start = Math.round(seconds * 1000);
-        result.add(new Cue(start, start+8000, value, color | 0xff000000, type));
+        result.add(new Cue(start, start+life, value, color | 0xff000000, type, motion));
     }
 
     public static int indexAt(List<Cue> items, long clock) {

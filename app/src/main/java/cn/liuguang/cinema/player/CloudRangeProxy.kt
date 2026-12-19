@@ -340,11 +340,14 @@ internal class CloudRangeProxy {
                 target.total > route.chunkBytes) {
                 val count = minOf(route.threads,MAX_WINDOW / route.chunkBytes,
                     ((target.length - 1) / route.chunkBytes + 1).coerceAtMost(6).toInt())
-                val bytes = minOf(count * route.chunkBytes.toLong(),target.length).toInt()
+                // Each slot can grow to the steady chunk length after the short
+                // bootstrap reads. Reserve its entire slab before launching work.
+                val slab = minOf(route.chunkBytes.toLong(),(target.length-1)/count+1).toInt()
+                val bytes = count * slab
                 val reservation = CloudChunkWindow.reserve(budget,bytes)
                 if (reservation != null) {
                     val next = reservation.use {
-                        parallel(transfer,route,info,target,count,range != null,reply,it)
+                        parallel(transfer,route,info,target,count,slab,range != null,reply,it)
                     }
                     if (next == null) return
                     transfer.checkActive()
@@ -368,7 +371,7 @@ internal class CloudRangeProxy {
     /** Return null on completion, or the first byte for a single sequential retry. */
     private fun parallel(
         transfer: Transfer,route: Route,info: Probe,target: CloudByteRange,
-        capacity: Int,partial: Boolean,reply: Reply,reservation: CloudChunkWindow
+        capacity: Int,slab: Int,partial: Boolean,reply: Reply,reservation: CloudChunkWindow
     ): Long? {
         val window = ArrayDeque<Job>()
         var spare: ByteArray? = null
@@ -378,11 +381,21 @@ internal class CloudRangeProxy {
             while (delivered <= target.last) {
                 transfer.checkActive()
                 while (window.size < capacity && queued <= target.last) {
-                    val part = target.chunk(queued,route.chunkBytes)
+                    // A container reader often seeks again immediately after its
+                    // first header or index. Validate a short complete range first
+                    // and grow in place as the reader consumes consecutive bytes.
+                    val lead = queued - target.first
+                    val wanted = when {
+                        lead == 0L -> 192 * 1024
+                        lead < 640 * 1024 -> 512 * 1024
+                        lead < 1536 * 1024 -> 1024 * 1024
+                        else -> slab
+                    }
+                    val part = target.chunk(queued,minOf(slab,wanted))
                     val call = transfer.call(route,part.header)
                     val length = part.length.toInt()
                     // At most capacity buffers per transfer, including on long videos.
-                    val buffer = spare ?: ByteArray(length)
+                    val buffer = spare ?: ByteArray(slab)
                     spare = null
                     val task = try {
                         reservation.submit(chunks) {

@@ -161,7 +161,7 @@ import androidx.compose.ui.platform.testTag
         model.play(LiveCodec.playback(channel,line,Broadcast(queue,source?.key.orEmpty(),epg)))
     }
     fun openFile() {
-        runCatching { selectFile.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") }
+        runCatching { selectFile.launch(arrayOf("*/*")) }.onFailure { model.alert("系统没有文件选择器，可订阅直播链接或从仓库读取") }
     }
     BackHandler(activePage && (selected != null && !dual || search)) {
         if (!dual && selected != null) pick = "" else { search = false; query = ""; pick = ""; jump = null }

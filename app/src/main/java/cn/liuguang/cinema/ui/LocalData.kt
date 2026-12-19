@@ -26,20 +26,21 @@ private enum class Transfer { Export, Open, Restore, Diagnostics }
 
 internal object LocalMaintenance {
     val resettableKeys = listOf(
-        "theme",Appearance.LIGHT,Appearance.DARK,"scale","motion","optics","tilt","size","layoutMode","backgroundMode","mix","tunnel","aac",
+        "theme",Appearance.LIGHT,Appearance.DARK,"scale","motion","optics","tilt","size","layoutMode","backgroundMode","player.inline","mix","tunnel","aac",
         "buffer","weak","ua","routes","preload","adaptive","color","clarity","restoreColor","render","aspect",
-        "engine","decoder","speed","seek","intro","outro","resume","next","awake","netPreview","gestureBoost",
-        "gestureLight","faceDown","subtitlePlain","danmaku","subSize","danmakuSize","danmakuAlpha","dm.speed","dm.area","dm.density",
-        "dm.color","dm.advance","dm.bold","dm.outline","dm.top","dm.bottom","dm.scroll","dm.colorful","dm.source","dm.auto","dm.order",
+        "engine","decoder","speed","seek","intro","outro","timing.global","playback.skipEnabled","resume","next","awake","netPreview","gestureBoost",
+        "gestureLight","faceDown","subtitlePlain","danmaku","subSize","subAlpha","subBackground","subPosition","subTone","subBold","subtitleAuto","danmakuSize","danmakuAlpha","dm.speed","dm.area","dm.density",
+        "dm.color","dm.advance","dm.bold","dm.outline","dm.top","dm.bottom","dm.scroll","dm.colorful","dm.source","dm.order","dm.cache","dm.special","dm.reverse","dm.shadow","dm.stroke","dm.spacing","dm.tint",
         "ai.international","ai.asr","ai.mt","ai.target","ai.source","ai.dual","ai.liveMt","bili.quality",
         "ui.bilibili.favoriteOrder","ui.bilibili.followStatus","discovery.popular","discovery.suggest",
         "douban.enabled","vod.recommendations","updates.autoCheck","search.concurrency",
         "cloud.accel","cloud.threads","cloud.chunkMb","download.unmetered","downloadHeight","repo.metered",
-        "live.source","board.active","preferredWidget","tablet.side","tablet.sideFirst","musicOrder","private")
+        "live.source","board.active","preferredWidget","tablet.side","tablet.sideFirst","musicOrder","private", "playback.cleanHls","bili.audio",
+        "dm.provider.tencent","dm.provider.iqiyi","dm.provider.aiyifan","dm.provider.renren","dm.aggregate.order")
     val preservedKeys = setOf(
         "accounts","repos","history","favorites","progress","downloads","folders","searches","live",
         "active","recentSites","pinnedSites","bili.session","bili.profile","ai.key",
-        "comments.dandan","comments.dandan.relay")
+        "comments.dandan","comments.dandan.relay","seriesTiming","episodeOrders.v1")
     private val resetCloud = setOf("cloud.accel","cloud.threads","cloud.chunkMb")
     val preservedPrefixes = listOf("site.session.","source.","mediaserver.","link.","share.",
         "directory.","script.local.","subtitle.","catalogLayout.","folder.","guide.","live.last.","font.")
@@ -67,8 +68,8 @@ internal object LocalMaintenance {
 }
 
 @Composable private fun CacheBar(usage: StorageUsage) {
-    val colors = listOf(palette.secondary,LocalPositive.current,palette.tertiary)
-    val values = listOf(usage.posters,usage.preload,usage.downloads)
+    val colors = listOf(palette.secondary,LocalPositive.current,palette.tertiary,palette.primary)
+    val values = listOf(usage.posters,usage.preload,usage.downloads,usage.comments)
     val total = values.sum()
     Column(Modifier.padding(14.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Text("媒体占用   ${formatBytes(total)}",style = typography.titleLarge)
@@ -79,7 +80,7 @@ internal object LocalMaintenance {
             }
         }
         FlowRow(horizontalArrangement = Arrangement.spacedBy(14.dp),verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            listOf("海报","预存","离线").forEachIndexed { i,name ->
+            listOf("海报","预存","离线","弹幕").forEachIndexed { i,name ->
                 Row(verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Box(Modifier.size(7.dp).background(colors[i],glassPill))
                     Text("$name ${formatBytes(values[i])}",style = typography.labelMedium)
@@ -150,7 +151,7 @@ internal object LocalMaintenance {
         }
     }
     LaunchedEffect(refresh) {
-        try { storage = withContext(Dispatchers.IO) { StorageUsage.read(context.applicationContext) } }
+        try { storage = withContext(Dispatchers.IO) { StorageUsage.read(context.applicationContext).copy(comments=model.store.commentArchive.size()) } }
         catch (e: CancellationException) { throw e }
         catch (_: Exception) { model.alert("无法读取缓存统计") }
     }
@@ -160,6 +161,7 @@ internal object LocalMaintenance {
                 storage?.let { CacheBar(it) } ?: LinearProgressIndicator(Modifier.fillMaxWidth().padding(14.dp))
                 Entry("海报缓存","清除可重新下载的海报与图片缓存",Icons.Outlined.Image) { clear = "posters" }
                 Entry("目录与搜索缓存","清除临时目录、搜索与详情缓存",Icons.Outlined.CleaningServices) { clear = "catalog" }
+                Entry("弹幕缓存","清理在线弹幕与匹配结果，保留样式和屏蔽规则",Icons.Outlined.Forum) { clear = "comments" }
                 Entry("播放预存","清除播放预读分块，不影响离线下载",Icons.Outlined.PlayCircle) { clear = "preload" }
                 Entry("搜索记录","清除本机搜索历史关键词",Icons.Outlined.SearchOff) { clear = "search" }
                 Entry("管理下载","查看离线剧集和下载进度",Icons.Outlined.Download) { model.go(Screen.Downloads) }
@@ -210,6 +212,7 @@ internal object LocalMaintenance {
         val title = when (clear) {
             "posters" -> "清理海报缓存？"
             "catalog" -> "清理目录与搜索缓存？"
+            "comments" -> "清理弹幕缓存？"
             "preload" -> "清理播放预存？"
             "search" -> "清除搜索记录？"
             else -> "清空诊断记录？"
@@ -217,7 +220,8 @@ internal object LocalMaintenance {
         val detail = when (clear) {
             "posters" -> "重新浏览时会按需再次下载海报，不影响收藏、历史和离线下载。"
             "catalog" -> "再次打开分类或搜索会重新请求站点，不影响片源授权与账号。"
-            "preload" -> "播放中的预存需先结束播放；离线下载文件将保留。"
+            "comments" -> "下次播放时重新加载弹幕，保留样式、屏蔽规则和本地文件。"
+            "preload" -> "播放中的预存需先结束播放。离线下载文件将保留。"
             "search" -> "仅清除本机搜索历史关键词。"
             else -> "本次启动记录的播放性能数据将清空。"
         }
@@ -239,6 +243,11 @@ internal object LocalMaintenance {
                         model.clearSearch()
                         refresh++
                         model.alert("目录与搜索缓存已清理")
+                    }
+                    "comments" -> {
+                        val remaining=model.store.commentArchive.clear()
+                        refresh++
+                        model.alert(if (remaining==0L) "弹幕缓存已清理" else "部分缓存未清理，可稍后重试")
                     }
                     "preload" -> {
                         if (PlaybackService.instance.value?.current != null) throw UserProblem("请先结束播放再清理预存")

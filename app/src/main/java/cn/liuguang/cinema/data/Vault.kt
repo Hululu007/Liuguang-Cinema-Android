@@ -18,9 +18,16 @@ import org.json.JSONObject
 
 /** The cache is read synchronously after initialization. A single writer serializes durable updates. */
 class Vault(context: Context) {
+    internal val commentHealth = cn.liuguang.cinema.player.CommentHealth()
+    internal val commentArchive = cn.liuguang.cinema.player.CommentArchive(File(context.cacheDir,"comments"))
+    internal fun commentSession(refresh: Boolean = false): cn.liuguang.cinema.player.CommentArchive.Session? {
+        if (flag("private") || !flag("dm.cache",true)) return null
+        return commentArchive.session(string("comments.dandan").sha256()+string("comments.dandan.relay").sha256(), refresh)
+    }
     private val directory = File(context.noBackupFilesDir, "vault").apply { mkdirs() }
     private val io = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private data class Write(val name: String, val value: String, val barrier: CompletableDeferred<Unit>? = null)
+    private data class Write(val name: String, val value: String, val barrier: CompletableDeferred<Unit>? = null,
+                             val cleanup:List<String> = emptyList())
     private val requests = Channel<Write>(Channel.UNLIMITED)
     val syncChanges = MutableStateFlow(0L)
     val syncedPreferences = MutableStateFlow(0L)
@@ -29,6 +36,7 @@ class Vault(context: Context) {
     val revision = MutableStateFlow(0L)
     internal val roomRevision = MutableStateFlow(0L)
     internal val libraryRevision = MutableStateFlow(0L)
+    internal val episodeOrders = EpisodeOrders(this)
     private val positions = VaultIndex(this,{ string("progress","{}") },::ProgressIndex)
     private val watched = VaultIndex(this,{ string("history","[]") },::SavedFilms)
     private val starred = VaultIndex(this,{ string("favorites","[]") },::SavedFilms)
@@ -56,13 +64,18 @@ class Vault(context: Context) {
     init {
         io.launch {
             val failed = mutableSetOf<String>()
-            for ((name, value, barrier) in requests) {
+            for ((name, value, barrier, cleanup) in requests) {
                 if (barrier != null) {
                     if (failed.isEmpty() || name.isNotEmpty() && name !in failed) barrier.complete(Unit)
                     else barrier.completeExceptionally(UserProblem("无法保存本机数据，请在重试前检查存储空间与设备密钥"))
                     continue
                 }
-                try { save(name, value); failed -= name }
+                try {
+                    save(name, value)
+                    // Never discard a v1 field before the complete v2 record is durable.
+                    if (cleanup.isNotEmpty() && read(name)==value) cleanup.forEach { file(it).delete() }
+                    failed -= name
+                }
                 catch (_: Exception) {
                     failed += name
                     errors.value = "无法保存本机数据，请检查存储空间与设备密钥"
@@ -72,7 +85,12 @@ class Vault(context: Context) {
     }
     suspend fun flush(name: String = "") {
         val result = CompletableDeferred<Unit>()
-        requests.send(Write(name, "", result))
+        val durable=ChoiceRecord.key(name).let { id -> when {
+            id in preferences -> ChoiceRecord.PREFIX+id
+            id in workChoices -> ChoiceRecord.PREFIX+ChoiceRecord.groups.getValue(id).dropLast(1)
+            else -> name
+        } }
+        requests.send(Write(durable,"",result))
         result.await()
     }
     private fun file(name: String) = AtomicFile(File(directory, name.sha256()))
@@ -122,14 +140,141 @@ class Vault(context: Context) {
         } catch (ex: Exception) { file.failWrite(stream); throw ex }
     }
 
-    @Synchronized fun string(name: String, fallback: String = ""): String = memory.getOrPut(name) {
-        try { read(name) } catch (_: Exception) { errors.value = "无法读取本机加密数据，请核对系统密钥"; "" }
-    }.ifEmpty { fallback }
+    private val choices = HashMap<String,ChoiceRecord>()
+    private val workChoices = ChoiceRecord.groups.keys.associateWith(::WorkChoices)
+
+    private fun queue(name:String, text:String, cleanup:List<String> = emptyList()) {
+        check(requests.trySend(Write(name,text,cleanup=cleanup)).isSuccess)
+    }
+
+    private fun choice(id:String):String {
+        val stored=ChoiceRecord.PREFIX+id
+        val raw=read(stored)
+        if (raw.isNotEmpty()) {
+            val record=ChoiceRecord.decode(JSONObject(raw))
+            choices[id]=record
+            return record.value.takeUnless { it==LinkedChoices.RESET }.orEmpty()
+        }
+        val legacy=ChoiceRecord.oldName(id)
+        val old=read(legacy)
+        val timing=id=="timing.global"
+        val text=if (timing) cn.liuguang.cinema.player.EpisodeTiming.migrate(old,read("intro"),read("outro"))
+            else ChoiceRecord.fromLegacy(legacy,old)
+        if (text.isEmpty()) return ""
+        val at=read("link.at."+legacy).toLongOrNull()?.takeIf { it>0 } ?: 1L
+        val record=ChoiceRecord(LinkedChoices.canonical(id,text),at)
+        choices[id]=record
+        queue(stored,record.json().toString(),listOf(legacy,"link.at."+legacy) + if (timing) listOf("intro","outro") else emptyList())
+        return record.value
+    }
+
+    private fun initial(name:String):String {
+        if (name in preferences) return choice(name)
+        val work=workChoices[name] ?: return read(name)
+        val stored=ChoiceRecord.PREFIX+ChoiceRecord.groups.getValue(name).dropLast(1)
+        val raw=read(stored)
+        val value=work.load(raw) { read(name) }
+        if (raw.isEmpty() && value!="{}") queue(stored,work.encode(),listOf(name))
+        return value
+    }
+    @Synchronized fun string(name: String, fallback: String = ""): String {
+        val id=ChoiceRecord.key(name)
+        val value=memory.getOrPut(id) {
+            try { initial(id) } catch (_: Exception) { errors.value = "无法读取本机加密数据，请核对系统密钥"; "" }
+        }
+        return ChoiceRecord.forLegacy(name,value).ifEmpty { fallback }
+    }
+
+    // Read encrypted legacy settings before entering the history merge. A cold
+    // Keystore lookup should not hold the application's lock for the whole batch.
+    internal fun warmPreferences() {
+        for (id in preferences) string(id)
+        for (name in workChoices.keys) string(name)
+    }
+    @Synchronized internal fun preferenceSnapshot():Map<String,ChoiceRecord> {
+        warmPreferences()
+        return buildMap {
+            putAll(choices)
+            for (work in workChoices.values) putAll(work.snapshot())
+        }
+    }
+
+    private fun applyChoice(id:String, record:ChoiceRecord) {
+        choices[id]=record
+        val value=record.value.takeUnless { it==LinkedChoices.RESET }.orEmpty()
+        queue(ChoiceRecord.PREFIX+id,record.json().toString())
+        publish(id,value)
+    }
+    /** Local fixture changes must not win the next sync by acquiring a newer
+     * clock. A debug test can only restore its exact captured value offline. */
+    @Synchronized internal fun checkpointForTest(name: String): () -> Unit {
+        check(cn.liuguang.cinema.BuildConfig.DEBUG && !flag("link.enabled"))
+        val id = ChoiceRecord.key(name)
+        check(id in preferences)
+        val value = string(id)
+        val saved = choices[id]
+        return {
+            synchronized(this) {
+                check(!flag("link.enabled"))
+                when {
+                    saved == choices[id] -> Unit
+                    saved != null -> applyChoice(id,saved)
+                    else -> {
+                        choices.remove(id)
+                        queue(ChoiceRecord.PREFIX+id,"")
+                        publish(id,value)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun saveWork(name:String, work:WorkChoices) {
+        queue(ChoiceRecord.PREFIX+ChoiceRecord.groups.getValue(name).dropLast(1),work.encode())
+        publish(name,work.localValue())
+    }
+
+    /** Recheck clocks inside the same monitor as local gestures. A synced
+     * revision never generates a second local edit or a sync notification. */
+    @Synchronized internal fun mergePreferences(incoming:Map<String,ChoiceRecord>):Int {
+        var applied=0
+        val dirty=mutableSetOf<String>()
+        for ((id,record) in incoming) {
+            if (record.at !in 1..System.currentTimeMillis()+60_000L) continue
+            if (id in preferences) {
+                string(id)
+                val before=choices[id]
+                if (before!=null && (before.at>record.at || before==record)) continue
+                if (!LinkedChoices.valid(id,record.value)) continue
+                applyChoice(id,record)
+                applied++
+            } else if (LinkedChoices.dynamic(id)) {
+                val name=if (id.startsWith(LinkedChoices.ORDER)) ChoiceRecord.ORDERS else ChoiceRecord.SERIES
+                string(name)
+                if (workChoices.getValue(name).apply(id,record)) {
+                    dirty+=name
+                    applied++
+                }
+            }
+        }
+        for (name in dirty) saveWork(name,workChoices.getValue(name))
+        if (applied>0) syncedPreferences.value++
+        return applied
+    }
     @Synchronized fun put(name: String, value: Any?) {
         val text = value?.toString().orEmpty()
-        if (name in preferences && string(name) != text) {
-            stage(name, text)
-            stage("link.at." + name, System.currentTimeMillis().toString())
+        val id=ChoiceRecord.key(name)
+        if (id in preferences) {
+            val before=string(id)
+            val next=LinkedChoices.canonical(id,ChoiceRecord.fromLegacy(name,text))
+            if (before==next) return
+            applyChoice(id,ChoiceRecord(next.ifEmpty { LinkedChoices.RESET },ChoiceRecord.next(choices[id]?.at ?: 0)))
+            syncChanges.value++
+        } else if (name in workChoices) {
+            if (string(name)==text) return
+            val work=workChoices.getValue(name)
+            work.replace(text)
+            saveWork(name,work)
             syncChanges.value++
         } else {
             stage(name,text)
@@ -137,10 +282,17 @@ class Vault(context: Context) {
         }
     }
     @Synchronized internal fun stage(name: String, text: String) {
+        check(name !in preferences && name !in workChoices)
+        if (name == "bili.session" && text.isEmpty()) SiteAccounts.signedOut(this)
+        queue(name,text)
+        publish(name,text)
+    }
+    private fun publish(name: String, text:String) {
         val changed = memory.put(name,text) != text
-        check(requests.trySend(Write(name,text)).isSuccess)
         if (changed) {
             when (name) {
+                "private", "dm.cache", "comments.dandan", "comments.dandan.relay" -> commentArchive.invalidate()
+                ChoiceRecord.ORDERS -> episodeOrders.invalidate()
                 "progress" -> positions.invalidate()
                 "history" -> watched.invalidate()
                 "favorites" -> starred.invalidate()
@@ -162,18 +314,18 @@ class Vault(context: Context) {
     companion object {
         private const val IV_BYTES = 12
         private const val TAG_BYTES = 16
-        val preferences = setOf("theme", "scale", "motion", "next", "resume", "awake", "adaptive")
+        internal val preferences = LinkedChoices.keys
     }
     fun flag(name: String, fallback: Boolean = false) = string(name, fallback.toString()).toBoolean()
     fun json(name: String) = JSONObject(string(name, "{}"))
     fun array(name: String) = JSONArray(string(name, "[]"))
     @Synchronized fun update(name: String, action: (JSONObject) -> Unit) = put(name, json(name).also(action))
     fun resume(film: Film, episode: String = ""): Resume = progressIndex().read(film.identity,episode)
-    @Synchronized fun record(play: Playback, position: Long, duration: Long) {
+    @Synchronized fun record(play: Playback, position: Long, duration: Long, completed: Boolean? = null) {
         if (play.live || position < 0 || play.film.site.startsWith("ephemeral:") || flag("private")) return
         val key = play.film.identity
         val now = System.currentTimeMillis()
-        val last = Resume(play.currentLine.name, play.episode.name, position, duration.coerceAtLeast(0)).json().put("updated",now)
+        val last = Resume(play.currentLine.name, play.episode.name, position, duration.coerceAtLeast(0),completed).json().put("updated",now)
         update("progress") { progress ->
             progress.put(key, last).put(play.historyKey, last)
             progress.keys().asSequence().filter { it.startsWith(key + ":") }

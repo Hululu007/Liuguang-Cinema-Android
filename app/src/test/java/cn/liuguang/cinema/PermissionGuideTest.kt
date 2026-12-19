@@ -34,6 +34,22 @@ class PermissionGuideTest {
         assertNull(gate.current)
     }
 
+    @Test fun restrictedTvSettingsStopAtTheFirstAvailableScreen() {
+        val tried=mutableListOf<String>()
+        val choices=listOf("channel","application","apps","settings")
+        assertTrue(SystemIntegration.firstAvailable(choices) {
+            tried+=it
+            when (it) {
+                "channel" -> throw SecurityException("disabled by television")
+                "application" -> false
+                else -> true
+            }
+        })
+        assertEquals(choices.take(3),tried)
+        assertFalse(SystemIntegration.firstAvailable(choices) { throw IllegalStateException() })
+        assertFalse(SystemIntegration.firstAvailable(choices) { false })
+    }
+
     @Test fun eachPermissionExplainsItsOwnScopeAndAlternative() {
         for (use in PermissionUse.entries) {
             assertTrue(use.purpose.length > 8)

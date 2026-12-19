@@ -9,6 +9,24 @@ import kotlinx.coroutines.withTimeoutOrNull
  * category selection. Keep the raw home and category ids for the next page. */
 internal data class OpeningShelf(val category: String, val page: CatalogPage)
 
+/** A cold native component can return a successful but completely empty
+ * first page while it finishes loading its catalogue. Retry only that shape on
+ * initial entry. Preserve a usable native list and explicit refresh semantics. */
+internal suspend fun Site.enterHome(refresh: Boolean, read: suspend (Boolean) -> CatalogPage): CatalogPage {
+    currentCoroutineContext().ensureActive()
+    val first = read(refresh)
+    currentCoroutineContext().ensureActive()
+    if (refresh || !isSpider || fromPeer || hostTool() != SiteTool.None || settingsDirectory ||
+        first.films.isNotEmpty() || first.categories.isNotEmpty() || first.filters != null ||
+        protocol !in setOf(DirectoryProtocol.Standard,DirectoryProtocol.Shelf,DirectoryProtocol.CloudPlayback)) return first
+    return withTimeoutOrNull(4500L) {
+        kotlinx.coroutines.delay(320L)
+        val next = read(true)
+        currentCoroutineContext().ensureActive()
+        next
+    } ?: first
+}
+
 internal suspend fun Site.openingShelf(
     home: CatalogPage,
     query: suspend (CatalogRequest) -> CatalogPage

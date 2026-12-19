@@ -50,7 +50,7 @@ internal object RepositoryInput {
     }
 
     private fun unwrap(value: String): String {
-        val raw = value.trim().trimStart('\uFEFF').trimStart()
+        val raw = SubscriptionManifest.payload(value.trim().trimStart('\uFEFF').trimStart())
         if (raw.startsWith("{") || raw.startsWith("[") || raw.startsWith("//") || raw.startsWith("/*")) return raw
         val payload = raw.substringAfterLast("**").substringAfter("base64,").removePrefix("base64://").filterNot(Char::isWhitespace)
         if (payload.length <= LIMIT * 4 / 3 + 4) {
@@ -64,10 +64,10 @@ internal object RepositoryInput {
         throw UserProblem("没有识别出仓库内容，请检查地址或授权")
     }
 
-    fun clean(value: String): String = normalizeJson(unwrap(value))
+    fun clean(value: String): String = normalizeJson(unwrap(value), multiline = true)
 
     // Remove comments and trailing commas only outside quoted strings. Bound depth before JSONObject recurses.
-    fun normalizeJson(source: String): String {
+    fun normalizeJson(source: String, multiline: Boolean = false): String {
         val out = StringBuilder(source.length)
         var cursor = 0
         var quote = '\u0000'
@@ -77,7 +77,12 @@ internal object RepositoryInput {
         while (cursor < source.length) {
             val c = source[cursor++]
             if (quote != '\u0000') {
-                out.append(c)
+                if (multiline && !escaped) when (c) {
+                    '\n' -> out.append("\\n")
+                    '\r' -> out.append("\\r")
+                    '\t' -> out.append("\\t")
+                    else -> out.append(c)
+                } else out.append(c)
                 if (escaped) escaped = false
                 else if (c == '\\') escaped = true
                 else if (c == quote) { quote = '\u0000'; last = out.lastIndex }
@@ -109,7 +114,7 @@ internal object RepositoryInput {
         return out.toString()
     }
 
-    private val collectionKeys = listOf("urls", "storeHouse", "storehouse", "warehouses", "仓库")
+    internal val collectionKeys = listOf("urls", "storeHouse", "storehouse", "warehouses", "仓库", "sources")
 
     fun document(value: String, origin: String): JSONObject {
         val raw = value.trimStart('\uFEFF',' ','\n','\r','\t')
@@ -121,23 +126,12 @@ internal object RepositoryInput {
                 .put("url",origin.takeIf(String::web).orEmpty()).put("inline",raw)))
         }
         val content = clean(RepositoryTransport.unpack(raw.trimEnd()) ?: raw)
-        if (content.trimStart().startsWith("[")) {
-            val rows = JSONArray(content)
-            val documents = rows.objects()
-            return JSONObject().apply {
-                put("sites", JSONArray(documents.filter { it.has("api") }))
-                put("urls",JSONArray((0 until rows.length()).mapNotNull { i ->
-                    rows.opt(i)?.takeIf { it is String || it is JSONObject && !it.has("api") }
-                }))
-            }
-        }
+        if (content.trimStart().startsWith("[")) return SubscriptionManifest.array(JSONArray(content),origin)
         val doc = JSONObject(content)
-        if (doc.has("sites") || doc.has("lives") || collectionKeys.any(doc::has)) return doc
         val nested = doc.optJSONObject("data")
-        if (nested != null && (nested.has("sites") || nested.has("lives") || collectionKeys.any(nested::has))) return nested
-        if (doc.has("api") && doc.has("type") && !doc.has("msg"))
-            return JSONObject().put("sites",JSONArray().put(doc))
-        return doc
+        val source = if (nested != null && !doc.has("sites") && !doc.has("lives") && collectionKeys.none(doc::has)
+            && doc.text("msg").isBlank() && doc.optInt("code",1) >= 0) nested else doc
+        return SubscriptionManifest.normalize(source,origin)
     }
 
     fun children(origin: String, doc: JSONObject): List<Pair<String,String>> {

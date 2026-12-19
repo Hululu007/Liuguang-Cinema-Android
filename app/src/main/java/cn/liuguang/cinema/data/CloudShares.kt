@@ -59,6 +59,44 @@ internal class CloudShare private constructor(val provider: Provider, val id: St
     }
 }
 
+/** The provider assigns a different file ID to a personal copy. Reopening a
+ * verified share must not submit another transfer. Keep only bounded, local
+ * encrypted receipts, never a session, playback URL, name or share token. */
+internal object DriveCopies {
+    private const val KEY = "drive.copies"
+    private const val LIMIT = 256
+
+    fun index(account: Account, share: CloudShare, file: RemoteFile): String? {
+        if (account.type != share.provider || account.type.server || account.id.isBlank() ||
+            file.directory || file.size <= 0 || !file.id.matches(cloudId)) return null
+        return listOf(account.type.name,account.id,share.id,file.id,file.size.toString(),file.name)
+            .joinToString("\u0000").sha256()
+    }
+
+    fun find(store: Vault, key: String?, file: RemoteFile): RemoteFile? {
+        if (key == null || store.flag("private")) return null
+        val id = store.json(KEY).optString(key)
+        if (id == "0" || !id.matches(cloudId)) return null
+        return file.copy(id=id)
+    }
+
+    fun remember(store: Vault, key: String?, id: String) {
+        if (key == null || id == "0" || !id.matches(cloudId)) return
+        synchronized(store) {
+            if (store.flag("private")) return
+            store.update(KEY) { rows ->
+                rows.remove(key)
+                while (rows.length() >= LIMIT) rows.remove(rows.keys().next())
+                rows.put(key,id)
+            }
+        }
+    }
+
+    fun forget(store: Vault, key: String, id: String) = synchronized(store) {
+        if (store.json(KEY).optString(key) == id) store.update(KEY) { it.remove(key) }
+    }
+}
+
 internal class SharedItem(val file: RemoteFile, val token: String = "", val path: String = "", val parent: String = "0")
 internal class SharedPage(val items: List<SharedItem>, val next: String)
 internal class ShareLanding(val root: SharedPage, val selection: SharedItem? = null)
@@ -238,8 +276,11 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
                 next = data.text("next_marker").takeUnless { it == marker }.orEmpty()
             }
             Provider.BAIDU -> {
-                val url = urlParams(baidu("share/list"),"uk" to owner,"shareid" to share,"dir" to (path ?: "/"),
-                    "order" to "name","desc" to 0,"num" to 200,"page" to page)
+                if (id.isNotBlank() && (path.isNullOrBlank() || !path.startsWith("/") || path == "/"))
+                    throw UserProblem("百度网盘未返回有效目录路径，请返回上一级刷新")
+                val target = if (id.isBlank()) "root" to 1 else "dir" to path
+                val url = urlParams(baidu("share/list"),"uk" to owner,"shareid" to share,target,
+                    "order" to "name","desc" to 0,"showempty" to 0,"num" to 200,"page" to page)
                 rows = json(url,referer + ("Cookie" to baiduCookie)).getJSONArray("list").objects()
                 next = if (page < 100 && rows.size == 200) (page+1).toString() else ""
             }

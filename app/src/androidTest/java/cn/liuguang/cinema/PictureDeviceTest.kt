@@ -33,7 +33,10 @@ class PictureDeviceTest {
     private val service get() = checkNotNull(PlaybackService.instance.value)
     private val player get() = service.player
     private val root get() = activity.window.decorView
-    private val directory get() = File(runner.targetContext.getExternalFilesDir(null),"picture")
+    private val directory get() = File(if (args.getString("appPrivate") == "1") runner.targetContext.filesDir
+        else runner.targetContext.getExternalFilesDir(null),args.getString("fixtureDir","picture").also {
+        require(it.matches(Regex("picture(-[a-f0-9]{32})?")))
+    })
     private val display get() = DisplayProfile.read(root.display)
     private val frames get() = service.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0
     private fun report(message:String) = runner.sendStatus(0,Bundle().apply { putString("stream","\nQA $message\n") })
@@ -50,29 +53,54 @@ class PictureDeviceTest {
 
     private fun runChart(block:suspend () -> Unit) {
         assumeTrue(args.getString("picture")=="1")
-        check(BuildConfig.DEBUG && runner.targetContext.packageName.endsWith(".debug") && Build.FINGERPRINT.contains("sdk"))
-        ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-            scenario.onActivity { activity=it }
-            runBlocking(Dispatchers.Main) {
-                wait("startup") { activity.model.ready }
-                val store=activity.model.store
-                check(activity.model.catalog.entries.value.isEmpty() && !store.flag("link.enabled"))
-                settings.set(store,"private" to true,"engine" to "exo","decoder" to args.getString("decoder","soft"),
-                    "color" to "auto","render" to "surface","routes" to "manual","speed" to "1.0","mix" to true,
-                    "tunnel" to false,"backgroundMode" to "pause","clarity" to false,"restoreColor" to false)
-                try { block() } finally {
-                    activity.model.run { playback = null; playingVisible=false; if (screen == Screen.Player) back() }
-                    PlaybackService.instance.value?.end()
-                }
+        val device = args.getString("physicalQa") == "1"
+        val context = runner.targetContext
+        check(BuildConfig.DEBUG && if (device) context.packageName == "cn.liuguang.cinema.inventoryqa.debug"
+            else context.packageName.endsWith(".debug") && Build.FINGERPRINT.contains("sdk"))
+        suspend fun exercise() {
+            wait("startup") { activity.model.ready }
+            val store=activity.model.store
+            check(!store.flag("link.enabled") && Account.read(store).isEmpty() && store.string("bili.session").isBlank())
+            if (!device) check(activity.model.catalog.entries.value.isEmpty())
+            settings.set(store,"private" to true,"engine" to "exo","decoder" to args.getString("decoder","soft"),
+                "color" to "auto","render" to "surface","routes" to "manual","speed" to "1.0","mix" to true,
+                "tunnel" to false,"backgroundMode" to "pause","clarity" to false,"restoreColor" to false)
+            try { block() } finally {
+                activity.model.run { playback = null; playingVisible=false; if (screen == Screen.Player) back() }
+                PlaybackService.instance.value?.end()
             }
+        }
+        if (device) {
+            check(args.getString("appPrivate")=="1")
+            val monitor = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
+            report("foreground-request")
+            context.startActivity(android.content.Intent(context,MainActivity::class.java)
+                .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK))
+            runBlocking(Dispatchers.Main) {
+                wait("guest") {
+                    val found = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
+                        .filterIsInstance<MainActivity>().firstOrNull { it.hasWindowFocus() && it.model.ready }
+                    if (found != null) activity = found
+                    found != null
+                }
+                report("foreground-ready")
+                exercise()
+            }
+        } else ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+            scenario.onActivity { activity=it }
+            runBlocking(Dispatchers.Main) { exercise() }
         }
     }
 
     private suspend fun start(name:String) {
         val file=File(directory,"$name.mp4")
-        check(file.isFile && file.length()>10_000)
+        check(file.isFile && file.length()>10_000) { "Missing fixture $name bytes=${file.length()}" }
         val play=Playback(singleFilm(name,file.toUri().toString()))
         activity.model.play(play)
+        if (args.getString("physicalQa") == "1") {
+            wait("service") { PlaybackService.instance.value?.current?.title == name }
+            player.volume = 0f
+        }
         wait("open $name") { PlaybackService.instance.value?.current?.title==name && player.currentPosition>=950 && frames>=2 }
         delay(320)
         val f=checkNotNull(service.inputFormat)
@@ -91,6 +119,103 @@ class PictureDeviceTest {
         return pixels
     }
 
+    /** PixelCopy on the same paused synthetic frame. Compare the slopes of
+     * already visible edges and check quiet regions separately. */
+    private fun compareEdges(before: IntArray, after: IntArray, samePipeline: Boolean) {
+        fun y(v: Int) = (((v ushr 16 and 255) * 54 + (v ushr 8 and 255) * 183 + (v and 255) * 19) shr 8)
+        val src = IntArray(before.size) { y(before[it]) }
+        val dst = IntArray(after.size) { y(after[it]) }
+        // A codec-backed surface and an EGL-backed surface may use different
+        // texel origins. Estimate one translation for the whole static chart,
+        // independently of edge strength. Never mask a geometry change.
+        fun error(x: Int, y: Int): Long {
+            var sum = 0L
+            for (row in 3 until 477 step 2) for (col in 3 until 717 step 2) {
+                val p = row*720+col
+                sum += abs(src[p]-dst[p+720*y+x])
+            }
+            return sum
+        }
+        val initial = error(0,0)
+        var offset = 0
+        var best = initial
+        var deltaX = 0
+        var deltaY = 0
+        for (y in -2..2) for (x in -2..2) {
+            val score = error(x,y)
+            if (score < best) {
+                deltaX = x
+                deltaY = y
+                offset = y*720+x
+                best = score
+            }
+        }
+        report("edges samePipeline=$samePipeline translation=$deltaX,$deltaY before=$initial aligned=$best")
+        assertTrue("Frame origin moved by more than a pixel",abs(deltaX)<=1 && abs(deltaY)<=1)
+        var unaligned = 0L
+        var edges = 0
+        var input = 0L
+        var output = 0L
+        var quiet = 0
+        var residual = 0L
+        var overshoot = 0
+        var sourcePower = 0L
+        var resultPower = 0L
+        var peaks = 0
+        var sourcePeaks = 0L
+        var resultPeaks = 0L
+        var localPeaks = 0L
+        for (row in 3 until 477) for (col in 3 until 717) {
+            val p = row*720+col
+            val x = abs(src[p+1]-src[p-1])
+            val y = abs(src[p+720]-src[p-720])
+            val step = if (x > y) 1 else 720
+            val gradient = maxOf(x,y)
+            val q = p+offset
+            val dx = abs(dst[q+1]-dst[q-1])
+            val dy = abs(dst[q+720]-dst[q-720])
+            sourcePower += x*x + y*y
+            resultPower += dx*dx + dy*dy
+            // Test the actual edge maximum as well as its shoulders. A
+            // steeper edge moves gradient energy from the shoulders to the peak.
+            if (gradient >= 24 && gradient >= abs(src[p] - src[p-2*step]) &&
+                gradient > abs(src[p] - src[p+2*step])) {
+                peaks++
+                sourcePeaks += gradient
+                val centre = abs(dst[q+step]-dst[q-step])
+                resultPeaks += centre
+                // The source peak is already the maximum of three gradients.
+                // Measure the same support in the EGL result, including on
+                // emulators with fractional decoder-surface sampling offsets.
+                localPeaks += maxOf(centre,abs(dst[q]-dst[q-2*step]),abs(dst[q]-dst[q+2*step]))
+            }
+            if (gradient in 24..156 && abs(src[p+2*step] - src[p-2*step]) >= gradient + 10) {
+                edges++
+                input += gradient
+                unaligned += abs(dst[p+step]-dst[p-step])
+                output += abs(dst[q+step]-dst[q-step])
+                if (dst[q] !in minOf(src[p-2*step],src[p+2*step])-6..maxOf(src[p-2*step],src[p+2*step])+6)
+                    overshoot++
+            } else if (gradient <= 1 && abs(src[p]-src[p+2]) + abs(src[p]-src[p-2]) +
+                abs(src[p]-src[p+1440]) + abs(src[p]-src[p-1440]) <= 2) {
+                quiet++
+                residual += abs(dst[q]-src[p])
+            }
+        }
+        check(edges > 500 && quiet > 10000)
+        report("edges samples=$edges raw=${unaligned*1.0/input} ratio=${output*1.0/input} overshoot=$overshoot quiet=$quiet meanDelta=${residual*1.0/quiet}")
+        report("edges power=${resultPower*1.0/sourcePower} peaks=$peaks peakRatio=${resultPeaks*1.0/sourcePeaks} local=${localPeaks*1.0/sourcePeaks}")
+        assertTrue("Peak contrast dropped",peaks > 500 && localPeaks > sourcePeaks)
+        if (samePipeline) {
+            assertEquals("Shader displaced image",0,offset)
+            assertTrue("Enhancement softened visible edges",output > input)
+            assertTrue("Centre of edges lost contrast",resultPeaks > sourcePeaks)
+        }
+        assertTrue("Edge energy dropped",resultPower > sourcePower)
+        assertTrue("Too many halos",overshoot*1000 < edges*3)
+        assertTrue("Flat region drift",residual <= quiet * 3L)
+    }
+
     @Test fun sdrEnhancement() = runChart {
         start("detail")
         assertEquals(PictureRoute.DIRECT,service.pictureRoute)
@@ -105,11 +230,28 @@ class PictureDeviceTest {
         assertTrue(abs(mark-player.currentPosition)<220L)
         assertSame(original, ChartProbe.output(root))
         val after=pixels()
+        compareEdges(before,after,samePipeline=false)
         val changed=before.indices.count { i -> abs((before[i] and 255)-(after[i] and 255))>4 }
         report("clarity ${service.pictureRoute} shader=${service.drewClarity} changedBlue=$changed paused=${!player.playWhenReady} mark=$mark")
         assertEquals(PictureRoute.CLARITY,service.pictureRoute)
         assertTrue(service.drewClarity)
         assertTrue("No detail pixels changed",changed>220)
+        // Isolate shader gain from the vendor's direct YUV-to-surface path.
+        // Same static chart, shader, precision, render target and decoder.
+        val zero = object : PictureEffect("shaders/clarity.frag") {
+            override fun configure(shader: androidx.media3.common.util.GlProgram, width: Int, height: Int) {
+                shader.setFloatsUniform("uPixel",floatArrayOf(1f/width,1f/height))
+                shader.setFloatUniform("uStrength",0f)
+            }
+        }
+        val engine = requireNotNull(service.exo)
+        engine.setVideoEffects(listOf(zero))
+        engine.seekTo(mark+125)
+        wait("same-pipeline reference") { zero.drewFrame && engine.playbackState==Player.STATE_READY }
+        delay(350)
+        assertSame(engine,service.exo)
+        assertSame(original,ChartProbe.output(root))
+        compareEdges(pixels(),after,samePipeline=true)
         assertFalse(player.playWhenReady)
         service.changeVideoOption(checkNotNull(service.current),"clarity","false")
         wait("disable enhancement") { !player.playWhenReady && player.playbackState==Player.STATE_READY && frames>0 }
@@ -153,6 +295,11 @@ class PictureDeviceTest {
         val sdr = DisplayProfile(false,false,false,false)
         val native = DisplayProfile(true,true,true,true)
         val on = PlaybackOptions(restoreColor=true,clarity=true)
+        val video = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).setFrameRate(24f)
+        for ((w,h) in listOf(1920 to 1080,1080 to 1920,1920 to 800,1280 to 720,2048 to 858,1920 to 1088,1440 to 2560)) {
+            val expected = if (maxOf(w,h) <= 1920 && minOf(w,h) <= 1080) PictureRoute.CLARITY else PictureRoute.DIRECT
+            assertEquals(expected,PicturePolicy.route(video.setWidth(w).setHeight(h).build(),sdr,on,34))
+        }
         val info = ColorInfo.Builder().setColorRange(C.COLOR_RANGE_LIMITED).setColorSpace(C.COLOR_SPACE_BT2020)
             .setColorTransfer(C.COLOR_TRANSFER_ST2084).build()
         val pq = Format.Builder().setWidth(3840).setHeight(2160).setFrameRate(60f)
@@ -240,6 +387,10 @@ class PictureDeviceTest {
     @Test fun uhdDirect() = runChart {
         settings.set(activity.model.store,"buffer" to 2,"clarity" to true,"restoreColor" to true)
         start("uhd60")
+        val original = player
+        service.changeVideoOption(checkNotNull(service.current),"clarity","false")
+        service.changeVideoOption(checkNotNull(service.current),"clarity","true")
+        assertSame(original,player)
         val begin=SystemClock.elapsedRealtime()
         val frameStart=frames
         val from=player.currentPosition

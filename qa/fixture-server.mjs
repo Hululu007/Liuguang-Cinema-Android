@@ -12,7 +12,7 @@ const mime = {".mp4":"video/mp4",".mp3":"audio/mpeg",".m3u8":"application/vnd.ap
 const sessions = new Map();
 const format = hfr
     ? /^\/(normal|burst|scarce)\/([a-z0-9]{1,24})\/(hfr\.m3u8|v(?:480|720|1080|1440)(?:\.m3u8|_\d{3}\.ts))$/
-    : /^\/(normal|drop|deny|hold|shape|offline|radio|window)\/([a-z0-9]{1,24})\/(cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
+    : /^\/(normal|drop|deny|broken|hold|shape|offline|radio|window|splice)\/([a-z0-9]{1,24})\/(stats|cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
 
 async function respond(req,res) {
     const parsed = new URL(req.url,"http://localhost/");
@@ -24,6 +24,31 @@ async function respond(req,res) {
         sessions.set(id,{ start: Date.now(), failures: 0 });
     }
     const session = sessions.get(id);
+    if (mode === "broken") {
+        res.writeHead(200,{"Content-Type":"video/mp4","Content-Length":"8192"});
+        return res.end(Buffer.alloc(8192,0x5a));
+    }
+    if (mode === "splice") {
+        if (file === "stats") {
+            res.writeHead(200,{"Content-Type":"application/json","Cache-Control":"no-store"});
+            return res.end(JSON.stringify({manifests:session.manifests??0, requested:session.requested??[]}));
+        }
+        if (file === "long.m3u8") {
+            session.manifests = (session.manifests??0)+1;
+            const lines=["#EXTM3U","#EXT-X-VERSION:3","#EXT-X-TARGETDURATION:4","#EXT-X-PLAYLIST-TYPE:VOD"];
+            for (let i=0;i<12;i++) {
+                if (i===0 || i===2) lines.push("#EXT-X-CUE-OUT:4");
+                lines.push("#EXTINF:4,","long_"+String(i).padStart(3,"0")+".ts");
+                if (i===0 || i===2) lines.push("#EXT-X-CUE-IN");
+            }
+            res.writeHead(200,{"Content-Type":mime[".m3u8"],"Cache-Control":"no-store"});
+            return res.end([...lines,"#EXT-X-ENDLIST",""].join("\n"));
+        }
+        const index=file.match(/^long_(\d{3})\.ts$/);
+        if (!index || Number(index[1])>=12) return res.writeHead(404).end();
+        const requested=session.requested??=[];
+        if (requested.length<64) requested.push(Number(index[1]));
+    } else if (file==="stats") return res.writeHead(404).end();
     const time = () => (Date.now()-session.start)/1000;
     const info = statSync(resolve(root,file));
     const range = req.headers.range?.match(/^bytes=(\d+)-(\d*)$/);

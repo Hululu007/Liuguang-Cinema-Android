@@ -40,6 +40,8 @@ import cn.liuguang.cinema.platform.SystemIntegration
 fun SystemAdapt(model: CinemaModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val tv=LocalLayout.current.tv
+    var restricted by remember { mutableStateOf(emptySet<String>()) }
     var refresh by remember { mutableIntStateOf(0) }
     val previewPct by FocusIslandNotifier.previewProgress.collectAsState()
     val previewing = previewPct >= 0
@@ -59,10 +61,11 @@ fun SystemAdapt(model: CinemaModel) {
         refresh++
         val key = pendingKey
         pendingKey = ""
+        if (key.isNotEmpty() && result.values.none { it }) restricted=restricted+key
         when {
             result.isNotEmpty() && result.values.all { it } -> model.alert("所选权限已授予")
             result.values.any { it } -> model.alert("仅使用你已允许的权限")
-            key.isNotEmpty() -> model.alert("未授权，仍可使用其他功能。需要时可在设置中开启。")
+            key.isNotEmpty() -> model.alert("系统未授予权限。仍可使用其他功能，或查看应用设置。")
         }
     }
     val folderLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
@@ -70,13 +73,15 @@ fun SystemAdapt(model: CinemaModel) {
             if (LocalFiles.remember(context.contentResolver, uri)) {
                 model.store.put("download.exportDir", uri.toString())
                 refresh++
-                model.alert("已授权本地下载与缓存目录")
+                model.alert("已授权下载导出目录")
             } else model.alert("目录授权未生效，请重试")
         }
     }
 
     val profile = remember(refresh, context) { SystemIntegration.profile(context) }
-    val permissions = remember(refresh, context) { SystemIntegration.permissions(context) }
+    val permissions = remember(refresh, context,tv) {
+        SystemIntegration.permissions(context).filterNot { tv && it.key==SystemIntegration.PERM_OVERLAY }
+    }
     val focus = remember(refresh, context) { SystemIntegration.focusAllowed(context) }
     val promoted = remember(refresh, context) { SystemIntegration.promotedAllowed(context) }
     val xiaomi = remember(refresh, context) { SystemIntegration.isXiaomi(context) }
@@ -91,18 +96,20 @@ fun SystemAdapt(model: CinemaModel) {
                         fontWeight = FontWeight.SemiBold, color = palette.onSurface)
                     Text("包含可选权限与不适用的系统能力，不以全部开启为目标。媒体、通知与目录仍按需申请。",
                         style = typography.bodySmall, color = palette.onSurfaceVariant)
+                    if (tv) Text("部分电视没有权限管理或文件选择器。应用内小窗、私有缓存与在线点播可直接使用，仓库也可用手机扫码推送。",
+                        style=typography.bodySmall,color=palette.onSurfaceVariant)
                     Buttons {
-                        Action("一键申请媒体与通知权限", Icons.Outlined.PermMedia, primary = true) {
+                        if (!tv) Action("一键申请媒体与通知权限", Icons.Outlined.PermMedia, primary = true) {
                             guide.explain(PermissionUse.MediaAlerts) {
                                 val list = ArrayList<String>()
                                 list.addAll(SystemIntegration.allMediaPermissions())
                                 if (Build.VERSION.SDK_INT >= 33) list.add(Manifest.permission.POST_NOTIFICATIONS)
                                 pendingKey = SystemIntegration.PERM_MEDIA_VISUAL
                                 runCatching { runtimeLauncher.launch(list.distinct().toTypedArray()) }
-                                    .onFailure { model.alert("请在系统设置中检查应用权限") }
+                                    .onFailure { pendingKey=""; model.alert("系统限制了批量申请，可按需逐项设置") }
                             }
                         }
-                        Action("授权缓存文件夹", Icons.Outlined.CreateNewFolder) {
+                        Action("选择下载导出目录", Icons.Outlined.CreateNewFolder) {
                             guide.explain(PermissionUse.DownloadFolder) {
                                 runCatching { folderLauncher.launch(null) }
                                     .onFailure { model.alert("设备没有提供目录选择器") }
@@ -115,7 +122,9 @@ fun SystemAdapt(model: CinemaModel) {
                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         Text(item.label, style = typography.titleSmall, fontWeight = FontWeight.Medium, color = palette.onSurface)
+                        val unsupported=remember(item.key,context,refresh) { SystemIntegration.unsupported(context,item.key) }
                         val permissionLabel = when {
+                            unsupported!=null -> "未检测到硬件"
                             item.key == SystemIntegration.PERM_FOCUS && !xiaomi -> "不适用"
                             item.key == SystemIntegration.PERM_PROMOTED && profile.sdk < 36 -> "不适用"
                             item.key == SystemIntegration.PERM_FOCUS && focus == null -> "未确认"
@@ -125,10 +134,10 @@ fun SystemAdapt(model: CinemaModel) {
                         }
                         Text(permissionLabel, style = typography.labelMedium,
                             color = if (item.granted) palette.secondary else palette.onSurfaceVariant)
-                        Text(item.detail, style = typography.bodySmall, color = palette.onSurfaceVariant)
-                        val runtimePerms = SystemIntegration.runtimePermissionsFor(item.key)
-                        Action(
-                            if (item.granted || permissionLabel in listOf("不适用", "未确认")) "查看设置"
+                        Text(unsupported ?: item.detail, style = typography.bodySmall, color = palette.onSurfaceVariant)
+                        val runtimePerms = if (item.key in restricted) emptyArray() else SystemIntegration.runtimePermissionsFor(item.key)
+                        if (unsupported==null && permissionLabel!="不适用") Action(
+                            if (item.granted || item.key in restricted || permissionLabel=="未确认") "查看设置"
                             else if (runtimePerms.isNotEmpty()) "立即授权" else "去开启",
                             if (!item.granted && runtimePerms.isNotEmpty()) Icons.Outlined.CheckCircle else Icons.AutoMirrored.Outlined.OpenInNew
                         ) {
@@ -141,7 +150,11 @@ fun SystemAdapt(model: CinemaModel) {
                                     request -> {
                                         pendingKey = item.key
                                         runCatching { runtimeLauncher.launch(runtimePerms) }
-                                            .onFailure { pendingKey = ""; model.alert("请在系统设置中检查对应权限") }
+                                            .onFailure {
+                                                pendingKey=""
+                                                restricted=restricted+item.key
+                                                model.alert("系统未开放权限申请，可查看应用设置或继续使用其他功能")
+                                            }
                                     }
                                     !SystemIntegration.openPermission(context,item.key) ->
                                         model.alert("当前系统没有可用的设置页面，请手动打开系统设置")
@@ -284,9 +297,9 @@ fun SystemAdapt(model: CinemaModel) {
             Section("系统设置直达")
             Panel {
                 Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("适配小米澎湃OS 与原生 Android 设置项，所有私有入口均带标准设置兜底。",
+                    Text("部分设备只提供应用列表或系统设置首页。打开页面后，请选择流光影院。",
                         style = typography.bodySmall, color = palette.onSurfaceVariant)
-                    Action("自启动管理", Icons.Outlined.Autorenew) {
+                    if (xiaomi) Action("自启动管理", Icons.Outlined.Autorenew) {
                         guide.explain(PermissionUse.Autostart, settings = true) {
                             if (!SystemIntegration.openAutoStart(context)) model.alert("无法打开自启动设置")
                         }
@@ -313,7 +326,7 @@ fun SystemAdapt(model: CinemaModel) {
                             if (!SystemIntegration.openNotificationSettings(context)) model.alert("无法打开通知设置")
                         }
                     }
-                    Action("悬浮窗权限", Icons.Outlined.PictureInPictureAlt) {
+                    if (!tv) Action("悬浮窗权限", Icons.Outlined.PictureInPictureAlt) {
                         guide.explain(PermissionUse.Overlay, settings = true) {
                             if (!SystemIntegration.openOverlaySettings(context)) model.alert("无法打开悬浮窗设置")
                         }
@@ -323,7 +336,7 @@ fun SystemAdapt(model: CinemaModel) {
                             if (!SystemIntegration.openInstallSettings(context)) model.alert("无法打开安装来源设置")
                         }
                     }
-                    Action("应用详情（兜底入口）", Icons.Outlined.Apps) {
+                    Action("应用详情", Icons.Outlined.Apps) {
                         guide.explain(PermissionUse.App, settings = true) {
                             if (!SystemIntegration.openPermission(context, "")) model.alert("无法打开应用详情")
                         }

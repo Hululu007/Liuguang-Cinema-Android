@@ -173,12 +173,13 @@ class Step3AlignmentTest {
     }
 
     @Test fun searchConcurrencyIsDiscoverableAndRejectsOutOfRangeEdits() {
-        assertEquals(32, SearchConcurrencyUi.MAX)
+        assertEquals(36, SearchConcurrencyUi.MAX)
         for (term in listOf("", "搜索", "并发", "搜索并发", "并发搜索", "线程", "线程数", "聚合", "换源", "跨站")) assertTrue(SearchConcurrencyUi.matches(term))
         assertFalse(SearchConcurrencyUi.matches("字幕"))
         assertEquals(1, SearchConcurrencyUi.validValue("1"))
         assertEquals(32, SearchConcurrencyUi.validValue("32"))
-        for (raw in listOf("", "0", "33", "36", "-1", "abc")) assertNull(SearchConcurrencyUi.validValue(raw))
+        assertEquals(36, SearchConcurrencyUi.validValue("36"))
+        for (raw in listOf("", "0", "37", "99", "-1", "abc")) assertNull(SearchConcurrencyUi.validValue(raw))
     }
 
     @Test fun qualityMenuSortsOnlyKnownVideoAndKeepsRecognizableBackupLines() {
@@ -308,14 +309,15 @@ class Step3AlignmentTest {
     @Test fun settingsHelpersRecommendationMetadataAndResetPolicy() {
         assertEquals(8, SearchSettings.parse(null))
         assertEquals(1, SearchSettings.parse("0"))
-        assertEquals(32, SearchSettings.parse("99"))
+        assertEquals(36, SearchSettings.parse("99"))
         assertEquals(8, SearchSettings.parse("bad"))
         assertEquals(12, SearchSettings.parse("12"))
         assertTrue(autoCheckAllowed(true, false, true))
         assertFalse(autoCheckAllowed(true, true, true))
         assertFalse(autoCheckAllowed(true, false, false))
         assertFalse(autoCheckAllowed(false, false, true))
-        assertEquals(8, SUBTITLE_TARGETS.size)
+        assertEquals(9, SUBTITLE_TARGETS.map { it.second }.distinct().size)
+        assertTrue(SUBTITLE_TARGETS.any { it.second == "Traditional Chinese" })
         assertTrue(SUBTITLE_TARGETS.any { it.second == "Russian" })
         assertTrue(SUBTITLE_TARGETS.any { it.second == "German" })
         assertTrue(LocalMaintenance.preserved("accounts"))

@@ -121,6 +121,8 @@ class ShareBrowserTest {
                 "/share/list" -> {
                     assertEquals("200",url.queryParameter("uk"))
                     assertEquals("300",url.queryParameter("shareid"))
+                    assertEquals("1",url.queryParameter("root"))
+                    assertNull(url.queryParameter("dir"))
                     assertEquals("local=fixture; BDCLND=share",headers["Cookie"])
                     response(raw,"""{"errno":0,"list":[{"fs_id":55,"server_filename":"测试.mp4"}]}""")
                 }

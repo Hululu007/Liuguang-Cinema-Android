@@ -50,11 +50,8 @@ internal data class SyncRow(val scope: Int, val id: String, val at: Long,
         .put("position",position).put("duration",duration).put("value",value)
     fun valid(scopes: Int, now: Long): Boolean {
         if (scope and scopes == 0 || at !in 1..(now + 60_000)) return false
-        if (scope == PREFERENCES) return id in Vault.preferences && when (id) {
-            "scale" -> scale.matches(value) && value.toDouble() in .90..1.25
-            "theme" -> value in setOf("system","classicLight","classicDark","summerLight","summerNight")
-            else -> value == "true" || value == "false"
-        }
+        if (scope == PREFERENCES) return site.isEmpty() && title.isEmpty() && line.isEmpty() &&
+            episode.isEmpty() && position==0L && duration==0L && LinkedChoices.valid(id,value)
         if (title.isBlank() || !title.safe(160)) return false
         if (scope == REPOS) return publicRepository(id)
         return scope in setOf(HISTORY,FAVORITES) && site.isKey() && portableId(id) &&
@@ -66,7 +63,6 @@ internal data class SyncRow(val scope: Int, val id: String, val at: Long,
         internal fun portableId(id: String) = id.length in 1..512 && id !in setOf(".","..") &&
             id.all { it.isLetterOrDigit() || it in "_-.~:=+" } &&
             listOf("token=","password=","apikey=").none { id.contains(it,true) }
-        private val scale = Regex("""[01](?:\.\d{1,4})?""")
         fun read(row: JSONObject) = SyncRow(row.optInt("scope"),row.text("id"),row.optLong("at"),row.text("site"),
             row.text("title"),row.text("line"),row.text("episode"),row.optLong("position"),row.optLong("duration"),row.text("value"))
         fun publicRepository(url: String): Boolean {

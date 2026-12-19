@@ -137,13 +137,15 @@ import cn.liuguang.cinema.data.*
 
 @Composable internal fun SearchChoices(model:CinemaModel,group:SearchGroup,close:()->Unit) {
     val tv=LocalLayout.current.tv
+    val labels=rememberSourceLabels(model,group.choices)
     CinemaSheet(group.film.name,close) {
         val first = remember { FocusRequester() }
         if (tv) TvInitialFocus(first)
         LazyColumn(Modifier.fillMaxWidth().weight(1f,false).testTag("search-choices"),contentPadding=PaddingValues(5.dp)) {
             itemsIndexed(group.choices,key={_,it->it.identity}) { index,choice ->
                 Box(if(index==0) Modifier.focusRequester(first) else Modifier) {
-                    Entry(model.catalog.find(choice.site)?.name.orEmpty(),choice.subtitle,Icons.Outlined.Movie) {
+                    val label=labels.getValue(choice.identity)
+                    Entry(label.name,label.description,Icons.Outlined.Movie) {
                         close()
                         model.open(choice)
                     }

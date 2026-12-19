@@ -72,6 +72,7 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
             newSites = newSites || added > 0
             val candidateSites = catalog.sites().map { it.hash }.toSet()
             val repos = catalog.entries.value
+            if (scopes and PREFERENCES != 0) store.warmPreferences()
             val result = synchronized(store) {
                 verify(scopes)
                 merge(scopes, remote, seen, candidateSites, repos, added, missing.size - added,
@@ -100,7 +101,6 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
         var excluded = 0
         var pending = skipped
         var applied = added
-        var prefs = false
         var remember = false
         fun mark(row: SyncRow) {
             if (seen.optLong(row.identity) >= row.at) return
@@ -118,22 +118,13 @@ internal class DeviceSync(private val store: Vault, private val catalog: Catalog
             send(SyncRow(REPOS,it.origin,1,title = it.name))
         }
         if (mask and PREFERENCES != 0) {
-            for (name in Vault.preferences) {
-                val saved = store.string(name)
-                val local = if (name == "scale" && saved.isNotEmpty())
-                    saved.toFloatOrNull()?.let { "%.4f".format(Locale.ROOT,it).trimEnd('0').trimEnd('.') }.orEmpty() else saved
-                val at = if (local.isEmpty()) 0L else store.string("link.at.$name").toLongOrNull() ?: 1L
-                val row = SyncRow(PREFERENCES,name,at,value = local)
-                val other = remote[row.key]
-                if (other != null && (other.at > at || other.at == at && other.value != local)) {
-                    store.stage(name,other.value)
-                    store.stage("link.at.$name",other.at.toString())
-                    applied++
-                    prefs = true
-                } else send(row)
+            val incoming=remote.values.asSequence().filter { it.scope==PREFERENCES }
+                .associate { it.id to ChoiceRecord(it.value,it.at) }
+            applied+=store.mergePreferences(incoming)
+            if (sendRows) for ((id,record) in store.preferenceSnapshot()) {
+                send(SyncRow(PREFERENCES,id,record.at,value=record.value))
             }
         }
-        if (prefs) store.syncedPreferences.value++
         for ((kind, name) in listOf(HISTORY to "history", FAVORITES to "favorites")) {
             if (mask and kind == 0) continue
             val bookmarks = store.array(name).objects().associateBy { it.text("identity") }.toMutableMap()

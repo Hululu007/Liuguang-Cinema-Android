@@ -1,5 +1,6 @@
 package cn.liuguang.cinema.data
 
+import cn.liuguang.cinema.catalog.DirectoryPlaceholder
 import org.json.JSONArray
 import org.json.JSONObject
 import org.xml.sax.Attributes
@@ -66,7 +67,17 @@ object CatalogCodec {
                 timeout)
         }
         val source = if (origin.web()) origin else "local:" + sites.map { it.digest("file") }.sorted().joinToString("").sha256()
-        val liveRows = doc.optJSONArray("lives") ?: doc.optJSONObject("lives")?.let { JSONArray().put(it) } ?: JSONArray()
+        val liveRows = JSONArray()
+        fun collectLives(value: Any?, depth: Int) {
+            if (depth > 8) throw UserProblem("直播清单嵌套过深")
+            if (value is JSONArray) {
+                for (i in 0 until value.length()) {
+                    if (liveRows.length() >= 512) break
+                    collectLives(value.opt(i),depth+1)
+                }
+            } else if (value is JSONObject || value is String && value.isNotBlank()) liveRows.put(value)
+        }
+        collectLives(doc.opt("lives"),0)
         val lives = (0 until minOf(512, liveRows.length())).mapNotNull { i ->
             val row = liveRows.optJSONObject(i) ?: (liveRows.opt(i) as? String)?.let { JSONObject().put("url",it) } ?: return@mapNotNull null
             val channels = row.objects("channels")
@@ -152,7 +163,7 @@ object CatalogCodec {
         }
         return text
     }
-    private fun verifyStatus(row:JSONObject) {
+    internal fun verifyStatus(row:JSONObject) {
         val code=row.text("code").toIntOrNull()
         if(row.text("success").equals("false",true) || row.text("status").lowercase() in setOf("failed","error","denied") ||
             code!=null && (code<0 || code in 400..599) || row.text("code").lowercase() in setOf("error","fail","denied"))
@@ -229,9 +240,16 @@ object CatalogCodec {
             val name = it.text("type_name").ifEmpty { it.text("name") }.plain()
             if (id.isBlank() || name.isBlank()) null else Category(id, name)
         }.distinctBy { it.id }
-        val rowObjects = rows?.objects().orEmpty()
-        val detailFallback = if (fallbackId.isNotBlank() && rowObjects.size == 1) fallbackId else ""
-        val outer = if (fallbackId.isNotBlank() && rowObjects.size == 1)
+        val rawRows = rows?.objects().orEmpty()
+        var notice: cn.liuguang.cinema.catalog.DirectoryFault? = null
+        val rowObjects = rawRows.filter { row ->
+            val state = DirectoryPlaceholder.rowStatus(row,rawRows.size == 1)
+            if (state != null) notice = state
+            state == null
+        }
+        if (rowObjects.isEmpty() && categories.isEmpty()) notice?.let { throw UserProblem(it.text) }
+        val detailFallback = if (fallbackId.isNotBlank() && rawRows.size == 1) fallbackId else ""
+        val outer = if (fallbackId.isNotBlank() && rawRows.size == 1)
             envelopes.asReversed().firstNotNullOfOrNull { it.optJSONArray("vod_play_list") } else null
         val items=rowObjects.mapNotNull { film(it,hash,base,outer,detailFallback) ?: if (keepTitles) shelfTitle(it,hash) else null }
             .distinctBy { if (it.isCatalogFolder) "folder\u0000"+it.id else if (it.isCatalogAction) "action\u0000"+it.id else it.id }
@@ -331,6 +349,11 @@ object CatalogCodec {
             row.text("vod_director").plain(), row.text("vod_content").ifBlank { row.text("vod_blurb") }.plain(),
             lines, row.text("vod_lyrics"), row.text("web"), if (hash == "local") row.text("sidecar") else "",
             publicOnly = row.optBoolean("publicOnly"), vodTag = kind, catalogAction = command,
+            localSubtitles = if (hash!="local") emptyMap() else row.optJSONObject("localSubtitles")?.let { tracks ->
+                tracks.keys().asSequence().take(12).filter { label ->
+                    label.length in 1..512 && tracks.text(label).startsWith("content://")
+                }.associateWith { label -> tracks.text(label) }
+            }.orEmpty(),
             genre = row.text("type_name").ifBlank { row.text("vod_class").substringBefore(",") }.plain().trim().take(30))
     }
 

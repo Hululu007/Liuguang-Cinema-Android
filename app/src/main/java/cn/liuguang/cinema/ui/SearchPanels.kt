@@ -138,7 +138,8 @@ import cn.liuguang.cinema.data.*
                     Column(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(3.dp)) {
                         Text(row.name,style=typography.titleSmall,maxLines=2,overflow=TextOverflow.Ellipsis)
                         val time = if (row.elapsedMs>0) "  ·  ${row.elapsedMs} ms" else ""
-                        Text("第 ${row.page} 页  ·  $text$time",style=typography.bodySmall,
+                        val match=if (row.alternate.isEmpty()) "" else "  ·  扩展词「${row.alternate}」"
+                        Text("第 ${row.page} 页  ·  $text$time$match",style=typography.bodySmall,
                             color=if(row.failed) palette.error else palette.onSurfaceVariant)
                     }
                     if (row.phase==SearchPhase.Verify) TextButton({

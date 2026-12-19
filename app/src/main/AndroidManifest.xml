@@ -29,6 +29,14 @@
     <uses-feature android:name="android.software.leanback" android:required="false" />
     <!-- Cloud sign-in clients and exported viewers for individual media items only. -->
     <queries>
+        <intent>
+            <action android:name="android.intent.action.OPEN_DOCUMENT" />
+            <data android:mimeType="*/*" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.GET_CONTENT" />
+            <data android:mimeType="*/*" />
+        </intent>
         <package android:name="com.alicloud.databox" />
         <package android:name="com.baidu.netdisk" />
         <package android:name="com.baidu.netdisk.samsung" />
@@ -52,6 +60,10 @@
         android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/cinema_launcher" android:banner="@drawable/tv_banner"
         android:supportsRtl="true">
+        <provider android:name=".platform.CoverShareProvider" android:authorities="${applicationId}.covers"
+            android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/cover_files" />
+        </provider>
         <provider android:name=".data.UpdateProvider" android:authorities="${applicationId}.updates"
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/update_files" />

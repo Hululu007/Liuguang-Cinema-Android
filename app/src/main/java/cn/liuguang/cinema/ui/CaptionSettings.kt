@@ -19,7 +19,7 @@ import org.json.JSONObject
 
 internal val SUBTITLE_TARGETS = listOf(
     "中文" to "Chinese", "英语" to "English", "日语" to "Japanese", "韩语" to "Korean",
-    "法语" to "French", "德语" to "German", "西班牙语" to "Spanish", "俄语" to "Russian")
+    "法语" to "French", "德语" to "German", "西班牙语" to "Spanish", "俄语" to "Russian","繁体中文" to "Traditional Chinese")
 
 @Composable fun CaptionSettings(model: CinemaModel, screen: Screen) {
     if (screen == Screen.Ai) { Intelligence(model); return }
@@ -27,7 +27,7 @@ internal val SUBTITLE_TARGETS = listOf(
         if ("comments" in groups) {
             section("visible") {
                 Section("弹幕")
-                Panel { SavedToggle(model, "danmaku", "默认显示弹幕", "播放中也可用 D 键切换", true) }
+                Panel { SavedToggle(model, "danmaku", "显示弹幕", "开启后按集自动加载与匹配，播放中可按 D 键切换", true) }
             }
             section("style") { DanmakuControls(model) }
         }
@@ -37,16 +37,8 @@ internal val SUBTITLE_TARGETS = listOf(
         }
         if ("subtitles" in groups) section("captions") {
             Section("字幕")
-            val revision by model.store.revision.collectAsState()
-            val size = remember(revision) { TextSizes.subtitle(model.store.string("subSize")) }
-            Panel {
-                Box(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=8.dp)) {
-                    SettingRail("外部字幕字号",size,TextSizes.subtitles,1f,"subtitle-size",
-                        display={ railNumber(it)+" sp" },preview={ CaptionSample(it) }) {
-                        model.store.put("subSize",it)
-                    }
-                }
-            }
+            Panel { SavedToggle(model,"subtitleAuto","自动加载随片字幕","优先使用本集已保存的智能字幕，也可读取片源或同目录字幕",true) }
+            Panel { Box(Modifier.padding(horizontal=10.dp,vertical=8.dp)) { SubtitleStyleControls(model) } }
             Panel { Entry("智能字幕", "实时转写、生成字幕、翻译与导出", Icons.Outlined.Translate) { model.go(Screen.Ai) } }
         }
     }
@@ -163,7 +155,37 @@ internal val SUBTITLE_TARGETS = listOf(
     var status by remember { mutableStateOf("") }
     var busy by remember { mutableStateOf<Job?>(null) }
     var result by remember { mutableStateOf("") }
-    val current = model.playback
+    val activity=androidx.activity.compose.LocalActivity.current as? MainActivity
+    val service by PlaybackService.instance.collectAsState()
+    val current=service?.current?.takeUnless { it.live || it.audio }
+    val currentTrack=model.activeCaptions?.takeIf { it.key==current?.captionKey }
+    val currentMedia=current?.takeIf { it.film.site=="local" }?.episode?.url?.takeIf { it.startsWith("content://") }
+    var forPlayback by remember { mutableStateOf<String?>(null) }
+    var pendingTrack by remember { mutableStateOf<LoadedCaptions?>(null) }
+    var pendingKey by remember { mutableStateOf<String?>(null) }
+    var translateAfter by remember { mutableStateOf(false) }
+    var combine by remember { mutableStateOf(false) }
+    fun resetInput() {
+        confirm=""
+        input=null
+        pendingKey=null
+        pendingTrack=null
+        translateAfter=false
+    }
+    fun prompt(title:String,uri:Uri?=null,track:LoadedCaptions?=null,alsoTranslate:Boolean=false) {
+        input=uri
+        pendingTrack=track
+        pendingKey=current?.captionKey
+        translateAfter=alsoTranslate
+        confirm=title
+    }
+    fun pick(launch:()->Unit) {
+        activity?.returningFromFiles=true
+        runCatching(launch).onFailure {
+            activity?.returningFromFiles=false
+            model.alert("设备没有可用的文件选择器")
+        }
+    }
     fun run(block: suspend () -> Unit) {
         if (busy != null) return
         busy = scope.launch {
@@ -173,13 +195,17 @@ internal val SUBTITLE_TARGETS = listOf(
         }
     }
     val selectMedia = rememberLauncherForActivityResult(ReadDocument()) { uri ->
-        if (uri != null) { input = uri; confirm = "提取音轨并生成字幕" }
+        activity?.returningFromFiles=false
+        if (uri!=null) prompt(if (combine) "生成并翻译字幕" else "提取音轨并生成字幕",uri,alsoTranslate=combine)
+        combine=false
     }
     val selectText = rememberLauncherForActivityResult(ReadDocument()) { uri ->
-        if (uri != null) { input = uri; confirm = "翻译所选字幕" }
+        activity?.returningFromFiles=false
+        if (uri!=null) prompt("翻译所选字幕",uri)
     }
     val save = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/x-subrip")) { uri ->
-        if (uri != null) run {
+        activity?.returningFromFiles=false
+        if (uri?.scheme=="content") run {
             withContext(Dispatchers.IO) {
                 val output = context.contentResolver.openOutputStream(uri, "wt") ?: throw UserProblem("无法保存到所选目录")
                 output.use { it.write(result.toByteArray()) }
@@ -226,8 +252,29 @@ internal val SUBTITLE_TARGETS = listOf(
             Text("本地媒体只提取 AAC 或 MP3 音轨。在线视频可在播放器的「字幕与弹幕」中按集开启实时字幕。", style = typography.bodySmall)
             if (!saved) Hint("先在「服务」保存密钥，再提交转写或翻译。")
             Buttons {
-                Action("转写音视频", Icons.Outlined.Audiotrack, true, saved && busy == null) { runCatching { selectMedia.launch(arrayOf("audio/*","video/*")) }.onFailure { model.alert("找不到文件选择器") } }
-                Action("翻译字幕", Icons.Outlined.Translate, enabled = saved && busy == null) { runCatching { selectText.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
+                Action("转写音视频",Icons.Outlined.Audiotrack,true,saved && busy==null) {
+                    combine=false
+                    pick { selectMedia.launch(arrayOf("audio/*","video/*")) }
+                }
+                Action("生成并翻译",enabled=saved && busy==null) {
+                    combine=true
+                    pick { selectMedia.launch(arrayOf("audio/*","video/*")) }
+                }
+                Action("翻译字幕",Icons.Outlined.Translate,enabled=saved && busy==null) {
+                    pick { selectText.launch(arrayOf("*/*")) }
+                }
+            }
+            if (currentMedia!=null || currentTrack!=null) {
+                Text(current?.title.orEmpty(),maxLines=2,style=typography.titleMedium)
+                Buttons {
+                    if (currentMedia!=null) {
+                        Action("转写当前文件",enabled=saved && busy==null) { prompt("转写当前文件",Uri.parse(currentMedia)) }
+                        Action("转写并翻译当前文件",enabled=saved && busy==null) {
+                            prompt("转写并翻译当前文件",Uri.parse(currentMedia),alsoTranslate=true)
+                        }
+                    }
+                    if (currentTrack!=null) Action("翻译当前字幕",enabled=saved && busy==null) { prompt("翻译当前字幕",track=currentTrack) }
+                }
             }
         }
         if (busy != null || status.isNotEmpty() || result.isNotEmpty()) section("progress") {
@@ -239,8 +286,15 @@ internal val SUBTITLE_TARGETS = listOf(
             if (result.isNotEmpty()) {
                 Text(result.take(240), maxLines = 8, style = typography.bodySmall)
                 Buttons {
-                    Action("保存 SRT", Icons.Outlined.SaveAlt, true, busy == null) { save.launch("流光字幕.srt") }
-                    if (current != null) Action("用于当前影片", enabled = busy == null) {
+                    Action("保存 SRT", Icons.Outlined.SaveAlt, true, busy == null) {
+                        activity?.returningFromFiles=true
+                        runCatching { save.launch("流光字幕.srt") }.onFailure {
+                            activity?.returningFromFiles=false
+                            model.alert(if (current!=null) "设备不支持另存文件，可选择「用于当前影片」" else "设备没有可用的文件保存器")
+                        }
+                    }
+                    if (current!=null && forPlayback==current.captionKey) Action("用于当前影片", enabled = busy == null) {
+                        if (service?.current?.captionKey!=forPlayback) return@Action
                         store.put("subtitle." + current.historyKey, result)
                         model.back()
                     }
@@ -253,22 +307,41 @@ internal val SUBTITLE_TARGETS = listOf(
             }
         }
     }
-    if (confirm.isNotBlank()) Confirm("$confirm？", if (confirm.startsWith("翻译")) "字幕文字将发给百炼，可能产生翻译费用。" else
-        "所选文件的音轨会上传到百炼临时存储并计费。确认你有权处理这份内容。", "确认提交", { confirm = ""; input = null }) {
-        val translate = confirm.startsWith("翻译")
-        val selected = input
-        confirm = ""; input = null
-        if (selected != null) run {
-            status = "正在准备"
-            result = ""
-            val config = SpeechConfig.from(store)
-            val subtitles = if (translate) {
-                val raw = MediaExtras.readText(context, selected)
-                val cues = withContext(Dispatchers.Default) { TimedText.captions(raw) }
-                SubtitleCloud.translateCues(cues, config) { status = it }
-            } else SubtitleCloud.transcribe(context, selected, config) { status = it }
-            result = withContext(Dispatchers.Default) { SubtitleCloud.srt(subtitles) }
-            status = "已生成 ${subtitles.size} 条字幕，请保存后再离开"
+    if (confirm.isNotBlank()) {
+        val translate=confirm.startsWith("翻译")
+        val notice=when {
+            translate -> "字幕文字将发给百炼，可能产生翻译费用。"
+            translateAfter -> "将音轨上传至百炼临时存储，再提交识别文本翻译。转写和翻译均可能计费。"
+            else -> "文件的音轨会上传到百炼临时存储，转写可能计费。"
+        }
+        Confirm("$confirm？",notice+"请确认你有权处理这些内容。","确认提交",::resetInput) {
+            val selected=input
+            val captions=pendingTrack
+            val owner=pendingKey
+            val timing=model.subtitleTiming
+            val includeTranslation=translateAfter
+            resetInput()
+            if (owner!=current?.captionKey || captions!=null && captions!==currentTrack) {
+                status="播放内容或字幕已更换，请重新选择"
+            } else if (selected?.scheme=="content" || captions!=null) run {
+                status="正在准备"
+                result=""
+                forPlayback=owner
+                val config=SpeechConfig.from(store)
+                val source=when {
+                    captions!=null -> withContext(Dispatchers.Default) { timing.corrected(captions.cues) }
+                    translate -> {
+                        val raw=MediaExtras.readText(context,requireNotNull(selected))
+                        withContext(Dispatchers.Default) { CaptionFiles.parse(raw) }
+                    }
+                    else -> SubtitleCloud.transcribe(context,requireNotNull(selected),config) { status=it }
+                }
+                currentCoroutineContext().ensureActive()
+                val subtitles=if (translate || includeTranslation) SubtitleCloud.translateCues(source,config) { status=it } else source
+                if (subtitles.isEmpty()) throw UserProblem("未识别到有效字幕")
+                result=withContext(Dispatchers.Default) { SubtitleCloud.srt(subtitles) }
+                status="已生成 ${subtitles.size} 条字幕，请保存后再离开"
+            } else status="无法读取所选文件，请重新选择"
         }
     }
 }

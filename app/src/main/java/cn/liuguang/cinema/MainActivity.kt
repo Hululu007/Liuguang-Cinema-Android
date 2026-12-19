@@ -72,11 +72,12 @@ class MainActivity : ComponentActivity() {
                 val settings by model.store.revision.collectAsState()
                 val awake = remember(settings) { model.store.flag("awake", true) }
                 val theatre = display.tv && display.rail && display.width > display.height
-                LaunchedEffect(light,player,darkHeader) {
-                    WindowCompat.getInsetsController(window,window.decorView).isAppearanceLightStatusBars =
-                        light && !player && !darkHeader
-                }
-                LaunchedEffect(player,split,theatre,multiWindow,inPip,light,awake) {
+                // A dialog, the search keyboard or the system player can return a
+                // transient bar appearance. Reapply it when our window takes focus.
+                val focused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
+                val inline = !player && model.playingVisible && model.playback?.audio==false &&
+                    remember(settings) { model.store.flag("player.inline",true) }
+                LaunchedEffect(player,inline,split,theatre,multiWindow,inPip,light,awake,darkHeader,focused) {
                     val bars = WindowCompat.getInsetsController(window, window.decorView)
                     bars.isAppearanceLightNavigationBars = light && (!player || split == true)
                     bars.systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -85,7 +86,10 @@ class MainActivity : ComponentActivity() {
                         theatre || player && split == false -> bars.hide(WindowInsetsCompat.Type.systemBars())
                         !player || split == true -> bars.show(WindowInsetsCompat.Type.systemBars())
                     }
-                    if (player && awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                    // Set the final contrast after a show/hide, including a direct
+                    // return from the fullscreen player into the light search page.
+                    bars.isAppearanceLightStatusBars = light && !player && !darkHeader
+                    if ((player || inline) && awake) window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                     else window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                 }
                 CompositionLocalProvider(LocalHeaderSurface provides header) {
@@ -149,11 +153,11 @@ class MainActivity : ComponentActivity() {
                 } } ?: ""
             }
             "site_link" -> model.go(Screen.Link)
-            "resume_playback" -> PlaybackService.instance.value?.current?.let { model.play(it) }
+            "resume_playback" -> PlaybackService.instance.value?.current?.let { model.returnToPlayer() }
             "share_playback" -> {
                 val item = PlaybackService.instance.value?.current
                 if (item == null) model.alert("当前没有可分享的播放内容")
-                else if (!CinemaShare.sharePlayback(this, item)) model.alert("无法打开系统分享")
+                else model.sharePlayback(item)
             }
             "widget_continue" -> model.whenReady { model.continueWatching() }
             "widget_open" -> when (request.getStringExtra("widget_target").orEmpty()) {
@@ -166,7 +170,7 @@ class MainActivity : ComponentActivity() {
             }
         }
     }
-    private val pipSupported by lazy { packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) }
+    private val pipSupported by lazy { runCatching { packageManager.hasSystemFeature(android.content.pm.PackageManager.FEATURE_PICTURE_IN_PICTURE) }.getOrDefault(false) }
     private var videoView: View? = null
     private var lastPipRect: android.graphics.Rect? = null
     private var lastPipAuto = false
@@ -182,7 +186,7 @@ class MainActivity : ComponentActivity() {
 
     fun unbindVideo(view: View?) { if (videoView === view) bindVideo(null) }
     private fun allowAutoPip() = model.screen == Screen.Player && model.store.string("backgroundMode","pip") == "pip" &&
-        !returningFromFiles && !multiWindow && PlaybackService.instance.value?.player?.isPlaying == true && model.playback?.audio == false
+        model.outgoingShare == null && model.biliPrompt == null && !returningFromFiles && !multiWindow && PlaybackService.instance.value?.player?.isPlaying == true && model.playback?.audio == false
 
     private fun pipParameters(force: Boolean): PictureInPictureParams? {
         if (!pipSupported || inPip || isFinishing) return null
@@ -206,13 +210,18 @@ class MainActivity : ComponentActivity() {
     }
     fun refreshPip() {
         if (Build.VERSION.SDK_INT >= 31 && !isDestroyed)
-            pipParameters(false)?.let { runCatching { setPictureInPictureParams(it) } }
+            runCatching { pipParameters(false)?.let { setPictureInPictureParams(it) } }
     }
-    fun pip() {
-        if (!pipSupported) { model.alert("设备没有提供画中画"); return }
-        val params = pipParameters(true) ?: return
-        if (!runCatching { enterPictureInPictureMode(params) }.getOrDefault(false))
-            model.alert("请在系统设置中允许画中画")
+    fun pip(userInitiated: Boolean = true) {
+        if (inPip || isFinishing) return
+        val entered=runCatching {
+            val params = pipParameters(true) ?: return@runCatching false
+            enterPictureInPictureMode(params)
+        }.getOrDefault(false)
+        if (!entered && userInitiated) {
+            if (model.minimizeVideo()) model.alert("系统画中画不可用，已切到应用内小窗")
+            else model.alert("此设备未提供或未允许系统画中画，可在播放设置开启应用内小窗")
+        }
     }
     override fun onMultiWindowModeChanged(isInMultiWindowMode: Boolean, newConfig: Configuration) {
         super.onMultiWindowModeChanged(isInMultiWindowMode, newConfig)
@@ -221,7 +230,7 @@ class MainActivity : ComponentActivity() {
     }
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < 31 && !inPip && allowAutoPip()) pip()
+        if (Build.VERSION.SDK_INT < 31 && !inPip && allowAutoPip()) pip(userInitiated=false)
     }
     override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)

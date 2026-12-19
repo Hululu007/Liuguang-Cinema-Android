@@ -41,7 +41,8 @@ object RepositoryRefresh {
                 val response = RepositoryTransport.fetch(target,publicOnly = previous.publicOrigin,timeoutSeconds = if (targets.size == 2) 12 else 20)
                 val doc = RepositoryInput.document(RepositoryTransport.content(response),response.url)
                 val fresh = CatalogCodec.repository(previous.origin,previous.name,doc,previous.fromPeer,response.url)
-                if (fresh.sites.isEmpty() && fresh.lives.isEmpty()) throw UserProblem("没有有效站点，已保留上次的仓库")
+                if (!fresh.hasContent || (previous.sites.isNotEmpty() || previous.lives.isNotEmpty()) &&
+                    fresh.sites.isEmpty() && fresh.lives.isEmpty()) throw UserProblem("没有有效站点，已保留上次的仓库")
                 return fresh.copy(backup = previous.backup,automatic = previous.automatic,
                     usingBackup = index > 0,nested = previous.nested)
             } catch (e: CancellationException) { throw e }

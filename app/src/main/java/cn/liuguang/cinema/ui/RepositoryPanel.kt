@@ -41,6 +41,7 @@ import java.time.format.DateTimeFormatter
         val target = active?.takeIf(model.catalog::authorized) ?: repo.sites.firstOrNull { it.builtIn }
             ?: repo.sites.firstOrNull(model.catalog::authorized) ?: active ?: repo.sites.firstOrNull()
         if (target != null) model.chooseSite(target)
+        else if (repo.uzModules.isNotEmpty() && repo.lives.isEmpty()) toggle()
         else repo.lives.firstOrNull()?.let { model.store.put("live.source",it.key); model.go(Screen.Live) }
     }
     Panel {
@@ -58,6 +59,7 @@ import java.time.format.DateTimeFormatter
                     Text(repo.name,style = typography.titleMedium,maxLines = 2,overflow = TextOverflow.Ellipsis)
                     Text(when {
                         active != null -> "当前 · ${active.name}"
+                        repo.uzModules.isNotEmpty() -> "${repo.sites.size} 点播 · ${repo.lives.size} 直播 · ${repo.uzModules.size} 个 UZ 扩展"
                         else -> "${repo.sites.size} 个站点 · ${repo.lives.size} 个直播源"
                     },style = typography.labelMedium,color = if (active != null) tint else palette.onSurfaceVariant,
                         maxLines = 1,overflow = TextOverflow.Ellipsis)
@@ -73,8 +75,8 @@ import java.time.format.DateTimeFormatter
             verticalAlignment = Alignment.CenterVertically) {
             Text(status,Modifier.weight(1f),style = typography.labelSmall,
                 color = if (failed) palette.error else palette.onSurfaceVariant,maxLines = 2,overflow = TextOverflow.Ellipsis)
-            if (repo.sites.isNotEmpty()) TextButton(toggle) {
-                Text(if (expanded) "收起" else "站点 ${repo.sites.size}",color = palette.secondary)
+            if (repo.sites.isNotEmpty() || repo.uzModules.isNotEmpty()) TextButton(toggle) {
+                Text(if (expanded) "收起" else if (repo.uzModules.isNotEmpty()) "查看清单" else "站点 ${repo.sites.size}",color = palette.secondary)
                 Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,null,Modifier.size(19.dp),tint = palette.secondary)
             } else TextButton({ enter() }) { Text("看直播",color = palette.secondary) }
         }

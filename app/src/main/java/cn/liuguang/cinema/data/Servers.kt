@@ -162,7 +162,10 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
             Account(type,row.text("name"),row.text("url"),row.text("login"),secret,owner,row.text("id"),
                 if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0))
         })
-        fun save(store: Vault, accounts: List<Account>) = store.put("accounts", JSONArray(accounts.map { it.json() }))
+        fun save(store: Vault, accounts: List<Account>) = synchronized(store) {
+            SiteAccounts.signedOut(store,accounts)
+            store.put("accounts", JSONArray(accounts.map { it.json() }))
+        }
     }
 }
 data class RemoteFile(val id: String, val name: String, val directory: Boolean = false, val size: Long = 0,
@@ -317,6 +320,10 @@ object Servers {
         Provider.UC -> mapOf("Cookie" to a.secret, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to UC_PC_UA)
         Provider.BAIDU -> mapOf("Cookie" to a.secret, "Referer" to a.type.web, "User-Agent" to BROWSER_UA)
     }
+    internal fun mappedHeaders(account: Account): Map<String,String> {
+        require(account.type.browser)
+        return headers(account)
+    }
     internal fun mergeCookies(existing: String, setCookies: List<String>): String {
         if (setCookies.isEmpty()) return existing
         val map = linkedMapOf<String, String>()
@@ -464,7 +471,7 @@ object Servers {
                     "_page" to page,"_size" to 100,"_sort" to "file_type:asc,file_name:asc")
                 val data = json(url,auth).requireCloud().getJSONObject("data")
                 val entries = data.getJSONArray("list").objects().map {
-                    RemoteFile(it.text("fid"),it.text("file_name"),it.optBoolean("dir"),it.optLong("size"))
+                    RemoteFile(it.text("fid"),it.text("file_name"),it.optBoolean("dir") || it.optInt("dir") == 1,it.optLong("size"))
                 }
                 val total = data.optJSONObject("metadata")?.optInt("_total") ?: 0
                 Folder(entries, if (total > page * 100 || total == 0 && entries.size == 100) (page + 1).toString() else "")
@@ -495,10 +502,33 @@ object Servers {
             .firstOrNull()?.text("url").orEmpty()
     }
 
+    // Only a read-only request for an existing file's stream may be retried.
+    // A timeout is not a denial, and a refusal, bad TLS or cancellation must
+    // not be retried as a transport failure. Never wrap share/save in this.
+    internal suspend fun <T> readPlayAddress(request: suspend (Long) -> T): T {
+        currentCoroutineContext().ensureActive()
+        return try { request(7) } catch (failure: java.io.IOException) {
+            if (failure is javax.net.ssl.SSLException || failure is java.net.ProtocolException) throw failure
+            currentCoroutineContext().ensureActive()
+            request(6)
+        }
+    }
+
+    internal fun allowDriveCookie(type: Provider, stream: String): Boolean {
+        val url = runCatching { stream.toHttpUrl() }.getOrNull() ?: return false
+        if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+        return when (type) {
+            Provider.QUARK,Provider.UC -> url.host.domain(type.realm)
+            Provider.BAIDU -> url.host.domain("baidu.com") || url.host.domain("baidupcs.com")
+            else -> false
+        }
+    }
+
     private suspend fun ucTranscodeFallback(a: Account, item: RemoteFile, credentials: Map<String, String>): String {
         val reply = optional {
-            json(uc(a, "v2/play"), credentials,
-                JSONObject().put("fid", item.id).put("resolutions", "normal,low,high,super,2k,4k").put("supports", "fmp4,m3u8"))
+            val query = JSONObject().put("fid",item.id).put("resolutions","normal,low,high,super,2k,4k").put("supports","fmp4,m3u8")
+            JSONObject(Net.read(uc(a,"v2/play"),credentials,publicOnly=true,follow=false,method="POST",
+                body=query.body(),timeoutSeconds=6,singleAttempt=true).text()).requireCloud()
         } ?: return ""
         val videos = reply.optJSONObject("data")?.objects("video_list").orEmpty()
         return videos.mapNotNull { it.optJSONObject("video_info")?.text("url")?.takeIf(String::web) }.firstOrNull().orEmpty()
@@ -525,9 +555,15 @@ object Servers {
             Provider.BAIDU -> json(urlParams(baiduRoot+"filemetas", "fsids" to "[${item.id}]","dlink" to 1, "web" to 1,"app_id" to 250528,
                 "channel" to "chunlei"),credentials).requireCloud().objects("list").firstOrNull()?.text("dlink").orEmpty()
             Provider.UC,Provider.QUARK -> {
-                val raw = optional {
-                    readRaw(uc(a,"download"), credentials, JSONObject().put("fids",JSONArray().put(item.id)))
-                }
+                var failure: Exception? = null
+                val raw = try {
+                    val body = JSONObject().put("fids",JSONArray().put(item.id)).body()
+                    readPlayAddress { seconds ->
+                        Net.read(uc(a,"download"),credentials,publicOnly=true,follow=false,method="POST",body=body,
+                            timeoutSeconds=seconds,singleAttempt=true)
+                    }
+                } catch (cancel: CancellationException) { throw cancel }
+                catch (error: Exception) { failure=error; null }
                 val direct = if (raw != null) {
                     val setCookies = raw.headers.values("Set-Cookie")
                     if (setCookies.isNotEmpty()) effectiveCookie = mergeCookies(a.secret, setCookies)
@@ -536,7 +572,12 @@ object Servers {
                         (doc.objects("data").firstOrNull() ?: doc.optJSONObject("data"))?.text("download_url").orEmpty()
                     } else ""
                 } else ""
-                if (direct.web()) direct else ucTranscodeFallback(a, item, credentials)
+                if (direct.web()) direct else {
+                    currentCoroutineContext().ensureActive()
+                    val alternate = ucTranscodeFallback(a,item,credentials + ("Cookie" to effectiveCookie))
+                    if (!alternate.web()) failure?.let { throw it }
+                    alternate
+                }
             }
         }
         if (!url.web()) throw UserProblem("服务未提供有权播放的媒体地址")
@@ -549,9 +590,10 @@ object Servers {
             Provider.UC -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to UC_PC_UA)
             Provider.BAIDU -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "User-Agent" to BAIDU_DLINK_UA)
         }
+        val mediaHeaders = if (a.type.browser && !allowDriveCookie(a.type,stream)) playHeaders - "Cookie" else playHeaders
         val film = singleFilm(item.name,stream,a.source,id = item.id).copy(remark = if (item.audio) "音乐" else a.name)
         val mark = store.resume(film)
-        return Playback(film, start = if (mark.finished) 0L else mark.position, headers = playHeaders, audio = item.audio)
+        return Playback(film, start = if (mark.finished) 0L else mark.position, headers = mediaHeaders, audio = item.audio)
     }
 
     private fun allowedDav(root: String, url: String): Boolean = runCatching {

@@ -1,6 +1,8 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -10,7 +12,6 @@ import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.*
 import java.util.Locale
-import kotlin.math.roundToLong
 
 @Composable internal fun ScheduleControls(state: Overlay,item: Playback) {
     val plan = state.engine.viewing
@@ -57,42 +58,142 @@ import kotlin.math.roundToLong
 
 private fun seconds(value: Long) = "%.2f".format(Locale.ROOT,value / 1000.0).trimEnd('0').trimEnd('.')
 
-@Composable internal fun TimingControls(state: Overlay, item: Playback) {
-    val plan = state.engine.viewing
-    val timing = plan.timing
-    val model = state.model
-    fun dismiss() { if (state.drawer != null) state.close() else state.touch() }
-    var intro by remember(item.film.identity) { mutableStateOf(seconds(timing.intro)) }
-    var tail by remember(item.film.identity) { mutableStateOf(seconds(if (timing.from > 0) timing.from else timing.tail)) }
-    var percent by remember(item.film.identity) { mutableStateOf(if (timing.percentage > 0.0) timing.percentage.toString() else "95") }
-    var mode by remember(item.film.identity) { mutableIntStateOf(when { timing.percentage > 0 -> 2; timing.from > 0 -> 1; else -> 0 }) }
-    fun save(value: EpisodeTiming) {
-        plan.apply(model.store,item,value)
-        model.alert(if(value.own) "已应用到本片各集" else "已恢复全局设置")
-        dismiss()
+internal val EpisodeTiming.summary: String get() {
+    if (!enabled) return "自动跳过已关闭"
+    val start=if (introOn && intro>0) "片头至 " + formatTime(intro) else ""
+    val end=when {
+        !outroOn -> ""
+        percentage>0 -> "片尾 $percentage%"
+        from>0 -> "片尾从 " + formatTime(from)
+        tail>0 -> "片尾 " + formatTime(tail)
+        else -> ""
     }
-    fun ms(value: String) = value.toDoubleOrNull()?.takeIf { it.isFinite() && it in 0.0..86400.0 }?.let { (it*1000).roundToLong() }
-    val a = ms(intro)
-    val b = if (mode < 2) ms(tail) else 0L
-    val p = if (mode == 2) percent.toDoubleOrNull()?.takeIf { it > 0 && it < 100 } else 0.0
-    val desired = EpisodeTiming(a ?: 0L,if (mode == 0) b ?: 0 else 0,if (mode == 1) b ?: 0 else 0,p ?: 0.0,true)
-    val valid = a != null && b != null && p != null && (state.duration <= 0 ||
-        (a == desired.start(state.duration) && (b == 0L && mode != 2 || desired.credits(state.duration) > 0)))
-    Column(Modifier.fillMaxWidth(),verticalArrangement = Arrangement.spacedBy(11.dp)) {
-        Text(item.film.name,style = typography.titleMedium)
-        Text("这部作品的各集共用设置。输入 0 关闭对应跳过。",style = typography.bodySmall,color = palette.onSurfaceVariant)
-        Section("片头结束",action = "取当前时间") { intro = seconds(state.pos) }
-        Field("秒",intro,decimal = true,limit = 8) { intro = it }
-        Section("片尾开始",action = "取当前时间") { tail = seconds(state.pos); mode = 1 }
-        Tags(listOf("距结束","指定时间","百分比"),mode) {
-            if (mode != it && (mode == 1 || it == 1)) tail = "0"
-            mode = it
+    return listOf(start,end).filter(String::isNotEmpty).joinToString(" · ").ifEmpty { "尚未设置跳过时间" }
+}
+
+@Composable internal fun TimingControls(state: Overlay, item: Playback) {
+    val plan=state.engine.viewing
+    val model=state.model
+    val timing=plan.timing
+    fun save(value: EpisodeTiming) {
+        if (state.engine.current !== item) return
+        plan.apply(model.store,item,value)
+        model.alert(if (value.own) "已应用到本片各集" else "已恢复全局设置")
+        if (state.drawer != null) state.dismissDrawer() else state.touch()
+    }
+    key(item.film.identity) {
+        Text(item.film.name,style=typography.titleMedium)
+        val service=state.engine
+        if (service.hlsEditable) {
+            val timeline=service.hlsTimeline
+            val caption=when {
+                !service.options.cleanHls -> "按原始清单播放"
+                timeline!=null && timeline.breaks>0 -> timeline.notice
+                !timeline?.suggestions.isNullOrEmpty() -> "有未确认的重复片段，播到时可手动跳过"
+                else -> "仅处理已标记或已核实的点播插播"
+            }
+            Toggle("M3U8 净化",caption,service.options.cleanHls) { enabled ->
+                service.toggleHls(item,enabled)
+            }
+            timeline?.suggestions?.firstOrNull { state.pos in it }?.let { span ->
+                Action("跳过本次重复片段 · 至 " + formatTime(span.endMs),Icons.Outlined.SkipNext,true) {
+                    if (service.skipRepeat(item,span)) state.dismissDrawer()
+                    else model.alert("当前已不在该片段内")
+                }
+            }
         }
-        if (mode == 2) Field("播放到百分之几",percent,decimal = true,limit = 5) { percent = it }
-        else Field(if (mode == 1) "从第几秒开始" else "剩余秒数",tail,decimal = true,limit = 8) { tail = it }
-        if (!valid) Text("请检查时间范围，片尾要晚于片头并且在总时长以内。",color = palette.error)
-        if (!model.store.flag("next",true)) Text("未开启自动连播，片尾不会自动切集。",style = typography.bodySmall)
-        Action("保存本片设置",Icons.Outlined.Check,true,valid,Modifier.fillMaxWidth()) { save(desired) }
-        if (timing.own) Action("跟随全局",Icons.Outlined.Restore) { save(EpisodeTiming()) }
+        TimingEditor(timing,state.duration, { state.pos },::save)
+        if (timing.own) Action("跟随全局",Icons.Outlined.Restore) {
+            save(EpisodeTiming(enabled=timing.enabled))
+        }
+    }
+}
+
+@Composable internal fun GlobalTiming(model: cn.liuguang.cinema.CinemaModel) {
+    var open by remember { mutableStateOf(false) }
+    val revision by model.store.revision.collectAsState()
+    val current=remember(revision) { EpisodeTiming.global(model.store) }
+    Panel {
+        Entry("跳过片头和片尾",current.summary,Icons.Outlined.Timelapse) { open=true }
+    }
+    if (open) CinemaSheet("全局片头片尾",{ open=false }) {
+        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+            verticalArrangement=Arrangement.spacedBy(10.dp)) {
+            TimingEditor(current,0,null) {
+                it.saveGlobal(model.store)
+                open=false
+                model.alert("已保存全局片头片尾设置")
+            }
+        }
+    }
+}
+
+@Composable private fun TimingEditor(timing: EpisodeTiming, duration: Long, now: (() -> Long)?,
+                                     save: (EpisodeTiming) -> Unit) {
+    val specific=now!=null
+    var master by remember { mutableStateOf(timing.enabled) }
+    var introOn by remember { mutableStateOf(timing.introOn) }
+    var outroOn by remember { mutableStateOf(timing.outroOn) }
+    var keepStart by remember { mutableStateOf(timing.keepOpening) }
+    var keepEnd by remember { mutableStateOf(timing.keepEnding) }
+    var intro by remember { mutableStateOf(seconds(timing.intro)) }
+    var before by remember { mutableStateOf(seconds(timing.opening)) }
+    var last by remember { mutableStateOf(seconds(timing.ending)) }
+    var tail by remember { mutableStateOf(seconds(timing.tail)) }
+    var from by remember { mutableStateOf(seconds(timing.from)) }
+    var percent by remember { mutableStateOf(timing.percentage.takeIf { it>0 }?.toString() ?: "95") }
+    var mode by remember { mutableIntStateOf(when { timing.percentage>0 -> 2; timing.from>0 -> 1; else -> 0 }) }
+    val a=EpisodeTiming.parseTime(intro)
+    val b=if (mode==2) 0L else EpisodeTiming.parseTime(if(mode==1) from else tail)
+    val p=if (mode==2) percent.trim().removeSuffix("%").toDoubleOrNull()?.takeIf { it>0 && it<100 } else 0.0
+    val first=EpisodeTiming.parseTime(before)
+    val bonus=EpisodeTiming.parseTime(last)
+    val desired=EpisodeTiming(a ?: timing.intro,if(mode==0) b ?: timing.tail else 0L,
+        if (mode==1) b ?: timing.from else 0L,p ?: timing.percentage,specific,introOn,outroOn,
+        first ?: timing.opening,bonus ?: timing.ending,keepStart,keepEnd,master)
+    val problem=when {
+        !master -> ""
+        introOn && (a==null || a in 1..1000 || duration>0 && a>0 && desired.start(duration)==0L) ->
+            "片头结束时间须超过 1 秒，并早于正片结束。填 0 可停用。"
+        introOn && keepStart && (first==null || first>=desired.intro) -> "保留剧情的时长应短于整个片头。"
+        outroOn && (b==null || p==null) -> "请检查片尾时间，百分比应在 0 和 100 之间。"
+        outroOn && mode==1 && introOn && desired.from>0 && desired.from<=desired.intro -> "片尾要晚于片头。"
+        outroOn && keepEnd && (bonus==null || mode==0 && bonus>=desired.tail) -> "保留彩蛋的时长应短于整个片尾。"
+        outroOn && duration>0 && (mode==2 || desired.from>0 || desired.tail>0) && desired.credits(duration)==0L ->
+            "请检查片尾起点，需晚于片头并为彩蛋留出时间。"
+        else -> ""
+    }
+    Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(10.dp)) {
+        Toggle("自动跳过片头片尾","总开关影响所有作品，关闭后保留时长。",master) { master=it }
+        if (master) {
+            Text((if (specific) "本作品各集共用。" else "仅应用到跟随全局的作品。") +
+                "时间可填秒数或分秒，例如 90 或 01:30。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+            Toggle("跳过片头",checked=introOn) { introOn=it }
+            if (introOn) {
+                if (now!=null) Section("片头结束",action="用当前时间") { intro=seconds(now()) }
+                Field("片头结束时间",intro,limit=14) { intro=it }
+                Toggle("保留片头前的剧情",checked=keepStart) { keepStart=it }
+                if (keepStart) Field("开头先播放多长时间",before,limit=14) { before=it }
+            }
+            HorizontalDivider(color=palette.outlineVariant)
+            Toggle("跳过片尾",checked=outroOn) { outroOn=it }
+            if (outroOn) {
+                if (now!=null) Section("片尾开始",action="用当前时间") { mode=1; from=seconds(now()) }
+                Tags(listOf("距结束","指定时间","百分比"),mode) { mode=it }
+                when (mode) {
+                    1 -> Field("片尾开始时间",from,limit=14) { from=it }
+                    2 -> Field("播放到百分之几",percent,decimal=true,limit=5) { percent=it }
+                    else -> Field("距结束还有多长时间",tail,limit=14) { tail=it }
+                }
+                Toggle("保留片尾彩蛋",checked=keepEnd) { keepEnd=it }
+                if (keepEnd) Field("保留最后多长时间",last,limit=14) { last=it }
+                if (duration>0 && desired.credits(duration)>0) Text("本集 " + formatTime(desired.credits(duration)) +
+                    (desired.bonusStart(duration)?.let { " 跳至 " + formatTime(it) } ?: " 跳过片尾"),
+                    style=typography.bodySmall,color=palette.primary)
+            }
+        }
+        if (problem.isNotEmpty()) Text(problem,color=palette.error,style=typography.bodySmall)
+        Action(if(specific) "保存本片设置" else "保存全局设置",Icons.Outlined.Check,true,problem.isEmpty(),
+            Modifier.fillMaxWidth()) { save(desired) }
     }
 }

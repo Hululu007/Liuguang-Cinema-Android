@@ -85,6 +85,9 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
     private var allocator: Allocator? = null
     private var held = false
     private var bufferedBytes = 0
+    @Volatile var guard: LinkGuard? = null
+    private val reserve = RebufferReserve(plan)
+    private var incident: LinkGuard? = null
     @Volatile var target = plan.bytes
         private set
 
@@ -101,6 +104,7 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
 
     override fun onPrepared(playerId: PlayerId) {
         base.onPrepared(playerId)
+        reserve.reset()
         allocator = base.getAllocator(playerId)
         video = null
         radio = false
@@ -129,7 +133,7 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
             format.width >= 3200 || format.height >= 1800 -> 60_000_000
             else -> 0
         }
-        target = plan.targetBytes(rate,parameters.playbackSpeed,parameters.rebuffering)
+        target = plan.targetBytes(rate,parameters.playbackSpeed,parameters.rebuffering || guard?.active == true)
     }
 
     override fun shouldContinueLoading(parameters: LoadControl.Parameters): Boolean {
@@ -152,6 +156,17 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
         val ready = base.shouldStartPlayback(parameters)
         if (radio && bufferedBytes < target && !held)
             return ready && parameters.bufferedDurationUs >= plan.radioReserveUs(parameters.playbackSpeed,parameters.rebuffering)
+        val link = guard
+        if (link == null || !link.active || link !== incident) {
+            reserve.reset()
+            incident = link
+        }
+        if (link?.active == true && !radio && !held && bufferedBytes < target) {
+            val need = reserve.required(android.os.SystemClock.elapsedRealtime(),
+                parameters.rebuffering,parameters.playbackSpeed)
+            if (parameters.bufferedDurationUs < need) return false
+        }
+        if (ready || held || bufferedBytes >= target) reserve.started()
         if (ready || plan.ceiling == plan.bytes) return ready
         // If the soft limit has stopped loading, waiting for a duration larger than the
         // bytes can hold would deadlock startup. A rebuffer may have raised that limit.

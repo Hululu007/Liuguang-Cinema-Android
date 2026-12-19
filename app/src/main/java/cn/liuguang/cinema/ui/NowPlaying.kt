@@ -87,7 +87,7 @@ import cn.liuguang.cinema.data.*
     val site = model.catalog.find(film.site)?.name
     var about by remember(item.film.identity) { mutableStateOf(false) }
     var saving by remember(item.film.identity) { mutableStateOf(false) }
-    val canDownload = canSave && !item.film.site.startsWith("server:") &&
+    val canDownload = canSave && item.cloudSource.isEmpty() && !item.film.site.startsWith("server:") &&
         (item.episode.url.web() || EpisodeAddress.needsLookup(model.catalog.find(film.site),item.episode.url))
     val time by produceState(System.currentTimeMillis(),item.broadcast) {
         if (item.broadcast != null) while (true) { value = System.currentTimeMillis(); kotlinx.coroutines.delay(30000) }
@@ -122,7 +122,9 @@ import cn.liuguang.cinema.data.*
     val list = key(film.identity) { rememberLazyListState() }
     LazyColumn(modifier,state = list,contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
-            val episode = item.episode.name.takeUnless { it == film.name }
+            val episode = item.episode.name.takeUnless { it == film.name }?.let { name ->
+                remember(name) { if (cloudFileParts(name) == null) name else episodeDisplayName(name).substringBefore('\n') }
+            }
             val parts = listOfNotNull(item.broadcast?.at(item.stationIndex,time)?.title,
                 if (compact) episode else site, if (compact) site else episode,
                 service.options.engine.uppercase().takeUnless { compact },
@@ -176,7 +178,9 @@ import cn.liuguang.cinema.data.*
                 if (state.canSwitch(item)) WatchTool(Icons.Outlined.SwapHoriz,"换源") { state.drawer = Drawer.Sources }
                 if (!item.live) WatchTool(Icons.Outlined.Speed,if (state.speed == 1f) "倍速" else "${state.speed}×",state.speed != 1f) { state.drawer = Drawer.Speed }
                 WatchTool(Icons.Outlined.HighQuality,"画质") { state.drawer = Drawer.Tracks }
-                WatchTool(Icons.Outlined.ClosedCaption,"字幕",state.showText && state.subtitle.isNotEmpty()) { state.captions() }
+                WatchTool(Icons.Outlined.ClosedCaption,"字幕",state.showText && (state.subtitle!=null ||
+                    state.engine.captions.active.collectAsState().value ||
+                    state.engine.quality.isTypeSelected(androidx.media3.common.C.TRACK_TYPE_TEXT))) { state.captions() }
                 WatchTool(Icons.Outlined.Forum,"弹幕",state.showComments && state.comments.isNotEmpty()) { state.captions(comments = true) }
                 if (!item.live) WatchTool(Icons.Outlined.Bedtime,"定时",note.remaining > 0 || note.minutesLeft > 0) { state.drawer = Drawer.Schedule }
                 else WatchTool(Icons.Outlined.AspectRatio,"比例") {

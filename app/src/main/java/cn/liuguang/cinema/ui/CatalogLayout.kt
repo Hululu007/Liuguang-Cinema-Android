@@ -51,7 +51,8 @@ internal enum class CatalogLayout(val title: String,val icon: ImageVector) {
 
 @Composable internal fun FilmSummary(model: CinemaModel, film: Film, modifier: Modifier = Modifier,
                                     site: String = "", more: (@Composable () -> Unit)? = null) {
-    val progress = model.store.resume(film)
+    val revision by model.store.libraryRevision.collectAsState()
+    val progress = remember(revision,film.identity) { model.store.resume(film) }
     val compact = LocalLayout.current.small
     val short = LocalLayout.current.width < 310.dp
     Row(modifier.fillMaxWidth().heightIn(min = if(compact) 90.dp else 118.dp),verticalAlignment = Alignment.CenterVertically,
@@ -70,15 +71,27 @@ internal enum class CatalogLayout(val title: String,val icon: ImageVector) {
                 ScoreLabel(film.score,false)
                 if (film.subtitle.isNotEmpty()) Text(film.subtitle,style = typography.bodySmall,color = palette.onSurfaceVariant,maxLines = 1,overflow = TextOverflow.Ellipsis)
             }
+            val continuing = progress.position > 0 && !progress.finished && model.store.flag("resume",true)
+            if (continuing) {
+                // Keep time visible even for long cloud filenames. The source owns
+                // the next line so a site name never straddles the time label.
+                val episode = progress.episode.takeUnless { it == film.name }.orEmpty()
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (episode.isBlank()) "上次看到" else "上次看到 $episode",
+                        Modifier.weight(1f,fill=false),style=typography.bodySmall,color=palette.onSurfaceVariant,
+                        maxLines=1,overflow=TextOverflow.Ellipsis)
+                    Text(" · " + formatTime(progress.position),style=typography.bodySmall,
+                        color=palette.onSurfaceVariant,maxLines=1)
+                }
+            }
             val note = when {
-                progress.position > 0 && !progress.finished && model.store.flag("resume",true) ->
-                    "上次看到 " + listOf(progress.episode.takeUnless { it == film.name }.orEmpty(),formatTime(progress.position)).filter(String::isNotBlank).joinToString(" · ")
                 site.isNotEmpty() -> site
+                continuing -> ""
                 film.actor.isNotBlank() -> film.actor
                 else -> film.description
             }
             if (note.isNotBlank()) Text(note,style = typography.bodySmall,color = palette.onSurfaceVariant,
-                maxLines = if(compact) 1 else 2,overflow = TextOverflow.Ellipsis)
+                maxLines = if(compact || continuing) 1 else 2,overflow = TextOverflow.Ellipsis)
         }
         if (more != null) more() else IconButton({ model.open(film,playNow = true) },Modifier.size(48.dp).focusRing(CircleShape)) {
             Box(Modifier.size(39.dp).glass(CircleShape,Optic.Control),contentAlignment = Alignment.Center) {

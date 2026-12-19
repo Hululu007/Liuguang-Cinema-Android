@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.data
 
 import android.content.ContentResolver
+import cn.liuguang.cinema.player.CaptionFiles
 import android.content.Intent
 import android.net.Uri
 import android.os.CancellationSignal
@@ -70,11 +71,21 @@ object LocalFiles {
     private fun films(rows: List<Entry>): List<Film> {
         val pictures = rows.filter { it.extension in images }.associateBy { it.base }
         val lyrics = rows.filter { it.extension == "lrc" }.associateBy { it.base }
-        val subtitles = rows.filter { it.extension in texts && it.extension != "lrc" }.associateBy { it.base }
-        return rows.filter { it.kind.isNotEmpty() }.map { media ->
+        val videos=rows.filter { it.kind.isNotEmpty() }
+        val names=videos.groupingBy { it.base.trim() }.eachCount()
+        val subtitles=mutableMapOf<String,MutableList<Entry>>()
+        rows.forEach { entry ->
+            if (entry.extension in texts) CaptionFiles.stems(entry.name).forEach { stem ->
+                if (names[stem]==1) subtitles.getOrPut(stem) { mutableListOf() }.add(entry)
+            }
+        }
+        return videos.map { media ->
+            val nearby=subtitles[media.base.trim()].orEmpty()
+            val tracks=CaptionFiles.siblings(media.name,nearby,Entry::name,Entry::uri)
             val art = pictures[media.base] ?: pictures["cover"] ?: pictures["folder"]
             Film("local", media.uri, media.name.substringBeforeLast('.'), art?.uri.orEmpty(), remark = media.kind,
-                lyrics = lyrics[media.base]?.uri.orEmpty(), sidecar = subtitles[media.base]?.uri.orEmpty())
+                lyrics = lyrics[media.base]?.uri.orEmpty(), sidecar = tracks.firstOrNull()?.uri.orEmpty(),
+                localSubtitles=tracks.associate { it.name to it.uri })
         }
     }
     suspend fun scan(resolver: ContentResolver, tree: Uri): List<Film> = withContext(Dispatchers.IO) {

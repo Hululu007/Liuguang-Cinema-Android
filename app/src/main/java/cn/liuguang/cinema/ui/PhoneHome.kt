@@ -268,7 +268,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val inset = WindowInsets.safeDrawing.asPaddingValues().calculateTopPadding()
     val revision by model.store.libraryRevision.collectAsState()
     val films = page.current.films
-    val history = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(14) }
+    val history = remember(revision) { model.store.bookmarked("history").recentWorks(14) }
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }
     var showFilter by rememberSaveable(site?.hash,page.category) { mutableStateOf(false) }
     val tools = remember(site,films) { site.toolPage(films) }

@@ -2,6 +2,8 @@ package cn.liuguang.cinema.catalog;
 import android.os.ParcelFileDescriptor;
 
 interface IReadPublic {
+    // "-" delegates to the site's own preferences. Never returns a host cookie.
+    String cookie(String key, boolean write, String value);
     boolean showWindow(String ticket);
     oneway void windowState(String ticket, boolean visible);
     void cancelWindow(String ticket);

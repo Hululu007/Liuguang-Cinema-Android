@@ -45,7 +45,6 @@ import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import cn.liuguang.cinema.platform.CinemaShare
 import cn.liuguang.cinema.player.*
 import coil3.compose.AsyncImage
 import kotlinx.coroutines.*
@@ -66,12 +65,12 @@ internal enum class Drawer(val title: String) {
     Timing("片头片尾"), Haptic("4D 震感"), Clip("导出片段"), Sources("切换片源"), External("选择外部播放器")
 }
 
-@Composable fun PlayerScreen(model: CinemaModel, activity: MainActivity) {
+@Composable internal fun PlayerScreen(model: CinemaModel, activity: MainActivity, miniature: Boolean) {
     val service by PlaybackService.instance.collectAsState()
     val request = model.playback
     var problem by remember { mutableStateOf(false) }
     var attempt by remember { mutableIntStateOf(0) }
-    BackHandler { model.back() }
+    BackHandler(enabled=!miniature) { model.endVideo() }
     DisposableEffect(activity, attempt) {
         val token = SessionToken(activity, ComponentName(activity, PlaybackService::class.java))
         val future = MediaController.Builder(activity, token).buildAsync()
@@ -103,7 +102,20 @@ internal enum class Drawer(val title: String) {
                         }
                     }
                 }
-                PlayerContent(model, activity, ready, item)
+                val pending = ready.pendingEpisode
+                if (pending != null && !miniature && !activity.inPip && model.screen == Screen.Player &&
+                    !model.preparingPlayback && model.viewingShare == null && model.spiderAction == null &&
+                    model.playback == item && pending.owner === item) {
+                    androidx.lifecycle.compose.LifecycleResumeEffect(ready,pending) {
+                        if (ready.consumeEpisodePrompt(pending)) {
+                            model.resumeEpisode(pending.next,pending.issue,pending.share) {
+                                ready.currentEpisodePrompt(pending) && model.screen == Screen.Player && model.playback == item
+                            }
+                        }
+                        onPauseOrDispose { }
+                    }
+                }
+                PlayerContent(model, activity, ready, item, miniature)
             }
         }
     }
@@ -154,7 +166,34 @@ internal enum class Drawer(val title: String) {
     var preview by mutableStateOf<Long?>(null)
     var hover by mutableStateOf<Long?>(null)
     var ratio by mutableIntStateOf(engine.options.ratio)
-    var subtitle by mutableStateOf<List<TimedText.Cue>>(emptyList())
+    private val subtitleLoads = CommentLoads()
+    val subtitle get() = model.activeCaptions?.takeIf { it.key==engine.current?.captionKey }
+    var sourceTracks by mutableStateOf<List<CaptionTrack>>(emptyList())
+    var subtitleStatus by mutableStateOf("")
+    var timing:SubtitleTiming
+        get()=model.subtitleTiming
+        set(value) { model.subtitleTiming=value }
+    var draftTiming by mutableStateOf<SubtitleTiming?>(null)
+    var manualSubtitle = false
+    var draftStyle by mutableStateOf<SubtitleLook?>(null)
+    fun clearExternal(user:Boolean = true) {
+        subtitleLoads.invalidate()
+        model.activeCaptions=null
+        subtitleStatus=""
+        timing=SubtitleTiming()
+        draftTiming=null
+        manualSubtitle=user
+        if (user) {
+            engine.captions.stop()
+            showText=true
+        }
+    }
+    suspend fun chooseTrack(item:Playback,track:CaptionTrack,automatic:Boolean=false) {
+        if (item.captionKey!=engine.current?.captionKey || automatic && manualSubtitle) return
+        load(item.historyKey,"字幕",automatic,origin=track.title) {
+            CaptionSources.read(activity,store,item,track)
+        }
+    }
     val motor = MovieMotor(activity)
     var hapticScore by mutableStateOf<HapticScore?>(null)
     var hapticEpisode by mutableStateOf("")
@@ -172,7 +211,7 @@ internal enum class Drawer(val title: String) {
     fun matchComments(automatic: Boolean = false, force: Boolean = false) {
         val key=engine.current?.historyKey ?: return
         val pref=CommentPreference.read(store)
-        if (automatic && (!pref.auto || loads.importing() || !showComments || manualComments)) return
+        if (automatic && (loads.importing() || !showComments || manualComments)) return
         if (automatic && !force && (window!=null || comments.isNotEmpty() || request!=null)) return
         if (pref.source==CommentPreference.ORIGINAL) return
         if (!automatic) manualComments = false
@@ -237,6 +276,7 @@ internal enum class Drawer(val title: String) {
     fun seek(to: Long) {
         if (!engine.rollingWindow && duration > 0 && player.isCurrentMediaItemSeekable) {
             pos = to.coerceIn(0, duration)
+            engine.viewing.userSeek(pos,duration)
             player.seekTo(pos)
         }
         preview = null
@@ -262,6 +302,7 @@ internal enum class Drawer(val title: String) {
             expanded -> { expanded = false; if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; touch() }
             else -> {
                 engine.persist()
+                if (player.playWhenReady && !engine.ended && engine.failure.isEmpty() && model.minimizeVideo()) return
                 if (engine.current?.cast != null) model.receiver.cancel()
                 if (engine.current?.cast != null || engine.current?.audio != true && store.string("backgroundMode") != "audio") {
                     engine.end()
@@ -272,42 +313,71 @@ internal enum class Drawer(val title: String) {
             }
         }
     }
-    suspend fun load(key: String, kind: String, automatic: Boolean = false, read: suspend () -> String) {
+    suspend fun load(key: String, kind: String, automatic: Boolean = false,
+                     origin: String? = null, read: suspend () -> String) {
         if (key!=engine.current?.historyKey) throw CancellationException()
         val dm=kind=="弹幕"
         if (automatic && dm && (!showComments || comments.isNotEmpty() || window!=null || request!=null)) return
         if (dm && !automatic) cancelMatch()
-        val ticket = if (dm) loads.begin(automatic) ?: return else 0L
-        fun checkCurrent() {
-            if (key!=engine.current?.historyKey || dm && !loads.valid(ticket,key,engine.current?.historyKey))
+        val guard=when (kind) { "弹幕" -> loads; "字幕" -> subtitleLoads; else -> null }
+        val captionKey=engine.current?.captionKey
+        val ticket = if (guard!=null) guard.begin(automatic) ?: return else 0L
+        if (kind=="字幕") subtitleStatus="正在读取字幕…"
+        suspend fun checkCurrent() {
+            currentCoroutineContext().ensureActive()
+            if (key!=engine.current?.historyKey || guard?.valid(ticket,key,engine.current?.historyKey)==false ||
+                kind=="字幕" && captionKey!=engine.current?.captionKey)
                 throw CancellationException()
         }
         try {
-            val raw=read()
+            val session=if (automatic && dm && origin!=null) store.commentSession() else null
+            val cacheKey=if (session!=null) "origin|$key|$origin" else ""
+            val cached=session?.read(cacheKey)?.cues?.takeIf { it.isNotEmpty() }
             checkCurrent()
-            if (automatic && raw.isBlank()) return
-            val cues = withContext(Dispatchers.Default) {
-                if (dm) TimedText.comments(if (raw.trimStart().startsWith("<")) raw else RepositoryInput.normalizeJson(raw),"","")
-                else TimedText.captions(raw)
+            val cues=if (cached!=null) cached else {
+                val raw=read()
+                checkCurrent()
+                if (automatic && raw.isBlank()) return
+                val parsed = withContext(Dispatchers.Default) {
+                    if (dm) TimedText.comments(if (raw.trimStart().startsWith("<")) raw else RepositoryInput.normalizeJson(raw),"","")
+                    else if (kind=="字幕") CaptionFiles.parse(raw) else TimedText.captions(raw)
+                }
+                checkCurrent()
+                if (parsed.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式")
+                if (session!=null) session.write(cacheKey,CommentArchive.Record(parsed))
+                checkCurrent()
+                parsed
             }
-            checkCurrent()
-            if (cues.isEmpty()) throw UserProblem("没有找到可用的$kind，请核对格式")
             when (kind) {
-                "弹幕" -> { clearComments(); comments = cues; if (!automatic) { manualComments = true; showComments = true } }
+                "弹幕" -> {
+                    clearComments()
+                    comments=cues
+                    if (automatic) {
+                        lastMatchedPref=CommentPreference.read(store)
+                        commentStatus="来源自带 · ${cues.size} 条"
+                    } else { manualComments=true; showComments=true }
+                }
                 "歌词" -> lyrics = cues
-                else -> { subtitle = cues; showText = true }
+                "字幕" -> {
+                    timing=SubtitleTiming()
+                    draftTiming=null
+                    manualSubtitle=!automatic
+                    model.activeCaptions=LoadedCaptions(requireNotNull(captionKey),origin ?: "外部字幕",cues)
+                    if (!automatic) { engine.captions.stop(); showText=true }
+                }
             }
         } catch (ex: Exception) {
             checkCurrent()
             throw ex
         } finally {
-            if (dm) loads.finish(ticket)
+            if (kind=="字幕" && guard?.valid(ticket,key,engine.current?.historyKey)==true) subtitleStatus=""
+            guard?.finish(ticket)
         }
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
-@Composable private fun PlayerContent(model: CinemaModel, activity: MainActivity, engine: PlaybackService, item: Playback) {
+@Composable private fun PlayerContent(model: CinemaModel, activity: MainActivity, engine: PlaybackService, item: Playback, miniature: Boolean) {
     val player = engine.player
     val fonts = LocalFonts.current
     val state = remember(engine,activity) { Overlay(model, engine,activity) }
@@ -315,7 +385,15 @@ internal enum class Drawer(val title: String) {
     val focus = remember { FocusRequester() }
     val actionFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
-    val pip = activity.inPip
+    val pip = activity.inPip || miniature
+    LaunchedEffect(miniature) {
+        if (miniature) {
+            state.dismissDrawer()
+            state.locked=false
+            state.expanded=false
+            state.cancelMatch()
+        }
+    }
     VideoFramePreference(activity,engine,!pip && !item.audio)
     val liveText by engine.captions.text.collectAsState()
     LaunchedEffect(item.broadcastSource, item.film.id) {
@@ -326,11 +404,17 @@ internal enum class Drawer(val title: String) {
     val locked = state.locked
     val revision by model.store.revision.collectAsState()
     FollowHaptics(state,item.historyKey,!pip && !layout.tv && !item.audio && !item.live)
+    LoadSubtitles(state,item)
+    val subtitleLook=state.draftStyle ?: remember(revision) { SubtitleLook.read(model.store) }
     val dmStyle = remember(revision) { DanmakuStyle.read(model.store) }
     val dmPref = remember(revision) { CommentPreference.read(model.store) }
     val dmPrivate = remember(revision) { model.store.flag("private") }
     val dmFilter = remember(revision) { CommentRules.read(model.store) }
-    SideEffect { state.commentStyle=dmStyle }
+    SideEffect {
+        state.commentStyle=dmStyle
+        val enabled=model.store.flag("danmaku",true)
+        if (state.showComments!=enabled) state.showComments=enabled
+    }
     SmartComments(state,item,dmPref,dmPrivate)
     val flipToPause = remember(revision) { model.store.flag("faceDown") }
     PauseOnFaceDown(flipToPause && !layout.tv && !locked && !item.audio && !pip && engine.playing) {
@@ -345,8 +429,8 @@ internal enum class Drawer(val title: String) {
     var importedFor by remember { mutableStateOf("") }
     val readFile = rememberLauncherForActivityResult(ReadDocument()) { uri ->
         activity.returningFromFiles = false
-        if (uri != null && importedFor == item.historyKey) scope.launch {
-            val key = importedFor
+        if (uri != null && importedFor == item.captionKey) scope.launch {
+            val key = item.historyKey
             val kind = state.file
             try {
                 if (kind == "震感轨道") {
@@ -369,7 +453,7 @@ internal enum class Drawer(val title: String) {
     }
     val launch: (String) -> Unit = { type ->
         state.file = type
-        importedFor = item.historyKey
+        importedFor = item.captionKey
         activity.returningFromFiles = true
         state.drawer = null
         runCatching { readFile.launch(arrayOf("*/*")) }.onFailure {
@@ -377,14 +461,14 @@ internal enum class Drawer(val title: String) {
             model.alert("设备没有提供文件选择器")
         }
     }
-    BackHandler { state.close() }
-    DisposableEffect(activity) {
+    BackHandler(enabled=!miniature) { state.close() }
+    DisposableEffect(activity,miniature) {
         val orientation = activity.requestedOrientation
         val brightness = activity.window.attributes.screenBrightness
         onDispose {
             engine.endBoost()
             activity.window.attributes = activity.window.attributes.apply { screenBrightness = brightness }
-            if (activity.canRotate) activity.requestedOrientation = orientation
+            if (!miniature && activity.canRotate) activity.requestedOrientation = orientation
             activity.returningFromFiles = false
         }
     }
@@ -409,19 +493,16 @@ internal enum class Drawer(val title: String) {
             state.duration = if (engine.rollingWindow) 0L else player.duration.coerceAtLeast(0)
             state.buffered = player.bufferedPosition.coerceAtLeast(0)
             if (!item.audio && !pip) state.pictureHeight = player.videoSize.height
-            delay(if (!pip && (state.controls || state.subtitle.isNotEmpty() || item.audio)) 160L else 800L)
+            delay(if (!pip && (state.controls || item.audio)) 160L else 800L)
         }
     }
-    LaunchedEffect(item.historyKey) {
+    LaunchedEffect(item.historyKey,item.line,item.index) {
         state.motor.stop()
         state.hapticEpisode = ""
         state.hapticScore = null
-        state.subtitle = emptyList()
-        state.clearComments()
         state.lyrics = emptyList()
         state.captionOffset = 0
-        val saved = model.store.string("subtitle." + item.historyKey)
-        val fields = listOf(saved.ifBlank { item.subtitle } to "字幕", item.film.lyrics to "歌词")
+        val fields = listOf(item.film.lyrics to "歌词")
         fields.forEach { (value, name) ->
             if (value.isNotBlank()) try {
                 state.load(item.historyKey,name,automatic=true) {
@@ -434,35 +515,33 @@ internal enum class Drawer(val title: String) {
             } catch (ex: Exception) { if (ex is CancellationException) throw ex else model.alert("$name 读取失败，可手动导入") }
         }
     }
-    // Desktop-parity auto-loading: enabling danmaku or changing matching source/order
-    // immediately loads native/embedded comments or auto-matches online in priority order.
-    LaunchedEffect(item.historyKey,item.danmaku,state.showComments,dmPref,dmPrivate,pip) {
-        if (!state.showComments || pip || item.live || item.audio) return@LaunchedEffect
+    LaunchedEffect(item.historyKey,item.line,item.index,item.danmaku) { state.clearComments() }
+    LaunchedEffect(item.historyKey,item.line,item.index,item.danmaku,state.showComments,dmPref,dmPrivate,pip) {
+        if (!state.showComments || pip || item.live || item.audio || state.manualComments) return@LaunchedEffect
+        if (state.lastMatchedPref!=null && state.lastMatchedPref!=dmPref) state.clearComments()
+        if (state.request!=null && state.request?.preferences!=dmPref) state.cancelMatch()
         val value = item.danmaku
-        val preferOrigin = item.film.site == "bili" || dmPref.source == CommentPreference.ORIGINAL ||
-            !dmPref.auto || dmPrivate || value.startsWith("content://") || (value.isNotBlank() && !value.web())
-        if (value.isNotBlank() && preferOrigin && state.comments.isEmpty() && state.window == null) {
+        val preferOrigin = item.film.site=="bili" || item.biliAccess!=null || dmPref.source==CommentPreference.ORIGINAL ||
+            dmPref.source==CommentPreference.AUTO || dmPrivate || !value.web()
+        if (value.isNotBlank() && preferOrigin && state.comments.isEmpty() && state.window==null) {
             try {
-                state.load(item.historyKey,"弹幕",automatic=true) {
+                state.load(item.historyKey,"弹幕",automatic=true,origin=value.takeIf { it.web() }) {
                     when {
                         value.web() -> withContext(Dispatchers.IO) {
-                            CommentPayload.decode(Net.read(value,limit=CommentPayload.LIMIT,publicOnly=item.film.site=="bili").bytes)
+                            CommentPayload.decode(Net.read(value,limit=CommentPayload.LIMIT,
+                                publicOnly=item.publicOnly || item.film.publicOnly || item.film.site=="bili").bytes)
                         }
                         value.startsWith("content://") && item.film.site=="local" -> MediaExtras.readText(activity,value.toUri())
-                        !value.web() -> value
+                        !value.startsWith("content://") -> value
                         else -> ""
                     }
                 }
             } catch (ex: CancellationException) { throw ex }
-            catch (_: Exception) { model.alert("弹幕读取失败，可手动导入") }
+            catch (_: Exception) { state.commentStatus="来源弹幕暂不可用，可手动匹配" }
         }
-        val prefChanged = state.lastMatchedPref != null && state.lastMatchedPref != dmPref
         val fromCatalog = model.catalog.entries.value.any { repo -> repo.sites.any { it.hash==item.film.site } }
-        if (dmPref.auto && dmPref.source != CommentPreference.ORIGINAL &&
-            state.engine.current?.historyKey == item.historyKey &&
-            CommentMatcher.maySend(item, dmPrivate, fromCatalog)) {
-            state.matchComments(automatic = true, force = prefChanged)
-        }
+        if (dmPref.source != CommentPreference.ORIGINAL && state.engine.current?.historyKey==item.historyKey &&
+            CommentMatcher.maySend(item, dmPrivate, fromCatalog)) state.matchComments(automatic = true)
     }
     FollowComments(state,item)
     LaunchedEffect(engine.explanation, engine.buffering) {
@@ -497,7 +576,7 @@ internal enum class Drawer(val title: String) {
                 state.tvTool = ""
             } else runCatching { focus.requestFocus() }
     }
-    val shortcuts = Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
+    val shortcuts = if (pip) Modifier else Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
         state.handleKey(it,item,layout.tv,focused,actionFocus)
     }.tvConfirm(layout.tv && focused && !locked && state.drawer == null && !previewing && state.digits.isEmpty(),
         item, state::toggle) { state.quickOptions() }.focusable()
@@ -523,8 +602,8 @@ internal enum class Drawer(val title: String) {
         else -> null
     }
     val compact = division != null
-    DisposableEffect(compact) {
-        model.splitPlayer = compact
+    DisposableEffect(compact,miniature) {
+        if (!miniature) model.splitPlayer = compact
         onDispose { model.splitPlayer = null }
     }
     if (item.audio && !pip && !layout.tv) {
@@ -548,7 +627,7 @@ internal enum class Drawer(val title: String) {
                 if (item.audio) AudioBackdrop(item, state, pip)
                 // Replacing an EXO graph for the same item must not tear down the
                 // SurfaceView. Rebind only the player while the output kind is unchanged.
-                else key(engine.ijk != null, engine.videoSurface) { AndroidView(factory = { context ->
+                else key(engine.ijk != null, engine.videoSurface, item.historyKey) { AndroidView(factory = { context ->
                     val view = if (engine.videoSurface) PlayerView(context) else
                         android.view.LayoutInflater.from(context).inflate(cn.liuguang.cinema.R.layout.player_texture, android.widget.FrameLayout(context), false) as PlayerView
                     view.apply {
@@ -556,6 +635,9 @@ internal enum class Drawer(val title: String) {
                         if (android.os.Build.VERSION.SDK_INT == 34 && videoSurfaceView is android.view.SurfaceView)
                             setEnableComposeSurfaceSyncWorkaround(true)
                         useController = false
+                        // A view belongs to this episode only. Keep its last frame
+                        // visible while a replacement source prepares the same scene.
+                        setKeepContentOnPlayerReset(true)
                         isFocusable = false
                         descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS
                         keepScreenOn = false
@@ -565,24 +647,16 @@ internal enum class Drawer(val title: String) {
                 }, modifier = Modifier.fillMaxSize(), onRelease = { activity.unbindVideo(it.videoSurfaceView); it.player = null }, update = {
                     if (it.player !== player) it.player = player
                     it.resizeMode = ratios[state.ratio].second
-                    it.subtitleView?.visibility = if (state.showText && state.subtitle.isEmpty()) View.VISIBLE else View.GONE
-                    it.subtitleView?.setBottomPaddingFraction(if(layout.tv && state.controls && !pip) .43f else .08f)
-                    it.subtitleView?.setApplyEmbeddedStyles(!model.store.flag("subtitlePlain"))
-                    it.subtitleView?.setApplyEmbeddedFontSizes(!model.store.flag("subtitlePlain"))
+                    it.subtitleView?.let { subtitles ->
+                        subtitles.visibility = if (state.showText && state.subtitle==null && !connected && liveText.isBlank()) View.VISIBLE else View.GONE
+                        subtitleLook.applyEmbedded(subtitles,compact,pip,layout.tv && state.controls && !pip,fonts.face("subtitle"))
+                    }
                 }) }
-                if (!pip && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it,model::alert) },
+                if (!pip && engine.failure.isEmpty() && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it,model::alert) },
                     modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout), update = {
                         it.configure(player,state.comments,fonts.face("danmaku"),dmStyle,model.textScale,dmFilter)
                     })
-                if (state.showText && (state.subtitle.isNotEmpty() || liveText.isNotEmpty())) {
-                    val text = if (liveText.isNotEmpty()) liveText else TimedText.active(state.subtitle, state.pos - state.captionOffset)
-                    if (text.isNotBlank()) Box(Modifier.align(Alignment.BottomCenter).windowInsetsPadding(WindowInsets.safeDrawing)
-                        .padding(horizontal = if (compact) 9.dp else 20.dp)
-                        .padding(bottom = when { pip -> 4.dp; compact -> if (state.controls) 48.dp else 10.dp; state.controls && layout.tv && layout.rail -> if(layout.height>=510.dp) 220.dp else 171.dp; state.controls -> 121.dp; else -> 22.dp })) {
-                        Text(text, Modifier.background(Color.Black.copy(.7f), controlRadius).padding(6.dp), color = Color.White, fontFamily = fonts.family("subtitle"),
-                            fontSize = cn.liuguang.cinema.data.TextSizes.subtitle(model.store.string("subSize"),compact,pip).sp, textAlign = TextAlign.Center)
-                    }
-                }
+                if (state.showText) SubtitleLayer(state,subtitleLook,pip,compact,liveText,connected)
                 // A tiny seek or rendition switch shouldn't flash an indeterminate
                 // indicator over the picture. Animate controls, never the video surface.
                 var waiting by remember(player,item) { mutableStateOf(false) }
@@ -597,6 +671,7 @@ internal enum class Drawer(val title: String) {
                     exit=if (layout.reduce) ExitTransition.None else fadeOut(tween(96))) {
                     CircularProgressIndicator(color=Color.White)
                 }
+                QualityNotice(engine.feedback,state.controls,pip || state.drawer != null)
                 if (!pip && engine.explanation.isNotBlank() && (engine.buffering || state.controls)) {
                     Text(engine.explanation, Modifier.align(Alignment.TopCenter).windowInsetsPadding(WindowInsets.safeDrawing)
                         .padding(top = if(compact) 42.dp else 74.dp).glass(radius,Optic.Cinema).padding(horizontal = 14.dp,vertical = 8.dp),
@@ -633,31 +708,37 @@ internal enum class Drawer(val title: String) {
                                 }
                                 if (!locked) {
                                     Box(Modifier.align(Alignment.TopEnd).padding(top = 62.dp, end = 6.dp)) {
-                                        Tool(Icons.Outlined.Share, "分享") {
-                                            if (!CinemaShare.sharePlayback(activity, item)) model.alert("无法打开系统分享")
-                                        }
+                                        Tool(Icons.Outlined.Share, "分享") { model.sharePlayback(item) }
                                     }
                                 }
                             }
                         }
                         (state.preview ?: state.hover)?.let { mark ->
-                            Preview(item, mark, model.store.flag("netPreview"), Modifier.align(Alignment.Center))
+                            Preview(item, mark, model.store.flag("netPreview"), Modifier.align(Alignment.Center),
+                                engine.hlsTimeline?.toOriginal(mark) ?: mark)
                         }
                     }
                     if (engine.failure.isNotEmpty() && state.drawer == null) {
                         Panel(Modifier.align(Alignment.Center).padding(18.dp).widthIn(max = 440.dp)) {
                             Text(engine.failure, color = palette.onSurface)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Action("重试", Icons.Outlined.Refresh, true) { engine.retry() }
+                                val blocked = engine.biliBlocked
+                                if (blocked == null) Action("重试", Icons.Outlined.Refresh, true) { engine.retry() }
+                                else {
+                                    val canLogin = model.catalog.biliOrigin(model.store,blocked.film) && model.store.string("bili.session").isEmpty()
+                                    Action(if (canLogin) "登录后播放" else "重试所选集",Icons.Outlined.Refresh,true) {
+                                        fun active() = model.screen == Screen.Player && engine.current === item && engine.biliBlocked === blocked
+                                        fun retry() { if (active()) model.requestPlay(blocked,accept=::active) }
+                                        if (canLogin) model.askBiliLogin(valid=::active,complete=::retry) else retry()
+                                    }
+                                }
                                 if (ExternalPlayback.allowed(item)) Action("外部播放", Icons.AutoMirrored.Outlined.OpenInNew) {
                                     state.drawer = Drawer.External
                                 }
                                 if (item.film.lines.size > 1) Action("切换线路") { state.drawer = Drawer.Episodes }
                                 if (state.canSwitch(item)) Action("换源") { state.drawer = Drawer.Sources }
                                 Action("返回") { state.close() }
-                                Action("分享", Icons.Outlined.Share) {
-                                    if (!CinemaShare.sharePlayback(activity, item)) model.alert("无法打开系统分享")
-                                }
+                                Action("分享", Icons.Outlined.Share) { model.sharePlayback(item) }
                             }
                         }
                     }

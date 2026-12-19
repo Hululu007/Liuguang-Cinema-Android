@@ -25,11 +25,51 @@ class DanmakuDisplayTest {
         assertEquals(3500L,data[2].start)
     }
 
+    @Test fun modeSevenFollowsClockBoundsAreaDensityAndFilters()= runBlocking {
+        val raw="""<i><d p="3,7,25,123">[0,0,"1-0",4,"飞行",30,0,682,438,2000,500]</d>
+            <d p="4,7,25,456">[99,50,"0.6-0.9",20,"退回",0,0]</d>
+            <d p="4,7,25,456">["NaN",0,"1-0",1,"无效坐标",0,0]</d>
+            <d p="5,8,25,12">code()</d><d p="6,9,25,12">def text</d></i>"""
+        val cues=TimedText.comments(raw,"","")
+        assertEquals(listOf(7,5,5),cues.map { it.mode })
+        val cue=cues.first()
+        assertEquals(7000L,cue.end)
+        assertEquals(0f,cue.motion.fraction(500),0f)
+        assertEquals(1f,cue.motion.fraction(4000),0f)
+        assertEquals(.5f,cue.motion.alpha(2000,4000),0f)
+        assertEquals(2,TimedText.filtered(cues,"飞行","").size)
+        assertFalse(DanmakuStyle(special=false).accepts(cue))
+        assertFalse(DanmakuStyle(reverse=false).accepts(cue(0,6)))
+        val plan=DanmakuPlan.build(List(40) { cue },DanmakuStyle(),720,440,20f,1f) { 300f }
+        assertEquals(6,plan.rows.size)
+        val line=plan.rows.first()
+        assertEquals(4000L,line.duration)
+        val frame=line.placement!!
+        assertEquals(360f,frame.centerX(.5f),.01f)
+        assertEquals(110f,frame.centerY(.5f),.01f)
+        assertTrue(frame.centerX(0f)>0f && frame.centerX(1f)<720f)
+        assertTrue(frame.centerY(0f)>0f && frame.centerY(1f)<220f)
+        assertEquals(5,plan.lastAt(4000L))
+    }
+
+    @Test fun continuousPreferencesAndTintDoNotDiscardLayout() {
+        val values=mapOf("dm.speed" to "1.04","dm.area" to "37","dm.color" to "4","dm.tint" to "1193046",
+            "dm.special" to "false","dm.reverse" to "false","dm.spacing" to "1.33","dm.stroke" to "0.8")
+        val style=DanmakuStyle.read { values[it].orEmpty() }
+        assertEquals(1.04f,style.speed,0f)
+        assertEquals(37,style.area)
+        assertEquals(0xff123456.toInt(),style.tint(0))
+        assertEquals(1.33f,style.spacing,0f)
+        assertFalse(style.special || style.reverse)
+        assertEquals(style.layoutKey(),style.copy(opacity=88/255f,custom=0x543210,stroke=2f,shadow=false).layoutKey())
+        assertNotEquals(style.layoutKey(),style.copy(spacing=1f).layoutKey())
+    }
+
     @Test fun legacyStyleSurvivesAndUnsafePreferencesFallBack() {
         val style=DanmakuStyle.read { k -> mapOf("danmakuSize" to "21","danmakuAlpha" to "224",
             "dm.speed" to "NaN","dm.advance" to "50000","dm.area" to "-200","dm.color" to "12",
             "dm.density" to "4")[k].orEmpty() }
-        assertEquals(DanmakuStyle(size=21f,alpha=224),style)
+        assertEquals(DanmakuStyle(size=21f,opacity=224/255f),style)
         assertEquals(128,DanmakuStyle.opacity(50))
         assertEquals(255,DanmakuStyle.opacity(100))
         assertEquals(1000L,style.copy(advanceMs=500).stamp(500))
@@ -42,7 +82,7 @@ class DanmakuDisplayTest {
 
     @Test fun positionsFollowClockAndDoNotOverlap() = runBlocking {
         val input=listOf(cue(0,5),cue(0,4),cue(0),cue(0,6),cue(800,5))
-        val pref=DanmakuStyle(area=50)
+        val pref=DanmakuStyle(coverage=.50f)
         val plan=DanmakuPlan.build(input,pref,720,200,25f,2f) { 90f }
         assertEquals(4,plan.limits)
         assertEquals(listOf(0,3,1,2),plan.rows.map { it.row })
@@ -62,7 +102,7 @@ class DanmakuDisplayTest {
 
     @Test fun fasterLongCommentCannotCatchUpInOneLane() = runBlocking {
         val items=(0 until 90).map { cue(it*280L,text=if(it%3==0) "很长" else "短") }
-        val plan=DanmakuPlan.build(items,DanmakuStyle(area=100),720,35,32f,2f) { if(it=="短") 40f else 672f }
+        val plan=DanmakuPlan.build(items,DanmakuStyle(coverage=1f),720,35,32f,2f) { if(it=="短") 40f else 672f }
         assertTrue(plan.rows.size in 2..40)
         for ((a,b) in plan.rows.zipWithNext()) {
             val at=b.cue.start

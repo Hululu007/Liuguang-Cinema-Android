@@ -327,6 +327,18 @@ internal object QualityMenu {
             }
             Drawer.More -> {
                 item("shortcuts") { PlaybackShortcuts(state,item) }
+                if (!item.audio && item.cast==null && model.store.flag("player.inline",true)) item {
+                    Entry("应用内小窗","边看边浏览，随时返回播放页",Icons.Outlined.PictureInPicture) {
+                        state.dismissDrawer()
+                        model.minimizeVideo()
+                    }
+                }
+                if (!item.audio) item {
+                    Entry("结束播放","保存进度并关闭视频",Icons.Outlined.StopCircle) {
+                        state.dismissDrawer()
+                        model.endVideo()
+                    }
+                }
                 if (!layout.tv) item { Entry("媒体信息", item.currentLine.name, Icons.Outlined.Info) { state.drawer = Drawer.Info } }
                 item { Entry("播放设置", "自动画质、弱网与续播偏好", Icons.Outlined.Settings) { state.dismissDrawer(); model.go(Screen.PlayerSettings) } }
             }
@@ -407,8 +419,9 @@ internal object QualityMenu {
                         if (selected) Icons.Outlined.GraphicEq else Icons.Outlined.PlayArrow) {
                         if (!selected) {
                             val same = episode.name == item.episode.name && !item.live
-                            val mark = if (same) state.pos else model.store.resume(item.film, episode.name).let { if (it.finished || !model.store.flag("resume",true)) 0L else it.position }
-                            model.play(item.selectEpisode(line, i, mark))
+                            val saved = if (same) null else model.store.resume(item.film,episode.name)
+                            val mark = if (same) state.pos else if (saved==null || saved.finished || !model.store.flag("resume",true)) 0L else saved.resumePosition
+                            model.play(item.selectEpisode(line,i,mark).copy(savedDuration=saved?.duration ?: 0L))
                         }
                         state.dismissDrawer()
                     }
@@ -443,12 +456,13 @@ internal object QualityMenu {
                     }
                     if (item.audio) Text("匹配时向 LRCLIB 发送歌名和歌手。", style = typography.bodySmall)
                     else {
-                        Text("支持 SRT、VTT、ASS 和 LRC。时间调整适用于外部文件。", style = typography.bodySmall)
+                        Text("支持 SRT、VTT、ASS、SSA 和 LRC。", style = typography.bodySmall)
                         TextButton({ state.dismissDrawer(); model.go(Screen.Ai) }) { Text("智能字幕") }
                     }
                 }
+                if (!messages && !item.audio) item { SubtitleTools(state,item) }
                 if (!messages) item {
-                    OffsetControl(state.captionOffset) { state.captionOffset = it }
+                    if (item.audio) OffsetControl(state.captionOffset) { state.captionOffset = it }
                     Action(if (connected) "停止实时字幕" else "实时字幕", Icons.Outlined.Subtitles) {
                         if (connected) service.captions.stop() else if (service.ijk != null) model.alert("实时字幕需先切换到 EXO") else liveConsent = true
                     }
@@ -459,7 +473,7 @@ internal object QualityMenu {
                         ?: "按片名、分集或 B 站编号选择",Icons.AutoMirrored.Outlined.ManageSearch) {
                         if (!loading) state.drawer = Drawer.Match
                     }
-                    if (state.window != null) TextButton({ state.clearComments() }) { Text("停止在线加载") }
+                    if (state.window != null) TextButton({ state.clearComments(); state.showComments=false }) { Text("停止在线加载") }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp),verticalArrangement=Arrangement.spacedBy(5.dp)) {
                         Action("导入弹幕", Icons.Outlined.Forum) { launch("弹幕") }
                         if (state.request!=null) Action("取消匹配") { state.cancelMatch() }
@@ -472,6 +486,8 @@ internal object QualityMenu {
                         Action("加载$type", enabled = !loading && term.web()) { read(type) {
                             if (messages) withContext(Dispatchers.IO) {
                                 CommentPayload.decode(Net.read(term,limit=CommentPayload.LIMIT).bytes)
+                            } else if (!item.audio) withContext(Dispatchers.IO) {
+                                CaptionFiles.decode(Net.read(term,limit=CaptionFiles.LIMIT,timeoutSeconds=10).bytes)
                             } else Net.read(term).text()
                         } }
                     }
@@ -495,7 +511,9 @@ internal object QualityMenu {
                     "画面处理" to if (item.audio) "" else when(service.pictureRoute) {
                         PictureRoute.CLARITY -> if (service.drewClarity) "双尺度清晰度增强" else "正在准备增强"
                         PictureRoute.TONE_MAP -> service.conversion
-                        PictureRoute.DIRECT -> "直出 · 由解码器和系统处理"
+                        PictureRoute.DIRECT -> if (service.options.clarity && video != null && video.width > 0 &&
+                            video.height > 0 && !PicturePolicy.fits(video.width,video.height)) "直出 · 超过 1080P，跳过增强"
+                            else "直出 · 由解码器和系统处理"
                     },
                     "实际隧道模式" to if (service.exo?.isTunnelingEnabled == true) "开启" else "关闭",
                     "当前码率" to if (rate > 0) "${rate / 1000} kbps" else "",
@@ -520,6 +538,7 @@ internal object QualityMenu {
                 }
             }
             Drawer.Tracks -> {
+                if (item.biliAccess != null && item.cast == null && item.cacheId.isEmpty()) item { BiliTrackAccess(model,service,item) }
                 if (item.liveTiers.isNotEmpty()) {
                     val automatic = service.canAdaptSource && service.sourceAutomatic
                     val current = item.liveTiers.firstOrNull { it.selected(item) }
@@ -546,11 +565,14 @@ internal object QualityMenu {
                 }
                 if (videoChoices.isNotEmpty()) {
                     val automatic = service.canAdaptSource && service.sourceAutomatic
-                    val current = videoChoices.firstOrNull { QualityMenu.selected(it.choice,item.stream) }
+                    val current = videoChoices.firstOrNull { QualityMenu.selected(it.choice,service.visibleStream) }
                     item { Section("片源画质") }
                     if (service.canAdaptSource) item {
-                        QualityChoice("自动", if (automatic) current?.let { "当前 · ${it.title}，按网速与缓冲调整" } ?: "按网速与缓冲调整"
-                            else "优先保留分辨率，网速恢复后逐步升档",automatic) {
+                        QualityChoice("自动", when {
+                            automatic && service.nativeVideo -> current?.let { "当前 · ${it.title}，同编码分段切换" } ?: "按网速选择兼容画质"
+                            automatic -> current?.let { "当前 · ${it.title}，按网速与缓冲调整" } ?: "按网速与缓冲调整"
+                            else -> "优先保留分辨率，网速恢复后逐步升档"
+                        },automatic) {
                             service.automaticStream(item)
                             state.dismissDrawer()
                         }
@@ -558,7 +580,7 @@ internal object QualityMenu {
                     items(videoChoices.size) { index ->
                         val option = videoChoices[index]
                         val choice = option.choice
-                        val selected = QualityMenu.selected(choice, item.stream)
+                        val selected = QualityMenu.selected(choice, service.visibleStream)
                         val detail = option.detail
                         val label = when {
                             selected && automatic -> "自动选中，点按锁定"
@@ -592,10 +614,12 @@ internal object QualityMenu {
                     item { Hint(QualityMenu.emptyMessage(player.playbackState == androidx.media3.common.Player.STATE_READY || service.ended)) }
                 listOf(C.TRACK_TYPE_VIDEO to "清晰度", C.TRACK_TYPE_AUDIO to "音轨", C.TRACK_TYPE_TEXT to "内嵌字幕").forEach { (type, name) ->
                     val groups = service.quality.groups.filter { it.type == type && it.length > 0 }.distinctBy { it.mediaTrackGroup }
-                    val singleVideo = type == C.TRACK_TYPE_VIDEO && groups.sumOf { it.length } == 1 && (videoChoices.size > 1 || item.liveTiers.isNotEmpty())
+                    val singleVideo = type == C.TRACK_TYPE_VIDEO && (service.nativeVideo ||
+                        groups.sumOf { it.length } == 1 && (videoChoices.size > 1 || item.liveTiers.isNotEmpty()))
                     if (groups.isNotEmpty() && !singleVideo) {
                         val disabled = trackParameters.disabledTrackTypes.contains(type)
-                        val automatic = !disabled && (type != C.TRACK_TYPE_VIDEO || !trackParameters.forceHighestSupportedBitrate) &&
+                        val automatic = !disabled && (type != C.TRACK_TYPE_VIDEO ||
+                            !service.videoSwitch.manual && !trackParameters.forceHighestSupportedBitrate) &&
                             groups.none { trackParameters.overrides.containsKey(it.mediaTrackGroup) }
                         item {
                             Section(name)
@@ -606,11 +630,15 @@ internal object QualityMenu {
                                 else -> "根据实时网速和缓冲余量调整"
                             }
                             QualityChoice("自动",hint,automatic) {
-                                trackParameters = player.trackSelectionParameters.buildUpon()
-                                    .apply { if (type == C.TRACK_TYPE_VIDEO) setForceHighestSupportedBitrate(false) }
-                                    .clearOverridesOfType(type).setTrackTypeDisabled(type, false).build()
-                                player.trackSelectionParameters = trackParameters
-                                if (type == C.TRACK_TYPE_TEXT) { state.subtitle = emptyList(); state.showText = true }
+                                if (type == C.TRACK_TYPE_VIDEO) {
+                                    service.automaticStream(item)
+                                    state.dismissDrawer()
+                                } else {
+                                    player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                                        .clearOverridesOfType(type).setTrackTypeDisabled(type,false).build()
+                                }
+                                trackParameters = player.trackSelectionParameters
+                                if (type == C.TRACK_TYPE_TEXT) state.clearExternal()
                             }
                             if (type == C.TRACK_TYPE_TEXT) QualityChoice("关闭内嵌字幕", "不影响外部字幕", disabled) {
                                 trackParameters = player.trackSelectionParameters.buildUpon().setTrackTypeDisabled(type, true).build()
@@ -620,24 +648,34 @@ internal object QualityMenu {
                         groups.forEach { group ->
                             items(group.length) { i ->
                                 val fmt = group.getTrackFormat(i)
-                                val title = listOfNotNull(fmt.label, fmt.language, if (fmt.height > 0) "${fmt.height}p" else null,
+                                val title = listOfNotNull(fmt.label?.takeIf { it.isNotBlank() && !it.equals("und",true) },
+                                    fmt.language?.takeIf { it.isNotBlank() && !it.equals("und",true) }, if (fmt.height > 0) "${fmt.height}p" else null,
                                     if (fmt.frameRate >= 48f) "${kotlin.math.round(fmt.frameRate).toInt()} fps" else null,
                                     if (PicturePolicy.nativeSignal(fmt)) PicturePolicy.signal(fmt).title else null,
-                                    if (fmt.channelCount > 0) "${fmt.channelCount} 声道" else null,
+                                    when (fmt.channelCount) { 1 -> "单声道"; 2 -> "立体声"; in 3..64 -> "${fmt.channelCount} 声道"; else -> null },
                                     if (fmt.bitrate > 0) "${fmt.bitrate / 1000} kbps" else null).distinct().joinToString(" · ")
                                 val supported = group.isTrackSupported(i)
                                 val selected = !disabled && !automatic &&
-                                    trackParameters.overrides[group.mediaTrackGroup]?.trackIndices?.contains(i) == true
+                                    (trackParameters.overrides[group.mediaTrackGroup]?.trackIndices?.contains(i) == true ||
+                                        type == C.TRACK_TYPE_VIDEO && service.videoSwitch.selected(group.mediaTrackGroup,i))
                                 val description = if (!supported) "设备不支持此轨道" else
-                                    listOf(if (automatic && group.isTrackSelected(i)) "自动选中" else "", fmt.sampleMimeType.orEmpty())
+                                    listOf(if (automatic && group.isTrackSelected(i)) "自动选中" else "", when (val mime = fmt.sampleMimeType) {
+                                        "audio/mp4a-latm" -> "AAC"
+                                        "audio/flac" -> "FLAC"
+                                        "audio/eac3" -> "Dolby Digital Plus"
+                                        "video/avc" -> "H.264"
+                                        "video/hevc" -> "H.265"
+                                        "video/av01" -> "AV1"
+                                        else -> mime.orEmpty()
+                                    })
                                         .filter(String::isNotBlank).joinToString(" · ")
                                 QualityChoice(title.ifBlank { "$name ${i+1}" }, description, selected, supported) {
-                                    trackParameters = player.trackSelectionParameters.buildUpon()
+                                    if (type == C.TRACK_TYPE_VIDEO) service.selectVideoTrack(item,group,i)
+                                    else player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
                                         .setTrackTypeDisabled(type, false)
                                         .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, i)).build()
-                                    if (type == C.TRACK_TYPE_VIDEO) service.lockVideoTrack(item)
-                                    player.trackSelectionParameters = trackParameters
-                                    if (type == C.TRACK_TYPE_TEXT) { state.subtitle = emptyList(); state.showText = true }
+                                    trackParameters = player.trackSelectionParameters
+                                    if (type == C.TRACK_TYPE_TEXT) state.clearExternal()
                                     state.dismissDrawer()
                                 }
                             }

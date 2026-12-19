@@ -23,10 +23,10 @@ internal object SettingsDirectory {
     )
     private val topics = mapOf(
         Screen.PlayerSettings to listOf(
-            SettingsTopic("common","常用","常用播放设置","解码、画质与后台","自动画质 后台播放 核心 播放器 EXO IJK 软解 硬解 解码方式 自动解码 弱网优化 卡顿 自适应码率 画中画 锁屏 保留声音"),
+            SettingsTopic("common","常用","常用播放设置","解码、画质与后台","自动画质 应用内小窗 迷你窗口 边看边逛 后台播放 核心 播放器 EXO IJK 软解 硬解 解码方式 自动解码 弱网优化 卡顿 自适应码率 画中画 锁屏 保留声音"),
             SettingsTopic("picture","画面","画面与显示","画幅、渲染与色彩","缩放比例 拉伸 裁切 渲染方式 画面比例 Surface Texture HDR 输出 杜比视界 SDR 色彩还原 清晰度增强 隧道模式"),
             SettingsTopic("sound","音轨","声音与字幕","音轨偏好、弹幕与字幕","音频 同时播放 AAC 优先 弹幕加载 字幕样式 歌词 多应用 混音"),
-            SettingsTopic("network","网络","线路与缓冲","换源、缓存与预读","线路播放 选集 重连 下载 卡顿 缓冲时间 预存与回拖 预加载 UA User-Agent 请求头 预取"),
+            SettingsTopic("network","网络","线路与缓冲","换源、净化与缓冲","线路播放 选集 重连 下载 卡顿 缓冲时间 预存与回拖 预加载 UA User-Agent 请求头 预取 M3U8 HLS 广告净化 插播 重复片段"),
             SettingsTopic("control","操作","续播与操作","片头片尾与倍速","默认倍速 跳过片头 跳过片尾 自动连播 防止息屏 断点续播 拖动预览",touch="手势 翻面暂停 长按临时加速 亮度 音量 双击快进 后退")
         ),
         Screen.Settings to listOf(
@@ -38,7 +38,7 @@ internal object SettingsDirectory {
         ),
         Screen.Caption to listOf(
             SettingsTopic("comments","弹幕","弹幕样式","字号、透明度与屏蔽","默认显示弹幕 速度 大小 范围 密度 轨道 过滤 位置 延迟 时间 同步 颜色 描边"),
-            SettingsTopic("subtitles","字幕","字幕显示","字号与智能字幕","外部字幕 字体大小 实时转写 双语 翻译"),
+            SettingsTopic("subtitles","字幕","字幕显示","自动加载、样式与智能字幕","外部字幕 随片字幕 字幕字号 字幕颜色 字幕位置 底色 字体大小 实时转写 双语 翻译 SRT 校时 在线匹配"),
             SettingsTopic("account","账号","在线弹幕","弹弹play 账号与连接","接口 中继 测试 连接 认证")
         ),
         Screen.Data to listOf(

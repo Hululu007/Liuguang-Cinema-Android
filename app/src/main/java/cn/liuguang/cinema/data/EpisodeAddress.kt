@@ -54,7 +54,8 @@ internal object EpisodeAddress {
         val subtitle: String,
         val choiceHeaders: Map<String, Map<String, String>> = emptyMap(),
         val emptyAddress: Boolean = false,
-        val refusal: String? = null
+        val refusal: String? = null,
+        val unsupportedDirect: String? = null
     ) {
         fun checkPermission() {
             refusal?.let { throw UserProblem(it) }
@@ -327,7 +328,7 @@ internal object EpisodeAddress {
         }
         val danmaku = data.text("danmaku").ifEmpty { data.text("danmu") }.ifEmpty { doc.text("danmaku") }
         val subtitle = data.text("sub").ifEmpty { data.text("subtitle") }.ifEmpty { data.text("subtitles") }
-            .ifEmpty { doc.text("sub") }.ifEmpty { doc.text("subtitle") }
+            .ifEmpty { doc.text("sub") }.ifEmpty { doc.text("subtitle") }.ifEmpty { doc.text("subtitles") }
         val parseUrl = choices.firstOrNull()?.url ?: parserTarget
         // A missing field alone is not proof of an empty media response. In
         // particular a denial or an unrecognized provider schema must stop here.
@@ -352,8 +353,10 @@ internal object EpisodeAddress {
                         layer.text(key).lowercase() in setOf("","解析失败","播放地址为空","未找到播放地址","成功","ok","success")
                     }
             }
+        val unsupported = if (refusal == null && !emptyAddress && !parse && !jx && parseUrl.isEmpty() &&
+            choices.isEmpty() && layers.size == 1) NativePlaylist.directValue(site,doc) else null
         return Extracted(choices,headers,parse || choices.isEmpty() && rowParse,
-            jx || choices.isEmpty() && rowJx,parseUrl,danmaku,subtitle,choiceHeaders,emptyAddress,refusal)
+            jx || choices.isEmpty() && rowJx,parseUrl,danmaku,subtitle,choiceHeaders,emptyAddress,refusal,unsupported)
     }
 
     fun result(site: Site, request: Playback, from: String, text: String): Playback {
@@ -562,6 +565,11 @@ internal suspend fun Catalog.preparePlayback(request: Playback, recoverEmpty: Bo
             prepareManifest(prepared)
         }
     }
+    catch (e: BiliPermissionProblem) {
+        currentCoroutineContext().ensureActive()
+        checkSession()
+        throw e
+    }
     catch (e: SitePlaybackInteractionException) {
         currentCoroutineContext().ensureActive()
         checkSession()
@@ -656,6 +664,7 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
         var playerText: String? = null
         var playerError: Throwable? = null
         var emptyAddress = false
+        var unsupported = false
         try {
             playerText = if (site.xbpq) XbpqEngine.playerContent(site, request.currentLine.name, id) else {
                 spiderCall(site,"player",id,repository.playerArguments(request.currentLine.name,id))
@@ -669,6 +678,16 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
             if (parsed != null) {
                 parsed.checkPermission()
                 emptyAddress = parsed.emptyAddress
+                parsed.unsupportedDirect?.let { value ->
+                    if (NativePlaylist.candidate(value)) {
+                        val scoped = playbackHeaders(site,id,value,parsed.headers)
+                        val manifest = NativePlaylist.load(value,scoped)
+                            ?: throw UserProblem("线路返回的内容不是可识别的播放清单，请更换线路")
+                        return playbackWith(request,site,value,scoped,emptyList(),parsed.danmaku,
+                            parsed.subtitle,publicOnly=true).copy(manifest=manifest)
+                    }
+                    unsupported = NativePlaylist.isOpaque(value)
+                }
                 val headerOrigin = id.takeIf(String::web) ?: parsed.parseUrl
                 val baseHeaders = playbackHeaders(site, headerOrigin, parsed.parseUrl,
                     parsed.choiceHeaders[parsed.parseUrl] ?: parsed.headers)
@@ -716,6 +735,7 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
         if (playerError is UserProblem) throw playerError
         if (playerError != null && !publicOnly) throw playerError
         if (emptyAddress) throw EmptyPlaybackAddress()
+        if (unsupported) throw UnsupportedDirectAddress()
         throw UserProblem("站点没有返回可播放地址，请切换线路")
     }
 

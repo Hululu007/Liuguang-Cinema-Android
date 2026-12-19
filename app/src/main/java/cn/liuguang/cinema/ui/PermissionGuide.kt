@@ -115,7 +115,7 @@ internal class PermissionGuide {
     val context = LocalContext.current
     val guide = rememberPermissionGuide()
     return { action ->
-        if (context.checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) action()
+        if (runCatching { context.checkSelfPermission(Manifest.permission.CAMERA)==PackageManager.PERMISSION_GRANTED }.getOrDefault(false)) action()
         else guide.explain(PermissionUse.Camera,agree=action)
     }
 }

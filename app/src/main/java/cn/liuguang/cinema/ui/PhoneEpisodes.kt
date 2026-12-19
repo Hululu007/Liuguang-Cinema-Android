@@ -17,6 +17,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
@@ -26,21 +27,90 @@ import kotlinx.coroutines.*
 
 private const val groupSize = 30
 
-/** Keep each window bounded, even for long-running series. A numeric query is an exact
- * 1-based position. Title fragments can still match named episodes and specials. */
-internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean): List<Int> {
+/** Always return source indexes, including when narrowing a reversed or manually sorted list. */
+internal fun indexedEpisodes(line: Line, query: String, reverse: Boolean,
+                             order: EpisodeOrder = line.episodeIndex.original): List<Int> {
     val text = query.trim()
     val number = text.toIntOrNull()
-    val filtered = line.episodes.indices.filter {
-        if (number == null) line.episodes[it].name.contains(text,true) else it + 1 == number
+    val filtered = when {
+        text.isEmpty() -> order.indices
+        number != null -> line.episodeIndex.matchNumber(order.indices,number)
+        else -> order.indices.filter { line.episodes[it].name.contains(text,true) }
     }
     return if (reverse) filtered.asReversed() else filtered
 }
 
-internal fun episodeDisplayName(name: String): String {
+private val variant = Regex("""(?:国语|粤语|日语|英语|双语|原声|配音|中字|双字|无字|杜比视界|杜比|蓝光|原画|4K|8K|(?:480|720|1080|1440|2160)[pP]|HDR10\+?|HDR|DV|HEVC|AVC)""",RegexOption.IGNORE_CASE)
+private val fileSuffix = Regex("""\.(?:mkv|mp4|ts|m2ts|webm|mov|avi|flv|wmv|rmvb|m4v|m3u8|mpg|mpeg)$""",RegexOption.IGNORE_CASE)
+private val titleSpace = Regex("""\s+""")
+
+/** Bound the card height and retain the differentiating suffix of long filenames.
+ * Use code points so a CJK extension or emoji cannot be split in half. */
+private fun String.middleLabel(head: Int, tail: Int): String {
+    if (codePointCount(0,length) <= head + tail + 1) return this
+    return substring(0,offsetByCodePoints(0,head)).trimEnd() + "…" +
+        substring(offsetByCodePoints(length,-tail)).trimStart()
+}
+
+internal data class EpisodeCell(val index: Int, val label: String, val columns: Int)
+
+/** Estimate the two lines using the current type size. Avoid a separate text
+ * layout pass for each item when progress, focus or selection changes. */
+private fun episodeUnits(label: String): Float {
+    var line = 0f
+    var longest = 0f
+    var at = 0
+    while (at < label.length) {
+        val code = label.codePointAt(at)
+        at += Character.charCount(code)
+        if (code == 10) { longest = maxOf(longest,line); line = 0f; continue }
+        line += when {
+            code == 32 || code in 44..46 || code == 183 -> .32f
+            code in 65..90 -> .73f
+            code < 128 -> .60f
+            else -> 1f
+        }
+    }
+    return if (longest > 0f) maxOf(longest,line) else if (line <= 10f) line else maxOf(10f,line*.59f)
+}
+
+internal fun episodeRows(labels: List<Pair<Int,String>>, columns: Int, cellDp: Float, emDp: Float): List<List<EpisodeCell>> {
+    require(columns > 0 && cellDp > 0)
+    val rows=mutableListOf<List<EpisodeCell>>()
+    var row=mutableListOf<EpisodeCell>()
+    var free=columns
+    for ((index,label) in labels) {
+        val needed=episodeUnits(label)*emDp + 14f
+        val span=kotlin.math.ceil((needed+8f)/(cellDp+8f)).toInt().coerceIn(1,columns)
+        if (span > free) {
+            // Fill any small remainder with the widest title. Preserve the
+            // sequence for keyboard focus, reversed order and filtered lists.
+            if (free > 0) {
+                val widest=row.indices.maxBy { row[it].columns }
+                row[widest]=row[widest].copy(columns=row[widest].columns+free)
+            }
+            rows.add(row)
+            row=mutableListOf()
+            free=columns
+        }
+        row.add(EpisodeCell(index,label,span))
+        free-=span
+    }
+    if (row.isNotEmpty()) rows.add(row)
+    return rows
+}
+
+internal fun episodeDisplayName(name: String, wide: Boolean = false): String {
+    val file = cloudFileParts(name)?.first
+    val clean = (file ?: name).replace(titleSpace," ").trim().replace(fileSuffix,"").ifBlank { name }
     val key = episodeKey(name).split(':')
-    if (key.size != 3 || key[0] != "episode") return name
-    return if (key[1] == "1") "第 ${key[2]} 集" else "第 ${key[1]} 季 · 第 ${key[2]} 集"
+    if (key.size != 3 || key[0] != "episode") return if (wide) clean.middleLabel(15,16) else clean.middleLabel(9,10)
+    val episode = if (key[1] == "1") "第 ${key[2]} 集" else "第 ${key[1]} 季 · 第 ${key[2]} 集"
+    if (clean.length <= 14 && clean.contains('第') && clean != "第${key[2]}集") return clean
+    val notes = variant.findAll(clean).map { it.value }.distinct().take(3).joinToString(" ")
+    if (notes.isNotBlank()) return episode + "\n" + notes
+    if (file != null) cloudFileSize(file)?.let { return episode + "\n" + it }
+    return if (clean.length > 16) episode + "\n" + (if (wide) clean.middleLabel(7,9) else clean.middleLabel(4,6)) else episode
 }
 
 @Composable private fun EpisodeButton(title: String, current: Boolean, progress: Float,
@@ -53,7 +123,7 @@ internal fun episodeDisplayName(name: String): String {
             selected = current
             if (progress > 0f) stateDescription = if (progress >= 1f) "已看完" else "已看 ${(progress*100).toInt()}%"
         }.combinedClickable(enabled = enabled,role = Role.Button,onClick = click,onLongClick = longClick),contentAlignment = Alignment.Center) {
-        Text(title,Modifier.padding(vertical = 10.dp,horizontal = 6.dp),maxLines = Int.MAX_VALUE,overflow = TextOverflow.Clip,
+        Text(title,Modifier.padding(vertical = 10.dp,horizontal = 6.dp),maxLines = 2,textAlign = TextAlign.Center,overflow = TextOverflow.Ellipsis,
             style = typography.labelMedium,fontWeight = if (current) FontWeight.Bold else FontWeight.Medium,
             color = when { !enabled -> palette.onSurfaceVariant.copy(.5f); current -> LocalDaylight.current.onChoice; else -> palette.onSurface })
         if (progress > 0f) Box(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(3.dp).padding(horizontal = 8.dp)) {
@@ -63,7 +133,7 @@ internal fun episodeDisplayName(name: String): String {
 }
 
 @Composable internal fun EpisodeShelf(model: CinemaModel, film: Film, lineIndex: Int, current: Int,
-                                      selection: Set<Int>? = null, locked: Set<Int> = emptySet(),
+                                      selection: Set<Int>? = null, locked: Set<Int> = emptySet(), allowSort: Boolean = true,
                                       onPlay: (Int) -> Unit) {
     val line = film.lines.getOrNull(lineIndex) ?: return
     var fullName by remember(film.identity,lineIndex) { mutableStateOf<String?>(null) }
@@ -75,8 +145,10 @@ internal fun episodeDisplayName(name: String): String {
         val label = episode.name.trim().removePrefix("第").removeSuffix("集").trim()
         label.toIntOrNull() == index + 1
     } }
-    val collection = remember(line, text, reverse) { indexedEpisodes(line,text,reverse) }
-    var page by rememberSaveable(film.identity, lineIndex, current, reverse, text) {
+    val order = if (allowSort) rememberEpisodeOrder(model,film,lineIndex) else line.episodeIndex.original
+    val sortable = allowSort && selection == null && line.episodes.size > 1
+    val collection = remember(line, text, reverse, order) { indexedEpisodes(line,text,reverse,order) }
+    var page by rememberSaveable(film.identity, lineIndex, current, reverse, text, order) {
         mutableIntStateOf(collection.indexOf(current).coerceAtLeast(0) / groupSize)
     }
     val segments = (collection.size + groupSize - 1) / groupSize
@@ -89,13 +161,13 @@ internal fun episodeDisplayName(name: String): String {
     fun segment(index: Int): String {
         val first = index * groupSize
         val last = minOf(first + groupSize - 1,collection.lastIndex)
-        return "${collection[first]+1}–${collection[last]+1}"
+        return "${order.position(collection[first])+1}–${order.position(collection[last])+1}"
     }
     val layout = LocalLayout.current
     val font = LocalDensity.current.fontScale
     BoxWithConstraints(Modifier.fillMaxWidth()) {
         val span = maxWidth.value / font.coerceAtLeast(1f)
-        val required = (if (segments > 1) 299f else 219f) + (if(selection != null) 52f else 0f) +
+        val required = (if (segments > 1) 299f else 219f) + (if(selection != null) 52f else if (sortable) 48f else 0f) +
             (if(collection.size >= 1000 || layout.tv) 44f else 0f)
         val divided = span < required
         val detail: @Composable RowScope.() -> Unit = {
@@ -121,6 +193,7 @@ internal fun episodeDisplayName(name: String): String {
                 search = !search
                 if (!search) text = ""
             }
+            if (sortable) EpisodeSortButton(model,film,lineIndex,order)
             if (line.episodes.size > 1) TextButton({ reverse = !reverse },Modifier.focusRing().heightIn(min = 48.dp),
                 colors = ButtonDefaults.textButtonColors(contentColor = palette.onSurfaceVariant),contentPadding = PaddingValues(5.dp)) {
                 Icon(Icons.Outlined.SwapVert,null,Modifier.size(18.dp))
@@ -136,21 +209,30 @@ internal fun episodeDisplayName(name: String): String {
     if (search) Field("输入集号或集名", text,limit = 60) { text = it }
     if (shown.isEmpty()) Hint("没找到这一集","清除搜索") { text = "" }
     else BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val min = (if (standard && selection == null) { if (layout.tv) 68.dp else 52.dp } else if (shown.any { line.episodes[it].name.length > 6 }) 154.dp else 69.dp) *
-            LocalDensity.current.fontScale.coerceIn(1f,2f)
-        val cols = ((maxWidth + 8.dp)/(min + 8.dp)).toInt().coerceIn(1,if(layout.tablet) 9 else 6)
+        val numeric = standard && selection == null
+        val labels = remember(line,shown,numeric) {
+            shown.map { i -> i to if (numeric) (i+1).toString() else episodeDisplayName(line.episodes[i].name,wide=true) }
+        }
+        val size = with(LocalDensity.current) { typography.labelMedium.fontSize.toDp().value }
+        // Reserve a consistent column for the common two-line number/size
+        // format. Only genuinely longer labels need to span adjacent cells.
+        val compact = (if (layout.tv) 74.dp else if (numeric) 52.dp else 68.dp) * font.coerceIn(1f,2f)
+        val min = if (labels.count { '\n' in it.second }*2 >= labels.size) maxOf(compact,(size*5.5f+14f).dp) else compact
+        val cols = ((maxWidth + 8.dp)/(min + 8.dp)).toInt().coerceIn(1,if(layout.tablet || layout.tv) 9 else 6)
+        val step = (maxWidth + 8.dp)/cols
+        val rows = remember(labels,cols,step,size) { episodeRows(labels,cols,(step.value-8f).coerceAtLeast(1f),size) }
         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            shown.chunked(cols).forEach { row ->
-                Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    row.forEach { i ->
+            rows.forEach { row ->
+                Row(Modifier.fillMaxWidth(),horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    row.forEach { (i,title,span) ->
                         val name = line.episodes[i].name
                         val watched = remember(name,film.identity,record) { record.read(film.identity,name) }
-                        EpisodeButton(if (i in locked) "已添加" else if (standard && selection == null) (i+1).toString() else episodeDisplayName(name), selection?.contains(i) ?: (i == current),
+                        EpisodeButton(if (i in locked) "已添加" else title, selection?.contains(i) ?: (i == current),
                             if (selection != null) 0f else if (watched.finished) 1f else watched.progress,
-                            Modifier.weight(1f).semantics { contentDescription = name },i !in locked && (selection != null || !model.preparingPlayback || i != current),
+                            Modifier.width((step*span-8.dp).coerceAtLeast(1.dp)).semantics { contentDescription = name },i !in locked && (selection != null || !model.preparingPlayback || i != current),
                             longClick = { fullName = name }) { onPlay(i) }
                     }
-                    repeat(cols-row.size) { Spacer(Modifier.weight(1f)) }
                 }
             }
         }
@@ -160,6 +242,7 @@ internal fun episodeDisplayName(name: String): String {
 @Composable internal fun SaveEpisodes(model: CinemaModel, state: DetailState, dismiss: () -> Unit) {
     val context = LocalContext.current
     val line = state.film.lines.getOrNull(state.line) ?: return
+    val order = rememberEpisodeOrder(model,state.film,state.line)
     var selected by remember { mutableStateOf(setOf(state.index)) }
     var locked by remember { mutableStateOf(emptySet<Int>()) }
     var ready by remember { mutableStateOf(false) }
@@ -185,7 +268,7 @@ internal fun episodeDisplayName(name: String): String {
         Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
             Text(line.name,Modifier.weight(1f),color = palette.onSurfaceVariant,maxLines = 1,overflow = TextOverflow.Ellipsis)
             TextButton({ selected = emptySet() }) { Text("清空") }
-            TextButton({ selected = (selected + (state.index until line.episodes.size).filterNot { it in locked }.take(5)) - locked },
+            TextButton({ selected = (selected + order.indices.drop(order.position(state.index)).filterNot { it in locked }.take(5)) - locked },
                 enabled = ready) { Text("从当前选 5 集") }
         }
         val adaptive = remember(line) { line.episodes.any { it.url.substringBefore('?').substringAfterLast('.').lowercase() in setOf("m3u8","mpd") } }
@@ -206,7 +289,7 @@ internal fun episodeDisplayName(name: String): String {
         }
         Action("加入下载 · ${selected.size} 集",Icons.Outlined.Download,true,enabled = ready && selected.isNotEmpty(),
             modifier = Modifier.fillMaxWidth()) {
-            val items = selected.sorted().map { Playback(state.film,state.line,it,headers = model.catalog.find(state.film.site)?.headers.orEmpty()) }
+            val items = order.indices.filter { it in selected }.map { Playback(state.film,state.line,it,headers = model.catalog.find(state.film.site)?.headers.orEmpty()) }
             dismiss()
             model.work {
                 if (items.size > 1) model.alert("正在读取 ${items.size} 集的清晰度")

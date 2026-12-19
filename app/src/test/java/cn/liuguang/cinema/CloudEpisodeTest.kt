@@ -19,6 +19,52 @@ class CloudEpisodeTest {
         listOf(fid,"b".repeat(32),public,token,trailer).joinToString(separator)
     private fun json(raw: String) = Base64.getEncoder().encodeToString(raw.toByteArray())
 
+    @Test fun shareFirstUsesOnlyTheOfficialShareAndFileIds() {
+        val row = listOf(public+"8",fid,parent,"原画",token+"+extra").joinToString("+")
+        for (service in listOf(Provider.UC,Provider.QUARK)) {
+            val file = requireNotNull(CloudEpisode.parse(row,service))
+            assertEquals(service.web+"s/"+public+"8",file.link.official)
+            assertEquals(fid,file.fileId)
+            assertEquals("",file.link.code)
+            assertEquals("",file.parent)
+            assertFalse(file.toString().contains(token))
+        }
+        for (bad in listOf(row.replace(fid,"too-short"),row.replace(public,"oops"),row.replace(parent,"?"),
+            row.replace("原画",""),row.replace(token,"\n"),row.substringBeforeLast(token))) {
+            assertNull(CloudEpisode.parse(bad,Provider.UC))
+        }
+        for (hint in listOf(Provider.ALI,Provider.BAIDU,Provider.DAV,null)) assertNull(CloudEpisode.parse(row,hint))
+    }
+
+    @Test fun compactDirectoryUsesOnlyOfficialShareAndFileIds() {
+        fun pack(type:String,inner:Any)=JSONObject().put("a",type).put("b",inner)
+            .put("c","metadata").put("d","display name")
+        val drive=JSONObject().put("a",fid).put("b",parent).put("c",public).put("d",token).put("e","01.mp4")
+        for (type in listOf(Provider.QUARK,Provider.UC)) {
+            val raw=pack(type.name.lowercase(),drive.toString()).toString()
+            for (entry in listOf(raw,json(raw),pack(type.name.lowercase(),drive).toString())) {
+                val found=requireNotNull(CloudEpisode.parse(entry,type))
+                assertEquals(type,found.link.provider)
+                assertEquals(fid,found.fileId)
+                assertEquals(public,found.link.id)
+                assertEquals("",found.link.code)
+                assertFalse(found.link.official.contains(token))
+                assertNull(CloudEpisode.parse(entry,null))
+                assertNull(CloudEpisode.parse(entry,Provider.BAIDU))
+            }
+            assertNull(CloudEpisode.parse(pack(type.name,drive).put("share_url","https://example.org").toString(),type))
+            assertNull(CloudEpisode.parse(pack(type.name,JSONObject(drive.toString()).put("c","../")).toString(),type))
+        }
+        val row=JSONObject().put("a",123456789012345L).put("b","/public/a.mp4").put("c",13579L)
+            .put("d","888").put("e","x".repeat(22)).put("f","a2BC").put("g","01.mp4")
+        val part=requireNotNull(CloudEpisode.parse(json(pack("baidu",row.toString()).toString()),Provider.BAIDU))
+        assertEquals("123456789012345",part.fileId)
+        assertEquals("1"+"x".repeat(22),part.link.id)
+        assertEquals("a2BC",part.link.code)
+        assertNull(CloudEpisode.parse(pack("baidu",row.put("f","a&b?")).toString(),Provider.BAIDU))
+        assertNull(CloudEpisode.parse(pack("quark",row).toString(),Provider.QUARK))
+    }
+
     @Test fun bothLayoutsIgnoreGuestSessionAndFileToken() {
         for (provider in listOf(Provider.UC,Provider.QUARK)) {
             val episode = requireNotNull(CloudEpisode.parse(columns("++",parent),provider))
@@ -105,6 +151,47 @@ class CloudEpisodeTest {
         assertNull(route(value=play.copy(cacheId="file")))
         assertNull(route(value=play.copy(stream="https://cdn.example.org/prepared")))
         assertNull(route(value=play.copy(film=base.copy(site="different"))))
+        val uc = play.copy(film=base.copy(lines=listOf(base.lines.single().copy(name="UC 网盘 · 原画"))))
+        assertNull(route(value=uc,provider=Provider.UC))
+        val implicit = JSONObject().put("provider","uc").put("fid",fid).put("pwd_id",public)
+        assertNull(route(value=Playback(singleFilm("测试",implicit.toString(),site.hash)),provider=Provider.UC))
+        fun challenge(message: String) = SitePlaybackInteractionException(site,uc,
+            JSONObject().put("type","msg").put("msg",message).toString(),false).linkedEpisode()
+        assertNull(challenge("UC 网盘请登录，会员可用"))
+        assertEquals(fid,challenge("请登录 UC 网盘")?.fileId)
+    }
+
+    @Test fun copiesAreScopedToAccountAndAnUnchangedVerifiedShare() {
+        val account = Account(Provider.QUARK,"测试")
+        val share = requireNotNull(CloudShare.parse("https://pan.quark.cn/s/$public"))
+        val file = RemoteFile(fid,"1.mkv",size=901L)
+        val key = requireNotNull(DriveCopies.index(account,share,file))
+        assertEquals(key,DriveCopies.index(account.copy(secret="rotated"),share,file))
+        assertNotEquals(key,DriveCopies.index(account.copy(id="other"),share,file))
+        assertNotEquals(key,DriveCopies.index(account,requireNotNull(CloudShare.parse("https://pan.quark.cn/s/bbbbb1111111")),file))
+        assertNotEquals(key,DriveCopies.index(account,share,file.copy(id=parent)))
+        assertNotEquals(key,DriveCopies.index(account,share,file.copy(size=200)))
+        assertNull(DriveCopies.index(account,share,file.copy(size=0)))
+        assertNull(DriveCopies.index(account.copy(type=Provider.UC),share,file))
+    }
+
+    @Test fun verifiedFileRetainsOriginalPlaylistButNeverPassesHeadersToAnotherEpisode() {
+        val a = singleFilm("测试",columns("++",parent),"catalog")
+        val series = a.copy(lines=listOf(Line("夸克",listOf(Episode("第一集","a"),Episode("第二集","b")))))
+        val start = Playback(series,index=1,start=45,savedDuration=600,headers=mapOf("Referer" to "site"))
+        val file = Playback(singleFilm("2.mkv","https://files.example.org/v","server:local"),headers=mapOf("Cookie" to "private"))
+        val current = start.withCloudFile(file)
+        assertSame(series,current.film)
+        assertEquals("第二集",current.episode.name)
+        assertEquals(45L,current.start)
+        assertEquals(600L,current.savedDuration)
+        assertEquals("server:local",current.cloudSource)
+        assertEquals("b",current.currentLine.episodes[1].url)
+        assertEquals(file.episode.url,current.episode.url)
+        assertEquals(file.headers,current.headers)
+        val next = current.selectEpisode(0,0)
+        assertEquals("a",next.episode.url)
+        assertTrue(next.headers.isEmpty() && next.cloudSource.isEmpty() && next.stream.isEmpty())
     }
 
     @Test fun onlySimpleLocalLoginNoticesCanOfferACorrespondingFile() {

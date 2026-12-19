@@ -131,6 +131,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                         TvCommand(if(fav) "已收藏" else "收藏",if(fav) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder) {
                             model.store.toggleFavorite(film)
                         }
+                        BiliDetailAccess(model,state,tv=true)
+                        TvCommand("分享",Icons.Outlined.Share) { model.shareFilm(state) }
                         TvCommand(if(site==null) "找片源" else "换源",Icons.Outlined.SwapHoriz,focusFor(TvSheet.Sources)) {
                             if(site==null) model.searchFor(film.name,"") else {
                                 sheet=TvSheet.Sources
@@ -155,9 +157,11 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                 }
             }
             if (line!=null && size>1) key(state.line) {
+                val order = rememberEpisodeOrder(model,film,state.line)
                 var choice by rememberSaveable { mutableIntStateOf(state.index) }
                 val focus = choice.coerceIn(0,size-1)
-                val row=rememberLazyListState(focus)
+                val row=rememberLazyListState(order.position(focus))
+                LaunchedEffect(order) { row.scrollToItem(order.position(focus)) }
                 val density=LocalDensity.current
                 val available=layout.width-edge*2-14.dp
                 val target=86.dp * density.fontScale.coerceIn(1f,1.6f)
@@ -166,7 +170,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                 TvCellRow(12.dp) {
                     LazyRow(Modifier.fillMaxWidth().testTag("tv-episodes"),state=row,
                         horizontalArrangement=Arrangement.spacedBy(13.dp),contentPadding=PaddingValues(horizontal = 12.dp, vertical = 10.dp)) {
-                        itemsIndexed(line.episodes) { i,episode ->
+                        itemsIndexed(order.indices,key={ _,i -> i }) { _,i ->
+                            val episode = line.episodes[i]
                             val progress = remember(revision,episode.name) { model.store.resume(film,episode.name) }
                             var hot by remember { mutableStateOf(false) }
                             val marked = state.index==i
@@ -176,8 +181,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                                 marked -> day.choice
                                 else -> Color.White.copy(.15f)
                             },tween(if(layout.reduce) 0 else 130),label="剧集焦点")
-                            val name = if(episode.name in listOf("第${i+1}集","第 ${i+1} 集")) (i+1).toString() else episode.name
-                            val sizing=if(name.toIntOrNull()!=null) Modifier.width(cell) else Modifier.widthIn(min=cell,max=maxOf(cell,238.dp))
+                            val name = if(episode.name in listOf("第${i+1}集","第 ${i+1} 集")) (i+1).toString() else remember(episode.name) { episodeDisplayName(episode.name,wide=true) }
+                            val sizing=if(name.toIntOrNull()!=null) Modifier.width(cell) else Modifier.widthIn(min=cell,max=maxOf(cell,minOf(available*.55f,380.dp*density.fontScale.coerceIn(1f,1.6f))))
                             Box(sizing.heightIn(min=62.dp)
                                 .then(if(focus==i) Modifier.focusRequester(episodes) else Modifier)
                                 .focusProperties { up=returnFocus.getValue(if(film.lines.size>1) TvSheet.Line else TvSheet.Episodes) }
@@ -185,7 +190,7 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                                 .focusRing(controlRadius,Optic.Cinema).clip(controlRadius).background(bg)
                                 .semantics { selected=marked; contentDescription=episode.name }
                                 .clickable(role=Role.Button) { start(i) },contentAlignment=Alignment.Center) {
-                                Text(name,Modifier.padding(horizontal=19.dp,vertical=9.dp),style=typography.titleLarge,
+                                Text(name,Modifier.padding(horizontal=19.dp,vertical=9.dp),style=typography.titleLarge,textAlign=androidx.compose.ui.text.style.TextAlign.Center,
                                     color=if(hot) ink else if(marked) day.onChoice else pearl,maxLines=2,overflow=TextOverflow.Ellipsis)
                                 if(progress.progress>0f && !progress.finished)
                                     Box(Modifier.matchParentSize(),contentAlignment=Alignment.BottomCenter) {

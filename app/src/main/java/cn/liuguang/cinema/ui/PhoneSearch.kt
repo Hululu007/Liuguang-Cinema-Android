@@ -143,11 +143,22 @@ import org.json.JSONArray
         }
         groups
     }
-    val suggestions = remember(model.page,term,model.searchScope,model.searchSubset) {
-        (model.page.current.films + model.page.home.films).asSequence()
-            .filter { matchesScope(it.site,model.searchScope,model.searchSubset) }
-            .filter { term.isBlank() || it.name.contains(term,true) || it.actor.contains(term,true) || it.director.contains(term,true) }
-            .distinctBy { it.identity }.take(9).toList()
+    val suggestions = key(model.page,term,model.searchScope,model.searchSubset,input) {
+        val page = model.page
+        val scope = model.searchScope
+        val subset = model.searchSubset
+        val rows by produceState<List<Film>>(emptyList()) {
+            if (input) value = withContext(Dispatchers.Default) {
+                val pool = (page.current.films.asSequence() + page.home.films.asSequence())
+                    .filter { matchesScope(it.site,scope,subset) }.distinctBy { it.identity }
+                if (term.isBlank()) pool.take(9).toList() else {
+                    val matcher = SearchRelevance(term)
+                    pool.take(500).map { it to matcher.score(it) }.filter { it.second > 0 }
+                        .sortedByDescending { it.second }.take(9).map { it.first }.toList()
+                }
+            }
+        }
+        rows
     }
     val usable = layout.width - layout.safeTv*2
     val split = layout.rail && usable >= 684.dp && scopes.isNotEmpty()

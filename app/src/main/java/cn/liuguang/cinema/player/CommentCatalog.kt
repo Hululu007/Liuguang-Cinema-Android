@@ -15,9 +15,13 @@ internal enum class CommentSource(val label: String) {
     Iqiyi("爱奇艺"), Tencent("腾讯视频"), Bili("哔哩哔哩"), Dandan("弹弹play"),
     Aiyifan("爱壹帆"), Renren("人人")
 }
-internal data class CommentEpisode(val id: String, val title: String, val number: Int?)
+internal data class CommentEpisode(val id: String, val title: String, val number: Int?, val durationMs:Long=0L)
 internal data class CommentSeries(val source: CommentSource, val id: String, val title: String,
-    val year: String, val embedded: List<CommentEpisode>)
+    val year: String, val embedded: List<CommentEpisode>, val kind:CommentKind=CommentKind.Unknown,
+    val total:Int=0) {
+    val description get() = listOf(source.label,kind.label,year.takeIf { it!=id }.orEmpty(),
+        if (total>0) "共${total}集" else "").filter(String::isNotBlank).distinct().joinToString(" · ")
+}
 internal data class CommentMatch(val source: CommentSource, val episode: CommentEpisode, val title: String)
 internal data class CommentResults(val shows: List<CommentSeries>, val failures: Map<CommentSource,String>) {
     val unavailable get() = failures.keys
@@ -35,6 +39,8 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
             follow = false, singleAttempt = body != null || headers.containsKey("X-Signature")).bytes
     },
     private val relay: () -> String = { "" }) {
+    internal var archive: CommentArchive.Session? = null
+    internal var health: CommentHealth? = null
     companion object {
         const val KEY = "comments.dandan"
         const val RELAY_KEY = "comments.dandan.relay"
@@ -255,7 +261,7 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                 val list = iqiyi(album.objects("videoinfos"))
                 if (!numeric.matches(key) && list.isEmpty()) return@mapNotNull null
                 CommentSeries(source,key.ifBlank { list.first().id },clean(album.text("albumTitle")),
-                    clean(album.text("releaseDate").take(4)),list)
+                    CommentMetadata.year(album.text("releaseDate")),list,CommentKind.read(album.text("channelName")),album.optInt("totalNumber").takeIf { it in 1..9999 } ?: 0)
             }
         }
         CommentSource.Tencent -> {
@@ -279,7 +285,7 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                     return@mapNotNull null
                 val label = clean(card.text("title"))
                 if (extra.containsMatchIn(label)) return@mapNotNull null
-                CommentSeries(source,cid,label,clean(card.text("year").take(4)).takeUnless { it == "0" }.orEmpty(),list)
+                CommentSeries(source,cid,label,CommentMetadata.year(card.text("year")),list,CommentKind.read(card.text("typeName")+" "+card.text("type")),CommentMetadata.total(card.text("updateInfo")))
             }
         }
         CommentSource.Dandan -> json(source,urlParams("$DD/api/v2/search/episodes","anime" to query,"v2" to true))
@@ -288,7 +294,7 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                     episode(row.text("episodeId").takeIf(numeric::matches),row.text("episodeTitle"))
                 }
                 if (list.isEmpty()) null else CommentSeries(source,show.text("animeId").ifBlank { list.first().id },
-                    clean(show.text("animeTitle")),clean(show.text("typeDescription")),list)
+                    clean(show.text("animeTitle")),CommentMetadata.year(show.text("year")),list,CommentKind.read(show.text("typeDescription")))
             }
         CommentSource.Bili -> {
             if (!biliId.matches(query)) {
@@ -296,10 +302,12 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                 if (result.optInt("code")!=0) throw UserProblem("公开搜索暂不可用，可手动输入节目编号")
                 result.getJSONObject("data").objects("result").asSequence()
                     .filter { it.text("result_type") in setOf("media_bangumi","media_ft") }
-                    .flatMap { it.objects("data") }.take(12).mapNotNull { entry ->
+                    .flatMap { section -> section.objects("data").asSequence().map { it to section.text("result_type") } }
+                    .take(16).mapNotNull { (entry,section) ->
                         val season=entry.text("season_id").takeIf(numeric::matches) ?: return@mapNotNull null
                         CommentSeries(source,"ss"+season,clean(entry.text("title")),
-                            entry.text("pubtime").takeIf { it.length==4 }.orEmpty(),emptyList())
+                            CommentMetadata.biliYear(entry),emptyList(),CommentMetadata.biliKind(entry,section),
+                            CommentMetadata.total(entry.text("index_show")))
                     }.toList()
             } else {
             val season = query.startsWith("ss")
@@ -309,11 +317,16 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
                 else -> "$BILI/x/web-interface/view?bvid=$query"
             }
             val row = json(source,url).getJSONObject(if (season) "result" else "data")
+            if (season && row.has("season_id") && row.text("season_id")!=query.drop(2)) throw UserProblem("弹幕节目已变化，请重新匹配")
             val list = row.objects(if (season) "episodes" else "pages").take(500).mapNotNull { ep ->
                 if (extra.containsMatchIn(ep.text("badge"))) null else episode(ep.text("cid").takeIf(numeric::matches),
-                    if (season) ep.text("title") + " " + ep.text("long_title") else ep.text("part"),ep.optInt("page"))
+                    if (season) ep.text("title") + " " + ep.text("long_title") else ep.text("part"),ep.optInt("page"))?.copy(
+                        durationMs = (if (season) ep.optLong("duration") else ep.optLong("duration") * 1000L).coerceIn(0L,86_400_000L))
             }
-            listOf(CommentSeries(source,query,clean(row.text("title")),query,list))
+            val total=row.optInt("total").takeIf { it in 1..9999 } ?: if (row.optInt("is_finish")==1 ||
+                row.optJSONObject("publish")?.optInt("is_finish")==1) list.size else 0
+            listOf(CommentSeries(source,query,clean(row.text("title")),CommentMetadata.biliYear(row),list,
+                CommentMetadata.biliKind(row),total))
             }
         }
     }
@@ -335,6 +348,15 @@ internal class CommentCatalog(private val credentials: () -> String = { "" },
         if (row.text("isTrailer") in setOf("true","1") || row.text("is_trailer") in setOf("true","1")) return null
         return episode(row.text("vid").ifBlank { row.text("id") },row.text("title").ifBlank { row.text("play_title") })
     }
+    suspend fun forMatching(show: CommentSeries, preferred:Int?):CommentSeries? {
+        if (show.source != CommentSource.Bili || !show.id.startsWith("ss") || show.embedded.isNotEmpty())
+            return show.copy(embedded=episodes(show,preferred))
+        val full=withContext(Dispatchers.Default) { lookup(show.source,show.id).singleOrNull() } ?: return null
+        return full.copy(title=full.title.ifBlank { show.title },year=full.year.ifBlank { show.year },
+            kind=full.kind.takeUnless { it==CommentKind.Unknown } ?: show.kind,
+            total=full.total.takeIf { it>0 } ?: show.total)
+    }
+
     suspend fun episodes(show: CommentSeries, preferred: Int?, all: Boolean = false): List<CommentEpisode> = withContext(Dispatchers.Default) {
         val known = show.embedded
         if (!all && (preferred != null && known.any { it.number == preferred } || preferred == null && known.isNotEmpty()))

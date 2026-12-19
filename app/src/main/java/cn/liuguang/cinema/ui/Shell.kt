@@ -80,6 +80,19 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
     val notices = remember { SnackbarHostState() }
     val holder = rememberSaveableStateHolder()
     val player = model.screen == Screen.Player
+    val browsing = !player && model.playingVisible && model.playback?.audio==false
+    val inline = if (browsing) {
+        val revision by model.store.revision.collectAsState()
+        remember(revision) { model.store.flag("player.inline",true) }
+    } else false
+    LaunchedEffect(browsing,inline) {
+        if (browsing && !inline) {
+            // Disabling the inline player must not leave an invisible video running.
+            if (Screen.Player in model.stack) {
+                PlaybackService.instance.value?.let { it.persist(); it.player.pause() }
+            } else model.endVideo()
+        }
+    }
     val atRoot = model.stack.size == 1
     val headerNotice = !layout.tv && layout.wide && model.screen == Screen.Home && !activity.inPip &&
         (notices.currentSnackbarData?.visuals?.message?.length ?: 0) <= 14 && androidx.compose.ui.platform.LocalDensity.current.fontScale <= 1.24f
@@ -100,6 +113,7 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
     }
     val keyShortcuts = Modifier.onPreviewKeyEvent {
         if (it.type != KeyEventType.KeyDown || player) false else when {
+            inline && it.key==Key.Menu -> { model.returnToPlayer(); true }
             layout.tv && model.screen == Screen.Search && it.key in listOf(Key.Search,Key.Escape) -> false
             (it.isCtrlPressed && it.key in listOf(Key.K, Key.F)) || it.key == Key.Search -> { model.go(Screen.Search); true }
             it.key == Key.F5 && model.screen == Screen.Home -> { model.load(); true }
@@ -287,8 +301,7 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
     }
     Box(Modifier.fillMaxSize().then(keyShortcuts).then(frame)) {
         if (!model.ready) CircularProgressIndicator(Modifier.align(Alignment.Center))
-        else if (player) PlayerScreen(model, activity)
-        else Row(Modifier.fillMaxSize()) {
+        else if (!player) Row(Modifier.fillMaxSize()) {
             Column(Modifier.weight(1f).then(if(tvRoot && !tvHome) Modifier.padding(top=layout.tvBarHeight) else Modifier)) {
                 Box(Modifier.weight(1f)) {
                     Box(Modifier.fillMaxSize().onPlaced { menus.container = it }) {
@@ -398,6 +411,10 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
         if (model.ready && tvRoot && tvFocus != null) {
             Box(if (tvHome) Modifier else safeFrame) { TvNavigation(model,tvFocus) }
         }
+        if (model.ready && (player || inline)) {
+            val offset=if (dock) dockHeight.value.takeIf { it>0.dp } ?: 85.dp else 0.dp
+            VideoStage(model,activity,inline && !activity.inPip,offset)
+        }
         if (model.picker) SourcePicker(model)
         if (model.promptTvPush) TvPushDialog(model)
         if (model.ready && !activity.inPip && !player) model.wallpaper?.let { film ->
@@ -405,7 +422,13 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
         }
         if (model.ready && !activity.inPip && !player) model.directoryRequest?.let { DirectoryReview(model,it) }
         if (model.ready && !activity.inPip && !player) model.biliVerification?.let { BiliVerificationSheet(model, it) }
-        if (model.ready && !activity.inPip && !player) model.spiderAction?.let { SpiderActionSheet(model, it) }
+        if (model.ready && !activity.inPip) model.spiderAction?.let { SpiderActionSheet(model, it) }
+        if (model.ready && !activity.inPip) model.biliPrompt?.let { prompt ->
+            key(prompt) { BiliAuthorization(model,prompt,activity) }
+        }
+        if (model.ready && !activity.inPip) model.outgoingShare?.let { draft ->
+            key(draft) { OutgoingShareSheet(model,draft,activity) }
+        }
         val shared = model.viewingShare
         if (shared != null) key(shared) { ShareSheet(model,shared) }
         else if (model.pendingShare.isNotEmpty() && CloudShare.parse(model.pendingShare) != null) {
@@ -448,6 +471,7 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
                 }
             }
         }
+        if (model.ready && !activity.inPip) SiteAccountDialogs(model)
         if (!activity.inPip && !headerNotice) {
             if(tvHome) SnackbarHost(notices,Modifier.align(Alignment.CenterEnd).padding(end=layout.safeTv)
                 .widthIn(max=layout.width*.42f))

@@ -419,6 +419,41 @@ class DirectoryCompatibilityTest {
         assertFalse(DirectoryPlaceholder.isPlaceholder("""{"list":[{"vod_id":"7","vod_name":"真实影片","vod_remarks":"字幕加载中"}]}"""))
     }
 
+    @Test fun nativeRecommendationsCanFinishWhilePrimaryStillReportsLoading() {
+        val status = """{"list":[{"vod_name":"爬虫加载中，请稍等","vod_id":"loading"}]}"""
+        val valid = """{"data":{"list":[{"vod_name":"原生推荐","vod_id":"8"}]}}"""
+        assertEquals(status,DirectoryHome.merge(status) { error("not until last attempt") })
+        var tries = 0
+        assertEquals(valid,DirectoryHome.merge(status,lastAttempt=true) { tries++; valid })
+        assertEquals(1,tries)
+        for (fallback in listOf(status,"{}", "not-json", """{"code":403,"list":[{"vod_name":"test","vod_id":"7"}]}""")) {
+            assertEquals(status,DirectoryHome.merge(status,lastAttempt=true) { fallback })
+        }
+        assertThrows(InterruptedException::class.java) {
+            DirectoryHome.merge(status,lastAttempt=true) { throw InterruptedException() }
+        }
+        val denied = """{"code":403,"data":$status}"""
+        assertNull(DirectoryPlaceholder.status(denied))
+        assertThrows(UserProblem::class.java) { CatalogCodec.parse(denied,site.hash) }
+        for (tip in listOf("组件读取失败","插件读取失败","爬虫读取失败")) {
+            assertEquals(DirectoryFault.UPDATE,DirectoryPlaceholder.status(tip))
+            assertEquals(tip,DirectoryHome.merge(tip,lastAttempt=true) { error("not a loading state") })
+        }
+    }
+
+    @Test fun mixedDirectoryNoticesDontBecomeFilmsOrHideSignInActions() {
+        val loading = JSONObject().put("vod_id","0").put("vod_name","爬虫加载中")
+        val failure = JSONObject().put("vod_id","1").put("vod_name","组件读取失败")
+        val retry = JSONObject(failure.toString()).put("vod_id","2").put("vod_remarks","点击登录")
+        val movie = JSONObject().put("vod_id","3").put("vod_name","原站").put("vod_remarks","正在加载")
+        val text = """{"list":[$loading,$retry,$movie,$failure]}"""
+        assertNull(DirectoryPlaceholder.status(text))
+        assertEquals(listOf("2","3"),CatalogCodec.parse(text,site.hash).films.map { it.id })
+        assertNull(DirectoryPlaceholder.status("""{"list":[$retry]}"""))
+        assertThrows(UserProblem::class.java) { CatalogCodec.parse("""{"list":[$loading]}""",site.hash) }
+        assertNull(DirectoryPlaceholder.status("组件读取失败，请打开官网验证"))
+    }
+
     @Test fun onlyUnambiguousLoadFailuresSurfaceWithoutAnotherBusyWait() {
         val title = "组件加载失败"
         val row = JSONObject().put("vod_name",title).put("vod_id","error")

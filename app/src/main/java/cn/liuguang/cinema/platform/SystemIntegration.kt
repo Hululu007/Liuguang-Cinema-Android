@@ -264,12 +264,12 @@ object SystemIntegration {
             PermissionStatus(PERM_MEDIA_VISUAL, "照片和视频权限", visual, when {
                 fullVisual -> "已允许访问照片和视频，用于离线缓存、相册二维码与本地播放"
                 visual -> "已允许部分照片和视频，可点击补充完整授权"
-                else -> "用于保存/读取下载视频、缓存媒体与相册二维码"
+                else -> "可按需读取照片与视频，也可单独打开媒体文件"
             }),
             PermissionStatus(PERM_MEDIA_AUDIO, "音乐和音频权限", audio,
-                if (audio) "已允许访问本地音频，支持音频缓存与离线音乐播放" else "用于离线音频缓存与本地音乐播放"),
+                if (audio) "已允许访问本地音频，支持音频缓存与离线音乐播放" else "按需读取本机音乐，也可单独选择音频文件"),
             PermissionStatus(PERM_FILES, "下载与本地文件目录", files,
-                if (files) "已就绪，支持下载服务、缓存与本地文件目录授权" else "授权媒体权限或选择存储目录以启用下载与缓存服务"),
+                if (files) "可访问已授权的文件或目录。应用内缓存独立保存。" else "需要导出或访问外部文件时再选择目录。应用内下载和缓存可以直接使用。"),
             PermissionStatus(PERM_BATTERY, "电池优化白名单", battery,
                 if (battery) "已忽略电池优化，后台联动与下载更稳定" else "建议设为无限制，避免后台被省电策略清理"),
             PermissionStatus(PERM_CAMERA, "相机权限", camera,
@@ -277,16 +277,16 @@ object SystemIntegration {
             PermissionStatus(PERM_BLUETOOTH, "蓝牙权限", bluetooth,
                 if (bluetooth) "用于电脑联动蓝牙通道" else "未允许，蓝牙联动不可用；局域网与数据线不受影响"),
             PermissionStatus(PERM_LOCAL_NETWORK, "局域网权限", local,
-                if (local) "允许访问本机局域网中的媒体与联动设备" else "Android 16+ 需要允许本地网络访问"),
+                if (local) "允许访问本机局域网中的媒体与联动设备" else "使用投屏、局域网推送或网络媒体库时再授权"),
             PermissionStatus(PERM_OVERLAY, "悬浮窗权限", overlay,
-                if (overlay) "已允许在其他应用上层显示" else "可选，用于部分悬浮播放场景"),
+                if (overlay) "已允许在其他应用上层显示" else "应用内小窗、系统画中画和通知均无需此权限"),
             PermissionStatus(PERM_INSTALL, "安装未知应用", install,
                 if (install) "已允许安装应用更新" else "需要允许安装来源，才能更新离线安装包")
         )
     }
 
     private fun granted(context: Context, permission: String): Boolean =
-        ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
+        runCatching { ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
     /** True when this device can show the authorization completion Heads-Up banner. */
     fun notificationPermissionGranted(context: Context): Boolean =
@@ -343,8 +343,30 @@ object SystemIntegration {
         true
     }.getOrDefault(false)
 
-    private fun openFallback(context: Context, primary: Intent, fallback: Intent = appDetails(context)): Boolean =
-        launch(context, primary) || launch(context, fallback)
+    // TV firmware can expose a settings activity that refuses the launch. Attempt
+    // only the user-approved settings surfaces, ending at the device settings hub.
+    internal fun <T> firstAvailable(choices: List<T>, open: (T)->Boolean): Boolean {
+        for (choice in choices) {
+            try { if (open(choice)) return true }
+            catch (_: RuntimeException) { /* Removed, vendor-restricted or unsupported activity. */ }
+        }
+        return false
+    }
+    private fun openFallback(context: Context, primary: Intent? = null): Boolean {
+        val choices=listOfNotNull(primary,appDetails(context),Intent(Settings.ACTION_MANAGE_APPLICATIONS_SETTINGS),
+            Intent(Settings.ACTION_SETTINGS))
+        return firstAvailable(choices) { launch(context,it) }
+    }
+    fun openApplicationSettings(context: Context): Boolean = openFallback(context)
+    fun hasDeviceFeature(context: Context, feature: String): Boolean? =
+        runCatching { context.packageManager.hasSystemFeature(feature) }.getOrNull()
+    fun unsupported(context: Context, key: String): String? = when {
+        key==PERM_CAMERA && hasDeviceFeature(context,PackageManager.FEATURE_CAMERA_ANY)==false ->
+            "设备没有报告相机。可用手机扫码推送，也可以直接输入地址或配对串。"
+        key==PERM_BLUETOOTH && hasDeviceFeature(context,PackageManager.FEATURE_BLUETOOTH)==false ->
+            "设备没有报告蓝牙。可改用局域网或数据线联动。"
+        else -> null
+    }
 
     fun appDetails(context: Context): Intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
         Uri.parse("package:${context.packageName}")).apply {
@@ -359,7 +381,7 @@ object SystemIntegration {
         for (component in candidates) {
             if (launch(context, Intent().setComponent(component))) return true
         }
-        return launch(context, appDetails(context))
+        return openApplicationSettings(context)
     }
 
     fun openPermissionsEditor(context: Context): Boolean {
@@ -424,10 +446,8 @@ object SystemIntegration {
         PERM_BATTERY -> openBatterySettings(context)
         PERM_OVERLAY -> openOverlaySettings(context)
         PERM_INSTALL -> openInstallSettings(context)
-        else -> licenseOrDetails(context)
+        else -> openApplicationSettings(context)
     }
-
-    private fun licenseOrDetails(context: Context): Boolean = launch(context, appDetails(context))
 
     /** One-tap widget pinning; returns provider simple names that were accepted by the launcher. */
     fun pinWidgets(context: Context, both: Boolean = true): List<Pair<String, Boolean>> {

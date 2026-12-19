@@ -63,6 +63,9 @@ internal class LocalDirectoryFlights(private val scope: CoroutineScope, parallel
 class Catalog(context: Context, private val store: Vault) {
     private val appContext = context.applicationContext ?: context
     private val host = DirectoryHost(context, store)
+    internal val siteAccounts get() = host.accounts
+    internal fun siteGrant(site: Site): String? =
+        if (find(site.hash) === site && SiteAccounts.eligible(site)) host.trustedDigest(site) else null
     private val curated = CuratedDirectory()
     private val bili = BiliDirectory()
     internal fun biliDirectory(): BiliDirectory = bili
@@ -253,87 +256,32 @@ class Catalog(context: Context, private val store: Vault) {
 
     private suspend fun read(roots: List<String>, raw: String?, name: String): ImportResult = withContext(Dispatchers.IO) {
         load()
-        data class Document(val address: String, val inline: String?, val title: String,
-                            val input: Int, val fromPeer: Boolean)
-        val pending = ArrayDeque<Document>()
-        // A refresh of a synchronized subscription must retain its network boundary.
         val originals = entries.value.associateBy { it.origin }
-        val linkedOrigins = originals.values.filter { it.fromPeer }.map { it.origin }.toHashSet()
-        roots.forEachIndexed { index,address ->
-            pending.add(Document(address,raw,name,index+1,address in linkedOrigins))
-        }
-        val seen = roots.toMutableSet()
-        val unread = mutableListOf<Int>()
-        val accepted = mutableListOf<Repository>()
-        var failed = 0
-        var used = 0L
-        while (pending.isNotEmpty()) {
-            ensureActive()
-            val batch = List(minOf(pending.size,16)) { pending.removeFirst() }
-            // Resolve a bounded group concurrently, then merge in declaration order.
-            val results = batch.map { item -> async {
-                val (address, inline, title) = item
-                try {
-                    // Only addresses explicitly supplied by this user are roots. Documents
-                    // discovered in a collection are always restricted to public destinations.
-                    val linked = item.fromPeer || address in linkedOrigins
-                    val importTimeout = if (roots.size > 1 || item.input == 0) 12L else 23L
-                    val reply = if (inline == null) RepositoryTransport.fetchImport(address,publicOnly = linked || item.fromPeer,timeoutSeconds = importTimeout) else null
-                    val base = reply?.url ?: address
-                    val doc = RepositoryInput.document(inline ?: RepositoryTransport.content(requireNotNull(reply)),base)
-                    val old = originals[address]
-                    val label = old?.name ?: title.ifBlank { doc.text("name") }
-                    val parsed = CatalogCodec.repository(address,label,doc,linked,base)
-                    parsed.copy(backup = old?.backup.orEmpty(),automatic = old?.automatic == true,
-                        nested = item.input == 0 && (linked || parsed.fromPeer)) to RepositoryInput.children(base,doc)
-                } catch (ex: CancellationException) { throw ex }
-                catch (ex: Exception) { if (item.input > 0 && roots.size == 1) throw ex; null }
-            } }.awaitAll()
-            for ((index,result) in results.withIndex()) {
-                val input = batch[index].input
-                if (result == null) {
-                    if (input > 0) unread += input
-                    failed++
-                    continue
-                }
-                val (repo,children) = result
-                used += repo.raw.toString().length
-                if (used > MAX_CATALOG) throw UserProblem("仓库内容过多，请分批导入")
-                if (repo.sites.isNotEmpty() || repo.lives.isNotEmpty()) accepted.add(repo)
-                else if (children.isEmpty()) {
-                    if (input > 0) unread += input
-                    failed++
-                }
-                for ((address, title) in children) {
-                    if (seen.size >= MAX_CHILDREN) break
-                    if (seen.add(address)) pending.add(Document(address,null,title,0,repo.fromPeer))
-                }
-            }
-        }
-        if (accepted.isEmpty()) throw UserProblem("没有可导入的点播或直播站点，请检查仓库")
+        val result = SubscriptionBranches.read(roots,raw,name,originals)
+        val accepted = result.entries
         lock.withLock {
             ensureActive()
             val current = entries.value.associateBy { it.origin }.toMutableMap()
             if (accepted.any { current[it.origin] !== originals[it.origin] }) throw UserProblem("仓库在读取期间已更改，请重新导入")
             accepted.forEach { current[it.origin] = it }
             val next = current.values.toList()
-            if (next.size > MAX_REPOS || next.sumOf { it.raw.toString().length.toLong() } > MAX_CATALOG)
+            if (next.size > MAX_REPOS || next.sumOf { it.catalogBytes } > MAX_CATALOG)
                 throw UserProblem("已超过仓库容量，请先移除不再使用的来源")
             accepted.forEach { entry -> originals[entry.origin]?.let { keepChoices(it,entry) } }
             replace(next)
             // Confirm the queued atomic write before reporting a completed import.
             store.flush("repos")
         }
-        ImportResult(accepted,failed,unread)
+        result
     }
     internal suspend fun appendLinked(repos: List<Repository>, announce: Boolean = false): Int = lock.withLock {
         currentCoroutineContext().ensureActive()
         val next = entries.value.toMutableList()
         val before = next.size
-        var bytes = next.sumOf { it.raw.toString().length.toLong() }
+        var bytes = next.sumOf { it.catalogBytes }
         for (repo in repos) {
             if (next.size >= MAX_REPOS || next.any { it.origin.equals(repo.origin, true) }) continue
-            val size = repo.raw.toString().length
+            val size = repo.catalogBytes
             if (bytes + size > MAX_CATALOG) continue
             bytes += size
             next += repo
@@ -362,7 +310,7 @@ class Catalog(context: Context, private val store: Vault) {
         if (index == -1) throw UserProblem("仓库已更改，请重试")
         next[index] = fresh
         if (content) {
-            if (next.sumOf { it.raw.toString().length.toLong() } > MAX_CATALOG) throw UserProblem("仓库容量不足，已保留上次的仓库")
+            if (next.sumOf { it.catalogBytes } > MAX_CATALOG && fresh.catalogBytes > previous.catalogBytes) throw UserProblem("仓库容量不足，已保留上次的仓库")
             keepChoices(previous,fresh)
             replace(next)
         } else {
@@ -509,10 +457,12 @@ class Catalog(context: Context, private val store: Vault) {
     }
     internal suspend fun publicBili(site: Site, request: Playback, page: BiliWebPage? = null): Playback {
         val previous = store.biliRevision.value
-        val guest = site.fromPeer || store.flag("private")
+        fun asGuest() = site.fromPeer || store.flag("private") ||
+            siteAccounts.status(site,LoginSite.BILI) in setOf(SiteAccess.DETACHED,SiteAccess.CHANGED,SiteAccess.RECEIVE)
+        val guest = asGuest()
         val session = if (guest) "" else store.string("bili.session")
         fun checkAccount() {
-            if (store.biliRevision.value != previous || guest != (site.fromPeer || store.flag("private")))
+            if (store.biliRevision.value != previous || guest != asGuest())
                 throw UserProblem("哔哩哔哩账号已变化，请重试")
         }
         val id = if (page == null) request.currentLine.episodes[request.index].url else {
@@ -524,7 +474,7 @@ class Catalog(context: Context, private val store: Vault) {
             throw UserProblem("分集标识无效，请重新打开详情")
         currentCoroutineContext().ensureActive()
         if (find(site.hash) !== site || !authorized(site)) throw UserProblem("片源已变化，请重试")
-        val result = BiliClient.resolve(store,request,personal=session.isNotEmpty(),episodeId=id)
+        val result = BiliClient.resolve(store,request,personal=!guest,episodeId=id,owner=site)
         checkAccount()
         currentCoroutineContext().ensureActive()
         if (find(site.hash) !== site || !authorized(site) || !BiliClient.permittedMedia(result.stream) ||
@@ -539,7 +489,8 @@ class Catalog(context: Context, private val store: Vault) {
         if (login == LoginSite.BILI) {
             bili.clearSession()
             BiliClient.clearCache()
-        } else host.clearSessions()
+        }
+        host.clearSessions()
         memo.invalidate()
     }
 
@@ -594,11 +545,12 @@ class Catalog(context: Context, private val store: Vault) {
         }
         val card = when {
             !site.requiresDirectory || site.fromPeer || site.settingsDirectory -> null
-            film.folderDetailKey != null -> Film(film.site,film.id,film.name,year=film.year,area=film.area,
+            film.folderDetailKey != null -> Film(film.site,film.id,film.name,picture=film.picture,year=film.year,area=film.area,
                 director=film.director,vodTag=film.vodTag,folderDetailKey=film.folderDetailKey)
-            film.vodTag.isNotBlank() -> null
+            !DetailIdentity.mediaCard(film) -> null
             site.recommendationShelf -> DetailIdentity.metadata(site,film.id,film)
-            else -> Film(film.site,film.id,film.name,year=film.year,area=film.area,director=film.director)
+            else -> Film(film.site,film.id,film.name,picture=film.picture,year=film.year,area=film.area,
+                director=film.director,vodTag=film.vodTag)
         }
         val result = lookup(site,CatalogRequest("detail",film.id),false,reload,card).films.first { it.id == film.id }
         // Wildcard script details only provide a play identifier. Keep the
@@ -679,9 +631,8 @@ class Catalog(context: Context, private val store: Vault) {
         })
     }
     companion object {
-        private const val MAX_CHILDREN = 120
         private const val MAX_REPOS = 200
-        private const val MAX_CATALOG = 64L * 1024 * 1024
+        private const val MAX_CATALOG = SubscriptionBranches.MAX_CATALOG
         fun buildUrl(site: Site, request: CatalogRequest): String {
             val b = site.directApi.toHttpUrl().newBuilder()
             fun param(k: String, v: String) { b.setQueryParameter(k, v) }

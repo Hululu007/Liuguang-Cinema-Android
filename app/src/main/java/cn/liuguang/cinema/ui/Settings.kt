@@ -150,11 +150,11 @@ internal object SearchConcurrencyUi {
     Section("跨站搜索并发")
     Panel {
         Column(Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Field("跨站搜索并发（1-32）", value, Modifier.testTag("search-concurrency"), number = true, limit = 2) {
+            Field("跨站搜索并发（1-${SearchConcurrencyUi.MAX}）", value, Modifier.testTag("search-concurrency"), number = true, limit = 2) {
                 value = it
                 SearchConcurrencyUi.validValue(it)?.let { number -> store.put(SearchSettings.KEY, number.toString()) }
             }
-            if (SearchConcurrencyUi.validValue(value) == null) Text("请输入 1 到 32",color=palette.error,style=typography.bodySmall)
+            if (SearchConcurrencyUi.validValue(value) == null) Text("请输入 1 到 ${SearchConcurrencyUi.MAX}",color=palette.error,style=typography.bodySmall)
             val presets = listOf(4, 8, 16, 32)
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 for (preset in presets) Tag("$preset 路",value.toIntOrNull() == preset) {
@@ -162,7 +162,7 @@ internal object SearchConcurrencyUi {
                     store.put(SearchSettings.KEY, value)
                 }
             }
-            Text("默认 8，最多 32。仅影响聚合搜索与查找换源的站点并发请求数，不改变图片或网盘播放并发；过高可能触发站点限流。",style=typography.bodySmall,color=palette.onSurfaceVariant)
+            Text("默认 ${SearchSettings.DEFAULT}，最多 ${SearchConcurrencyUi.MAX}。仅影响聚合搜索与换源的站点请求。并发过高可能触发站点限流。",style=typography.bodySmall,color=palette.onSurfaceVariant)
             TextButton({ value = "8"; store.put(SearchSettings.KEY, value) }) { Text("恢复默认搜索并发") }
         }
     }
@@ -267,36 +267,13 @@ internal fun LazyListScope.section(id: String, block: @Composable ColumnScope.()
 @Composable internal fun PlaybackBehaviour(model: CinemaModel) {
     val layout = LocalLayout.current
     val store = model.store
-    var start by remember { mutableStateOf(store.string("intro", "0")) }
-    var end by remember { mutableStateOf(store.string("outro", "0")) }
     Panel {
         SavedToggle(model, "resume", "断点续播", "播放时从上次观看的位置继续", true)
         SavedToggle(model, "next", "自动连播", "播完后切换下一集", true)
         SavedToggle(model, "awake", "防止息屏", "打开播放器时保持屏幕唤醒", true)
         SavedToggle(model, "netPreview", "在线文件拖动预览", "兼容的直链可能消耗额外流量。离线和需要认证的链接不发起预览请求")
     }
-    Section("跳过片头和片尾")
-    val intro = @Composable {
-        Field("片头（秒）",start,number=true,limit=3) {
-            start = if ((it.toIntOrNull() ?: 0) > 600) "600" else it
-            store.put("intro",start.toIntOrNull() ?: 0)
-        }
-    }
-    val outro = @Composable {
-        Field("片尾（秒）",end,number=true,limit=3) {
-            end = if ((it.toIntOrNull() ?: 0) > 600) "600" else it
-            store.put("outro",end.toIntOrNull() ?: 0)
-        }
-    }
-    BoxWithConstraints(Modifier.fillMaxWidth()) {
-        if (maxWidth < 270.dp * androidx.compose.ui.platform.LocalDensity.current.fontScale.coerceAtLeast(1f))
-            Column(verticalArrangement=Arrangement.spacedBy(8.dp)) { intro(); outro() }
-        else Row(horizontalArrangement=Arrangement.spacedBy(10.dp)) {
-            Box(Modifier.weight(1f)) { intro() }
-            Box(Modifier.weight(1f)) { outro() }
-        }
-    }
-    Text("可设置 0 至 600 秒。续看优先使用断点，片尾跳转需要开启自动连播。", style = typography.bodySmall)
+    GlobalTiming(model)
     SavedChoice(model, "speed", "默认倍速", listOf("0.5","0.75","1.0","1.25","1.5","1.75","2.0","2.5","3.0"), initial = "1.0")
     if (!layout.tv) {
         Section("触控手势")

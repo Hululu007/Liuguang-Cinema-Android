@@ -71,7 +71,7 @@ internal class DanmakuView(context: Context, private val report: (String)->Unit)
         val w=width
         val h=height
         val text=Paint(drawing).apply { textScaleX=1f }
-        val lineHeight=maxOf(text.textSize*1.32f,text.descent()-text.ascent()+density*2)
+        val lineHeight=maxOf(text.textSize*1.32f*style.spacing,text.descent()-text.ascent()+density*2)
         val cues=input
         val filter=rules
         val layout=style
@@ -107,35 +107,56 @@ internal class DanmakuView(context: Context, private val report: (String)->Unit)
         val now=style.stamp(playback.currentPosition)
         val last=mapped.lastAt(now)
         var moving=false
-        if (style.outline) drawing.setShadowLayer(1.7f*density,0f,.65f*density,Color.BLACK)
+        var nextChange=if (last<mapped.rows.lastIndex) mapped.rows[last+1].cue.start else Long.MAX_VALUE
+        if (style.shadow) drawing.setShadowLayer(1.7f*density,0f,.65f*density,Color.BLACK)
         else drawing.clearShadowLayer()
         val baseline=(mapped.lineHeight-drawing.descent()-drawing.ascent())*.5f
         for (i in last downTo 0) {
             val line=mapped.rows[i]
             if (now-line.cue.start>=mapped.maxDuration) break
             if (now>=line.end) continue
-            moving=true
+            if (line.pinned) nextChange=minOf(nextChange,line.end) else moving=true
             val fit=if (line.pinned && line.width>width) width/line.width else 1f
             drawing.textScaleX=fit
-            val x=if (fit<1f) 0f else line.x(width,now)
-            val y=baseline+line.row*mapped.lineHeight
+            val placement=line.placement
+            val x: Float
+            val y: Float
+            val alpha: Int
+            if (placement!=null) {
+                val motion=line.cue.motion
+                val elapsed=now-line.cue.start
+                alpha=(style.alpha*motion.alpha(elapsed,line.duration)).toInt()
+                if (alpha<=0) continue
+                val fraction=motion.fraction(elapsed)
+                canvas.save()
+                canvas.translate(placement.centerX(fraction),placement.centerY(fraction))
+                canvas.rotate(motion.rotation)
+                canvas.scale(placement.scale,placement.scale)
+                x=-line.width*.5f
+                y=baseline-mapped.lineHeight*.5f
+            } else {
+                x=if (fit<1f) 0f else line.x(width,now)
+                y=baseline+line.row*mapped.lineHeight
+                alpha=style.alpha
+            }
             if (style.outline) {
                 drawing.style=Paint.Style.STROKE
-                drawing.strokeWidth=(drawing.textSize/18).coerceAtLeast(1f)
+                drawing.strokeWidth=(drawing.textSize/18*style.stroke).coerceAtLeast(1f)
                 drawing.color=Color.BLACK
-                drawing.alpha=style.alpha*4/5
+                drawing.alpha=alpha*4/5
                 canvas.drawText(line.cue.text,x,y,drawing)
             }
             drawing.style=Paint.Style.FILL
             drawing.color=style.tint(line.cue.color)
-            drawing.alpha=style.alpha
+            drawing.alpha=alpha
             canvas.drawText(line.cue.text,x,y,drawing)
+            if (placement!=null) canvas.restore()
         }
         drawing.textScaleX=1f
         if (!playback.isPlaying || !isShown) return
         if (moving) postInvalidateOnAnimation()
-        else if (last<mapped.rows.lastIndex) {
-            val wait=mapped.rows[last+1].cue.start-now
+        else if (nextChange!=Long.MAX_VALUE) {
+            val wait=nextChange-now
             postInvalidateDelayed((wait/playback.playbackParameters.speed).toLong().coerceIn(12,500))
         }
     }

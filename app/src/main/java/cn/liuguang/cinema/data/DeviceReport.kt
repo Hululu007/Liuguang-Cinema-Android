@@ -11,7 +11,7 @@ import coil3.SingletonImageLoader
 import org.json.JSONObject
 import java.io.File
 
-internal data class StorageUsage(val posters: Long, val preload: Long, val downloads: Long) {
+internal data class StorageUsage(val posters: Long, val preload: Long, val downloads: Long, val comments: Long = 0L) {
     companion object {
         fun read(context: Context): StorageUsage {
             val folder = File(context.noBackupFilesDir,"media")

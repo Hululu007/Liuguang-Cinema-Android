@@ -64,6 +64,7 @@ internal class PicturePipeline(private val options: PlaybackOptions, private val
                 return configuration
             }
             override fun onOutputFormatChanged(format: Format, mediaFormat: MediaFormat?) {
+                if (route == PictureRoute.CLARITY) effect.input(format)
                 if (rgb) {
                     val decoded = mediaFormat?.takeIf { it.containsKey(MediaFormat.KEY_COLOR_TRANSFER) }
                         ?.getInteger(MediaFormat.KEY_COLOR_TRANSFER)

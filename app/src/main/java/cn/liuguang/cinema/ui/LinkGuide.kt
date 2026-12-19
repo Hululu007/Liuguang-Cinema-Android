@@ -403,8 +403,8 @@ private val LinkPath.prompt get() = when (this) {
         if (!granted) model.alert("可在系统设置中开启常驻通知，随时查看和停止连接")
     }
     fun notifyPermission() {
-        if (Build.VERSION.SDK_INT >= 33 && context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
-            android.content.pm.PackageManager.PERMISSION_GRANTED) guide.explain(PermissionUse.Link) {
+        if (android.os.Build.VERSION.SDK_INT >= 33 &&
+            !cn.liuguang.cinema.platform.SystemIntegration.notificationPermissionGranted(context)) guide.explain(PermissionUse.Link) {
             runCatching { permission.launch(Manifest.permission.POST_NOTIFICATIONS) }
                 .onFailure { model.alert("可在系统设置中开启联动通知") }
         }
@@ -423,7 +423,7 @@ private val LinkPath.prompt get() = when (this) {
                     Triple(REPOS, "仓库", "分批补齐公共叶子订阅；集合入口需分别导入，保留本机授权"),
                     Triple(HISTORY, "播放记录", if (store.flag("private")) "无痕模式下暂停同步" else "按最近观看时间合并分集与进度"),
                     Triple(FAVORITES, "收藏", "合并点播收藏，删除只影响本机"),
-                    Triple(PREFERENCES, "通用偏好", "主题、字号、动效、连播、续播、防息屏与自适应码率")
+                    Triple(PREFERENCES, "通用偏好", "外观、搜索、播放、字幕、弹幕与屏蔽规则、片头片尾和选集顺序。账号、权限与本机路径不会传输")
                 ).forEach { (bit, label, hint) ->
                     Toggle(label, hint, mask and bit != 0) { checked ->
                         val latest = store.string("link.scopes").toIntOrNull() ?: 0

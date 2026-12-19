@@ -35,10 +35,10 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
         engine.current === original && model.screen == Screen.Player && drawer == Drawer.Sources
     }) { resolved ->
         model.detail?.takeIf { it.film.identity == original.film.identity }?.let { previous ->
-            model.detail = DetailState(target,line,index,alternatives = model.alternateChoices(previous,target))
+            model.detail = DetailState(target,resolved.line,resolved.index,alternatives = model.alternateChoices(previous,target))
         }
         val playing = engine.failure.isNotEmpty() || player.playWhenReady
-        val ready = if (same) resolved.copy(start = player.currentPosition.coerceAtLeast(0L)) else resolved
+        val ready = if (same) resolved.copy(start = engine.handoffPosition()) else resolved
         model.playback = ready
         engine.open(ready,playNow = playing)
         dismissDrawer()
@@ -49,6 +49,7 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
     val model = state.model
     var selected by remember(original) { mutableStateOf<Film?>(null) }
     var results by remember(original) { mutableStateOf(emptyList<Film>()) }
+    val labels=rememberSourceLabels(model,results)
     var restart by remember { mutableIntStateOf(0) }
     var searching by remember { mutableStateOf(false) }
     var reading by remember { mutableStateOf<Film?>(null) }
@@ -66,16 +67,18 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
     LaunchedEffect(original,reading) {
         val candidate = reading ?: return@LaunchedEffect
         try {
-            val full = model.readAlternative(candidate)
+            val full = CoverArt.withPosterBackup(model.readAlternative(candidate),original.film)
             ensureActive()
             if (state.engine.current !== original || state.drawer != Drawer.Sources) return@LaunchedEffect
-            val same = full.sameWorkAs(original.film)
+            val conflict=full.work.conflict(original.film.work)
+            val same = conflict==null
             val match = if (same) matchEpisode(full,original.currentLine.name,original.episode.name) else null
-            if (match != null) state.switchTo(original,full,match.first,match.second,true)
+            if (match != null && original.samePart(full,match.first,match.second))
+                state.switchTo(original,full,match.first,match.second,true)
             else {
                 selected = full
                 line = 0
-                problem = if (same) "没有唯一对应的分集，请选择要播放的集数。" else "片名或年份不同，请确认作品。选择分集后从头播放。"
+                problem = if (same) "没有唯一对应的分集，请选择要播放的集数。" else "${conflict}信息不同，请确认作品。切换后将使用该来源自己的进度。"
             }
         } catch (ex: CancellationException) { throw ex }
         catch (ex: Exception) { problem = ex.forUser() }
@@ -92,7 +95,7 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
             val episodes = target.lines[line].episodes
             if (episodes.size == 1) Action(episodes.first().name,Icons.Outlined.PlayArrow,true) {
                 state.switchTo(original,target,line,0,false)
-            } else EpisodeShelf(model,target,line,-1) { i -> state.switchTo(original,target,line,i,false) }
+            } else EpisodeShelf(model,target,line,-1) { i -> state.switchTo(original,target,line,i,true) }
         } else {
             val now = model.catalog.find(original.film.site)?.name.orEmpty()
             Text(original.title,style = typography.titleMedium,maxLines = 2,overflow = TextOverflow.Ellipsis)
@@ -105,9 +108,9 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
                 TextButton({ restart++ },enabled = !searching && reading == null) { Text("重新查找") }
             }
             results.forEach { candidate ->
-                val caption = model.catalog.find(candidate.site)?.name.orEmpty()
-                Entry(if (candidate == reading) "正在打开  $caption" else caption,
-                    listOf(candidate.name,candidate.subtitle).filter(String::isNotBlank).joinToString(" · "),Icons.Outlined.SwapHoriz) {
+                val label=labels.getValue(candidate.identity)
+                Entry(if (candidate == reading) "正在打开  ${label.name}" else label.name,
+                    label.description,Icons.Outlined.SwapHoriz) {
                     if (reading == null) { reading = candidate; problem = "" }
                 }
             }
@@ -132,9 +135,9 @@ internal fun Overlay.chooseEpisode(item: Playback, line: Int, i: Int) {
         model.requestPlay(next,accept = { engine.current === item && model.screen == Screen.Player }) { resolved ->
             // Resolve may involve a network round trip. Re-read both position and pause intent now.
             val playNow = !same || engine.failure.isNotEmpty() || player.playWhenReady
-            val ready = if (same && !item.live) resolved.copy(start = player.currentPosition.coerceAtLeast(0L)) else resolved
+            val ready = if (same && !item.live) resolved.copy(start = engine.handoffPosition()) else resolved
             model.detail?.takeIf { it.film.identity == item.film.identity }?.let { previous ->
-                model.detail = previous.copy(line = line,index = i,handoff = null)
+                model.detail = previous.copy(line = resolved.line,index = resolved.index,handoff = null)
             }
             model.playback = ready
             engine.open(ready,playNow = playNow)
@@ -153,18 +156,20 @@ internal fun Overlay.chooseEpisode(item: Playback, line: Int, i: Int) {
                 Text("线路",Modifier.padding(end = 10.dp),style = typography.labelLarge,color = palette.onSurfaceVariant)
                 Box(Modifier.weight(1f)) {
                     Tags(film.lines.map { it.name },line) { target ->
-                        line = target
-                        if (target != item.line) {
+                        if (target == item.line) line = target else {
                             val match = matchEpisode(film,film.lines[target].name,item.episode.name,onlyLine = target)?.second
                             if (match != null && item.samePart(film,target,match)) state.chooseEpisode(item,target,match)
-                            else model.alert("分集不一致，请选择要播放的集数")
+                            else {
+                                line = target
+                                model.alert("分集不一致，请选择要播放的集数")
+                            }
                         }
                     }
                 }
             }
         }
         val episodes = film.lines[line].episodes
-        if (episodes.size > 1) EpisodeShelf(model,film,line,if (line == item.line) item.index else -1) { index ->
+        if (episodes.size > 1) EpisodeShelf(model,film,line,if (line == item.line) item.index else -1,allowSort = !item.live) { index ->
             state.chooseEpisode(item,line,index)
         }
         else if (episodes.size == 1 && line != item.line) Action(episodes.first().name,Icons.Outlined.PlayArrow,true) { state.chooseEpisode(item,line,0) }

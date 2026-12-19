@@ -7,12 +7,19 @@ import org.json.JSONObject
 import org.xml.sax.Attributes
 import org.xml.sax.helpers.DefaultHandler
 
-/** One episode, immutable privacy/filter settings, no disk cache. Reads only the current
+/** Per-episode memory window over optional, session-scoped disk entries. Reads only the current
  * segment and one neighbour ahead. A seek cancels outstanding work via collectLatest. */
 internal class CommentWindow(private val api: CommentCatalog, val match: CommentMatch,
-                            private val words: String, private val rules: String) {
+                            private val words: String, private val rules: String,
+                            private val automatic: Boolean = false) {
     private val source = match.source
     private val id = match.episode.id
+    val segmented = source==CommentSource.Tencent || source==CommentSource.Iqiyi
+    fun prime(cues: List<TimedText.Cue>) {
+        require(!segmented)
+        cache[0]=cues
+        shown=0
+    }
     private val cache = linkedMapOf<Int,List<TimedText.Cue>>()
     private var index: List<Pair<Long,String>>? = null
     private var shown = -1
@@ -88,6 +95,9 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     }
 
     private suspend fun fetch(url: String): List<TimedText.Cue> {
+        val archive=api.archive?.takeIf { (segmented || !automatic) && words.isEmpty() && rules.isEmpty() }
+        val key="segment|$source|$id|$url"
+        archive?.read(key)?.let { if (it.cues.isNotEmpty()) return it.cues }
         val data = when(source) {
             CommentSource.Aiyifan,CommentSource.Renren -> null
             else -> api.bytes(source,url,if (source == CommentSource.Tencent) 2*1024*1024 else 5*1024*1024)
@@ -107,8 +117,9 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
             if (cue.start/1000 != bucket) { bucket = cue.start/1000; used = 0 }
             ++used <= 32
         }
-        if (limited.size <= 12000) return limited
-        return List(12000) { i -> limited[i*limited.size/12000] }
+        val bounded=if (limited.size<=12000) limited else List(12000) { i -> limited[i*limited.size/12000] }
+        if (bounded.isNotEmpty()) archive?.write(key,CommentArchive.Record(bounded))
+        return bounded
     }
 
     private fun cue(time: Double, color: String, content: String): TimedText.Cue? {

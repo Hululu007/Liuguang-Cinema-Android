@@ -20,7 +20,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import cn.liuguang.cinema.platform.CinemaShare
 
 @Composable fun Detail(model: CinemaModel) {
     // Keep the outgoing card alive until the cover arrives back in its source grid.
@@ -44,14 +43,15 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
 
 /** Phone, tablet and TV share exactly the same resolved alternatives and explicit refresh action. */
 @Composable internal fun ChooseFilmSource(model: CinemaModel,state: DetailState,close: () -> Unit) {
+    val labels=rememberSourceLabels(model,state.alternatives)
     CinemaSheet("切换片源",close) {
         Text(state.film.name,style=typography.bodyLarge,maxLines=2,overflow=TextOverflow.Ellipsis)
         if (state.finding) LinearProgressIndicator(Modifier.fillMaxWidth())
         else if (state.alternatives.isEmpty()) Hint("没有找到可切换的来源。","重新查找") { model.findSources(refresh=true) }
         LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
             items(state.alternatives,key = { it.identity }) { target ->
-                Entry(model.catalog.find(target.site)?.name.orEmpty(),
-                    listOf(target.name,target.subtitle).filter(String::isNotBlank).joinToString(" · "),Icons.Outlined.Movie) {
+                val label=labels.getValue(target.identity)
+                Entry(label.name,label.description,Icons.Outlined.Movie) {
                     close()
                     model.open(target,swap=true)
                 }
@@ -121,6 +121,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
                 }
                 else -> Hint("当前来源只提供作品资料，可以搜索其他片源。")
             }
+            BiliDetailAccess(model,state)
             FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(9.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Action(if(favorite) "已收藏" else "收藏",if(favorite) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder) {
                     model.store.toggleFavorite(film)
@@ -137,7 +138,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
     Column(Modifier.fillMaxSize()) {
         Head(site?.name ?: "影片详情",{ model.back() }) {
             Tool(Icons.Outlined.Share,"分享影片") {
-                if (!CinemaShare.shareFilm(context,film)) model.alert("无法打开系统分享")
+                model.shareFilm(state)
             }
             Tool(Icons.Outlined.Search,"搜索同名作品") { model.searchFor(film.name,"") }
         }

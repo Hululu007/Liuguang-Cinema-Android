@@ -118,11 +118,13 @@ private data class Shortcut(val page: Drawer, val title: String, val icon: Image
     val fields = if(channels) item.stations.size else episodes.size
     var search by remember(item) { mutableStateOf(false) }
     var term by remember(item) { mutableStateOf("") }
-    val entries = remember(term,line,item,channels) {
+    val order = if (item.live || item.queue != null) item.film.lines[line].episodeIndex.original
+        else rememberEpisodeOrder(model,item.film,line)
+    val entries = remember(term,line,item,channels,order) {
+        if (!channels) indexedEpisodes(item.film.lines[line],term,false,order) else
         (0 until fields).filter { i ->
             term.isBlank() || (i+1).toString() == term ||
-                if(channels) item.stations[i].let { it.name.contains(term,true) || it.group.contains(term,true) }
-                else episodes[i].name.contains(term,true)
+                item.stations[i].let { it.name.contains(term,true) || it.group.contains(term,true) }
         }
     }
     var target by remember(item,line,entries) { mutableIntStateOf(entries.indexOf(selected).coerceAtLeast(0)) }
@@ -155,6 +157,7 @@ private data class Shortcut(val page: Drawer, val title: String, val icon: Image
                 label={ Text(if(channels) "频道或分组" else "集名或编号") })
             else Text(if (entries.isEmpty()) "没有符合条件的项目" else "${target+1} / ${entries.size}     ← → 翻页",
                 Modifier.weight(1f),style=typography.bodyMedium,color=palette.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis)
+            if (!item.live && item.queue == null && episodes.size > 1 && !search) EpisodeSortButton(model,item.film,line,order)
             IconButton({ search=!search; term=""; jump=0 },Modifier.focusRequester(initial).focusRing()) {
                 Icon(if(search) Icons.Outlined.Close else Icons.Outlined.Search,if(search) "取消筛选" else "筛选")
             }
@@ -193,8 +196,9 @@ private data class Shortcut(val page: Drawer, val title: String, val icon: Image
                     }.padding(horizontal=13.dp,vertical=9.dp),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                     if (playing) Icon(Icons.Outlined.GraphicEq,"正在播放",Modifier.size(23.dp),tint=tint)
-                    else if (channels || title != "第${i+1}集") Text((i+1).toString(),color=tint.copy(.73f),style=typography.labelLarge)
-                    Text(title,Modifier.weight(1f),style=typography.titleMedium,fontWeight=if(playing) FontWeight.Bold else FontWeight.Normal,
+                    else if (channels || title != "第${i+1}集") Text((if(channels) i+1 else order.position(i)+1).toString(),color=tint.copy(.73f),style=typography.labelLarge)
+                    Text(if(channels) title else remember(title) { episodeDisplayName(title,wide=true) },
+                        Modifier.weight(1f).semantics { contentDescription=title },style=typography.titleMedium,fontWeight=if(playing) FontWeight.Bold else FontWeight.Normal,
                         color=tint,maxLines=2,overflow=TextOverflow.Ellipsis)
                     if (label.isNotBlank()) Text(label,Modifier.widthIn(max=86.dp),color=tint.copy(.8f),style=typography.labelMedium,
                         maxLines=1,overflow=TextOverflow.Ellipsis)

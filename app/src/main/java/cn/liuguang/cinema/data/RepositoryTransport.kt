@@ -19,7 +19,9 @@ import javax.crypto.spec.SecretKeySpec
 /** A config request uses the OkHttp client identity. The generic web UA often returns a
  * landing page. Leave the DNS, redirect, public-only and response-size checks in Net. */
 internal object RepositoryTransport {
-    private val headers = mapOf("User-Agent" to "okhttp/4.12.0")
+    // Match the desktop subscription identity. Some multi-warehouse servers route
+    // newer generic clients to a different, single-repository landing document.
+    private val headers = mapOf("User-Agent" to "okhttp/3.12.11")
 
     suspend fun fetch(address: String, publicOnly: Boolean, timeoutSeconds: Long = 23) =
         Net.read(address,headers,publicOnly=publicOnly,timeoutSeconds=timeoutSeconds,allowAnyPort=true)

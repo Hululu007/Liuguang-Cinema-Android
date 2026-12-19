@@ -101,7 +101,7 @@ internal class MovieTaps(private val minMs: Long, private val maxMs: Long, priva
                         else -> 3
                     }
                     reference = if (direction == 2) activity.window.attributes.screenBrightness.takeIf { it >= 0f }
-                        ?: (Settings.System.getInt(activity.contentResolver,Settings.System.SCREEN_BRIGHTNESS,128)/255f)
+                        ?: runCatching { Settings.System.getInt(activity.contentResolver,Settings.System.SCREEN_BRIGHTNESS,128)/255f }.getOrDefault(.5f)
                     else player.volume
                 }
                 delta += amount

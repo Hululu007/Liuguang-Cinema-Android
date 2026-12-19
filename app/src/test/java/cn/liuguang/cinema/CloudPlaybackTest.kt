@@ -25,6 +25,32 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 class CloudPlaybackTest {
+    @Test fun retryOnlyTransientMediaLookupOnce() = runBlocking {
+        val budgets = mutableListOf<Long>()
+        val value = Servers.readPlayAddress { seconds ->
+            budgets += seconds
+            if (budgets.size == 1) throw java.net.SocketTimeoutException()
+            "ok"
+        }
+        assertEquals("ok",value)
+        assertEquals(listOf(7L,6L),budgets)
+        for (fault in listOf(UserProblem("无权限"),CancellationException("cancel"),javax.net.ssl.SSLException("failed"),
+            java.net.ProtocolException("bad"),java.net.SocketTimeoutException())) {
+            var attempts=0
+            assertSame(fault,runCatching { Servers.readPlayAddress<Unit> { attempts++; throw fault } }.exceptionOrNull())
+            assertEquals(if (fault is java.net.SocketTimeoutException) 2 else 1,attempts)
+        }
+    }
+
+    @Test fun playbackDoesNotSendAccountCookiesToExternalObjectStorageOrOtherProviders() {
+        assertTrue(Servers.allowDriveCookie(Provider.QUARK,"https://dl.quark.cn/file"))
+        assertTrue(Servers.allowDriveCookie(Provider.BAIDU,"https://d.baidupcs.com/media"))
+        assertTrue(Servers.allowDriveCookie(Provider.UC,"https://drive.uc.cn/"))
+        for (target in listOf("http://pan.quark.cn/file","https://quark.cn.example.org","https://quark.cn:999",
+            "https://external.example.org/","https://drive.uc.cn","https://u:p@quark.cn")) {
+            assertFalse(target,Servers.allowDriveCookie(Provider.QUARK,target))
+        }
+    }
 
     @Test fun playerInteractionPreservesReadyQrAndDoesNotDispatchItsSubmitAction() {
         val site = Site("https://repo.example/box.json", "wogg", "玩偶", 3, "csp_Wogg")

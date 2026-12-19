@@ -38,6 +38,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.player.PlaybackOptions
+import cn.liuguang.cinema.player.HlsPlayback
 import cn.liuguang.cinema.player.PlaybackService
 
 private class PlayerChoice(val title: String, val key: String, val labels: List<String>, val values: List<String>,
@@ -57,10 +58,12 @@ private val playbackRows = listOf(
         "原始保留画面比例。裁切填充会剪掉屏幕外侧的部分画面。"),
     PlayerChoice("字幕样式","subtitlePlain",listOf("预设","统一样式"),listOf("false","true"),"false",
         "预设保留媒体内嵌样式。统一样式会忽略内嵌的字体与字号。外部字幕字号可在字幕与弹幕页面设置。"),
-    PlayerChoice("弹幕加载","danmaku",true,"支持在播放时手动加载弹幕文件。哔哩哔哩播放时可自动读取该集弹幕。"),
+    PlayerChoice("显示弹幕","danmaku",true,"开启后按集自动加载与匹配。播放时也可切换来源或导入弹幕文件。"),
     PlayerChoice("同时播放","mix",false,"允许与其他应用同时播放声音。开启后播放器不会主动请求音频焦点。"),
+    PlayerChoice("应用内小窗","player.inline",true,"播放视频时返回上一页或打开其他页面，小窗继续播放。可拖动移位，点击放大按钮返回播放页。电视可按菜单键返回。"),
     PlayerChoice("后台播放","backgroundMode",listOf("关闭","画中画","保留声音"),listOf("pause","pip","audio"),"pip",
-        "画中画需系统授权。选择保留声音后离开页面继续播放，可在系统通知中暂停。音乐支持后台播放。"),
+        "离开应用时生效。系统画中画需要设备支持并允许使用。保留声音时可从通知暂停。音乐支持后台播放。"),
+    PlayerChoice("M3U8 净化",HlsPlayback.KEY,true,"EXO 点播自动跳过明确标记或已核实的插播。其他重复片段可在「片头片尾」手动跳过。直播、离线、加密、独立音轨和字幕保留原时间线。"),
     PlayerChoice("线路播放","routes",listOf("全自动","仅重连","手动"),listOf("auto","retry","manual"),"auto",
         "全自动优先重连，格式错误时尝试另一个内核。仍失败时只换同名分集的线路，不会跳到其他集。手动模式保留解码组件的基础传输重试。"),
     PlayerChoice("隧道模式","tunnel",false,"适用于支持隧道解码的 EXO 硬解设备。启用后使用 Surface，部分设备可能无法提供实时字幕音轨。"),
@@ -70,10 +73,10 @@ private val playbackRows = listOf(
     PlayerChoice("User-Agent","ua",emptyList(),emptyList(),"","仅用于媒体传输。来源指定的请求头优先，留空则恢复默认值。"),
     PlayerChoice("HDR 输出","color",listOf("跟随片源","HDR 优先"),listOf("auto","hdr"),"auto",
         "EXO 识别杜比视界、PQ 和 HLG 时使用 Surface。HDR 优先始终使用 Surface，直出能力取决于屏幕和解码器。"),
-    PlayerChoice("清晰度增强","clarity",false,"EXO · 双尺度增强 SDR 细节，4K 和高帧率直出。"),
+    PlayerChoice("清晰度增强","clarity",false,"EXO · 仅增强 1080P 及以下的 SDR 视频，高帧率直出。"),
     PlayerChoice("色彩还原","restoreColor",false,"屏幕不支持时，EXO 将兼容的 HDR 画面映射为 SDR。"),
     PlayerChoice("自适应码率","adaptive",true,"EXO 按网速和缓冲调整 HLS、DASH 及可比较的片源画质。手动选档会锁定本集，点「自动」可恢复。单档片源保持原画质。"),
-    PlayerChoice("弱网优化","weak",false,"增加重新起播前的缓冲，降低自适应带宽预算，延长临时故障的重试时间。低速网络会自动保守缓冲。"),
+    PlayerChoice("弱网优化","weak",true,"仅在供速持续不足时增加缓冲、暂停预取。自动画质优先保留分辨率，网络恢复后逐步提高清晰度。"),
     PlayerChoice("翻面暂停","faceDown",false,"播放视频时将手机屏幕朝下平放约一秒即可暂停。翻回时保持暂停。只在前台生效，画中画、锁定和音频模式下不启用。"),
     PlayerChoice("预存与回拖","preload",true,"使用有大小限制的播放缓存。在非计费网络上，点播接近片尾、缓冲充足时可预取下一集开头。直播、临时授权链接和带账号的请求不预取。")
 )
@@ -279,10 +282,10 @@ private val pictureKeys = setOf("clarity","restoreColor")
 }
 
 internal val playbackGroups = linkedMapOf(
-    "common" to listOf("engine","decoder","adaptive","weak","backgroundMode"),
+    "common" to listOf("engine","decoder","adaptive","weak","player.inline","backgroundMode"),
     "picture" to listOf("aspect","color","restoreColor","clarity","render","tunnel"),
     "sound" to listOf("mix","aac","subtitlePlain","danmaku"),
-    "network" to listOf("routes","buffer","preload","ua"),
+    "network" to listOf("routes",HlsPlayback.KEY,"buffer","preload","ua"),
     "control" to listOf("faceDown")
 )
 /** There is just one text node per row. Build a clock and a layer only if

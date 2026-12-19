@@ -24,7 +24,7 @@ import cn.liuguang.cinema.data.*
     val page = model.page
     val films = page.current.films
     val revision by model.store.libraryRevision.collectAsState()
-    val history = remember(revision) { model.store.bookmarked("history").distinctBy(Film::identity).take(8) }
+    val history = remember(revision) { model.store.bookmarked("history").recentWorks(8) }
     val repositories by model.catalog.entries.collectAsState()
     val live = repositories.onlyLive()
     val state = key(site?.hash,page.category,page.filters) { rememberLazyGridState() }

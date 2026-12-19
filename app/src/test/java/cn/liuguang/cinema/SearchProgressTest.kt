@@ -12,6 +12,50 @@ class SearchProgressTest {
     private fun row(site: Site, id: String="id", year: String="2025", title: String="风起", genre: String="电影") =
         Film(site.hash,id,title,year=year,genre=genre,area="中国大陆")
 
+    @Test fun coldDirectoryGetsOneBoundedRetryAndNeverRefetchesCompletedSites() = runBlocking {
+        val cold = Site("repo D","d","慢目录",3,"csp_TestDirectory")
+        val calls = mutableListOf<Pair<String,Boolean>>()
+        var state = SearchState("风起")
+        val batch = SearchBatch(this,state,listOf(cold,b),mutableMapOf(),2,
+            query = { site,_,refresh ->
+                calls += site.hash to refresh
+                if (site == cold && !refresh) awaitCancellation()
+                CatalogPage(films=listOf(row(site)))
+            },publish={ state=it },clock={ 100L },firstTimeoutMs=70)
+        try {
+            batch.start(false,emptyMap())
+            withTimeout(2000) { while (state.loading) yield() }
+            assertEquals(0,state.errors)
+            assertEquals(2,state.results.size)
+            assertEquals(listOf(false,true),calls.filter { it.first==cold.hash }.map { it.second })
+            assertEquals(1,calls.count { it.first==b.hash })
+        } finally { batch.cancel() }
+    }
+
+    @Test fun noColdRetryAfterCancelOrForLargeSearchPagesAndExplicitReload() = runBlocking {
+        val cold = Site("repo D","d","慢目录",3,"csp_TestDirectory")
+        suspend fun verify(refresh:Boolean=false,page:Int=1,wide:Boolean=false,cancel:Boolean=false) {
+            val started = CompletableDeferred<Unit>()
+            var calls = 0
+            var state=SearchState("风起")
+            val batch=SearchBatch(this@runBlocking,state,if(wide) listOf(cold,b,c) else listOf(cold),mutableMapOf(),2,
+                query={ site,_,_ ->
+                    if (site==cold) { calls++; started.complete(Unit); awaitCancellation() }
+                    CatalogPage(films=listOf(row(site)))
+                },publish={ state=it },clock={100L},firstTimeoutMs=60)
+            try {
+                batch.start(refresh,mapOf(cold.hash to page))
+                withTimeout(2000) {
+                    started.await()
+                    if (cancel) { batch.cancel(); delay(90) } else while (state.loading) yield()
+                }
+                assertEquals(1,calls)
+                if (!cancel) assertEquals(SearchPhase.Timeout,state.sites[cold.hash]?.phase)
+            } finally { batch.cancel() }
+        }
+        verify(refresh=true); verify(page=2); verify(wide=true); verify(cancel=true)
+    }
+
     @Test fun retryCanFinishWhileAnotherSiteRunsWithoutRefetchingSuccess() = runBlocking {
         val responses = mutableListOf<SearchState>()
         val calls = mutableListOf<Pair<String,Boolean>>()

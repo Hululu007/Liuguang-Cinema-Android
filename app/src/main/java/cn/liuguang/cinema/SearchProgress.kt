@@ -3,6 +3,7 @@ package cn.liuguang.cinema
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.catalog.componentId
 import cn.liuguang.cinema.catalog.requiresDirectory
+import cn.liuguang.cinema.catalog.settingsDirectory
 import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -10,7 +11,7 @@ import kotlinx.coroutines.sync.withPermit
 enum class SearchPhase { Queued, Running, Complete, Failed, Timeout, Verify }
 data class SiteProgress(
     val name: String, val page: Int, val phase: SearchPhase = SearchPhase.Queued,
-    val found: Int = 0, val elapsedMs: Long = 0L
+    val found: Int = 0, val elapsedMs: Long = 0L, val alternate:String = ""
 ) {
     val waiting get() = phase == SearchPhase.Queued || phase == SearchPhase.Running
     val failed get() = !waiting && phase != SearchPhase.Complete
@@ -26,7 +27,9 @@ internal class SearchBatch(
     concurrency: Int,
     private val query: suspend (Site,Int,Boolean) -> CatalogPage,
     private val publish: (SearchState) -> Unit,
-    private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() }
+    private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
+    private val secondary: (suspend (Site,String,Int,Boolean)->CatalogPage)? = null,
+    private val firstTimeoutMs: Long = 14_000L
 ) {
     private val lifetime = SupervisorJob(parent.coroutineContext[Job])
     private val scope = CoroutineScope(parent.coroutineContext + lifetime)
@@ -36,10 +39,23 @@ internal class SearchBatch(
     private val seen = initial.results.mapTo(hashSetOf(),Film::identity)
     private var results = initial.results
     private var pending = 0
+    private val alternate=if (secondary!=null) SearchRelevance(initial.keyword).alternate() else null
+    private val broaden=if (alternate==null) emptySet() else sites.asSequence().filter {
+        !it.bili && !it.curated && !it.settingsDirectory
+    }.take(8).map { it.hash }.toSet()
+
+    private suspend fun matchedPage(page:CatalogPage)=withContext(Dispatchers.Default) {
+        val matcher=SearchRelevance(initial.keyword)
+        page.copy(films=page.films.filter {
+            !it.isCatalogAction && !it.isCatalogFolder && matcher.score(it)>=515
+        })
+    }
 
     fun start(refresh: Boolean, page: Map<String,Int>) {
         for (site in sites) {
-            progress[site.hash] = SiteProgress(site.name,page[site.hash] ?: 1)
+            val number=page[site.hash] ?: 1
+            progress[site.hash] = SiteProgress(site.name,number,
+                alternate=if (number>1) initial.sites[site.hash]?.alternate.orEmpty() else "")
             pending++
         }
         emit()
@@ -51,7 +67,7 @@ internal class SearchBatch(
     fun retry(site: Site): Boolean {
         val old = progress[site.hash] ?: return false
         if (!lifetime.isActive || !old.failed) return false
-        progress[site.hash] = SiteProgress(site.name,old.page)
+        progress[site.hash] = SiteProgress(site.name,old.page,alternate=old.alternate)
         pending++
         emit()
         visit(site,true)
@@ -63,12 +79,42 @@ internal class SearchBatch(
             val key = site.hash
             val row = progress.getValue(key)
             var started = clock()
+            var used = row.alternate
             suspend fun request() = slots.withPermit {
                 ensureActive()
                 progress[key] = row.copy(phase=SearchPhase.Running)
                 emit()
                 started = clock()
-                withTimeoutOrNull(14_000L) { query(site,row.page,refresh) }
+                val result = withTimeoutOrNull(firstTimeoutMs) {
+                    val more=secondary
+                    if (more!=null && row.alternate.isNotEmpty()) {
+                        return@withTimeoutOrNull matchedPage(more(site,row.alternate,row.page,refresh))
+                    }
+                    val primary=query(site,row.page,refresh)
+                    ensureActive()
+                    if (more==null || row.page!=1 || primary.films.isNotEmpty() || primary.pages>1 ||
+                        alternate==null || key !in broaden) return@withTimeoutOrNull primary
+                    // Share both semaphores and the existing timeout. An empty answer
+                    // is valid, a failed secondary attempt cannot turn it into an error.
+                    val remaining=minOf(2400L,13_500L-(clock()-started))
+                    if (remaining<750L) return@withTimeoutOrNull primary
+                    val extra=try {
+                        withTimeoutOrNull(remaining) { matchedPage(more(site,alternate,1,refresh)) }
+                    } catch (error:Exception) {
+                        currentCoroutineContext().ensureActive()
+                        null
+                    }
+                    if (extra==null || extra.films.isEmpty()) primary
+                    else { used=alternate; extra }
+                }
+                // One cold component can outlive the first query while it is
+                // being prepared. Give its warm session one short chance, using
+                // the same permits. Never send a second fan-out across a catalog.
+                if (result != null || refresh || row.page != 1 || sites.size > 2 ||
+                    !site.requiresDirectory || site.fromPeer || site.settingsDirectory ||
+                    site.curated || site.bili) return@withPermit result
+                ensureActive()
+                withTimeoutOrNull(2_800L) { query(site,1,true) }
             }
             var count = 0
             val phase = try {
@@ -91,7 +137,7 @@ internal class SearchBatch(
                 if (site.bili && e.message == BiliDirectory.verification) SearchPhase.Verify else SearchPhase.Failed
             }
             ensureActive()
-            progress[key] = row.copy(phase=phase,found=count,elapsedMs=(clock()-started).coerceAtLeast(0))
+            progress[key] = row.copy(phase=phase,found=count,alternate=used,elapsedMs=(clock()-started).coerceAtLeast(0))
             pending--
             emit()
         }
@@ -127,22 +173,15 @@ internal data class SearchFilter(val genre: String = "",val year: String = "",va
             (year.isBlank() || it.work.year == year) && (genre.isBlank() || it.genre == genre) &&
                 (area.isBlank() || it.work.region == area)
         }
-        val term = keyword.trim()
-        val relevance = compareBy<SearchGroup> { group ->
-            val film = group.film
-            when {
-                film.name.equals(term,true) -> 0
-                film.name.startsWith(term,true) -> 1
-                film.name.contains(term,true) -> 2
-                film.actor.contains(term,true) || film.director.contains(term,true) -> 3
-                else -> 4
-            }
-        }
-        val comparator = when (sort) {
+        val matcher=SearchRelevance(keyword)
+        // Compute once per result, outside the O(n log n) comparison loop.
+        val ordered=groupSearch(filtered).map { group -> group to group.choices.maxOf(matcher::score) }
+        val relevance=compareByDescending<Pair<SearchGroup,Int>> { it.second }
+        val comparator=when (sort) {
             SearchSort.Match -> relevance
-            SearchSort.Year -> compareByDescending<SearchGroup> { it.film.work.year }.then(relevance)
-            SearchSort.Sources -> compareByDescending<SearchGroup> { it.choices.size }.then(relevance)
+            SearchSort.Year -> compareByDescending<Pair<SearchGroup,Int>> { it.first.film.work.year }.then(relevance)
+            SearchSort.Sources -> compareByDescending<Pair<SearchGroup,Int>> { it.first.choices.size }.then(relevance)
         }
-        return groupSearch(filtered).sortedWith(comparator)
+        return ordered.sortedWith(comparator).map { it.first }
     }
 }

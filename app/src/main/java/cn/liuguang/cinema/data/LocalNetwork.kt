@@ -9,7 +9,7 @@ import java.net.InetAddress
 
 object LocalNetwork {
     fun allowed(context: Context): Boolean = Build.VERSION.SDK_INT < 37 ||
-        context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        runCatching { context.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED }.getOrDefault(false)
 
     /** Permission hint only. The OS enforces access even when a public name resolves locally. */
     fun address(value: String): Boolean {

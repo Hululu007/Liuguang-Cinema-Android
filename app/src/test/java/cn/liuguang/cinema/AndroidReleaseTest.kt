@@ -12,6 +12,10 @@ class AndroidReleaseTest {
         assertEquals(AndroidRelease("3.0",30000),AndroidRelease.read(response("v3.0")))
         assertEquals(31012,AndroidRelease.read(response("3.10.12")).code)
         assertEquals(30009,AndroidRelease.read(response("v3.0.9")).code)
+        val candidate = AndroidRelease.read(response("v3.0.6"))
+        assertEquals(AndroidRelease("3.0.6", 30006), candidate)
+        assertTrue(candidate.code > AndroidRelease.read(response("v3.0.3")).code)
+        assertTrue(candidate.code < AndroidRelease.read(response("v3.1.0")).code)
     }
     @Test fun patchTagIsNewerThanFirstReleaseAndDoesNotRepeatAfterUpdate() {
         val installed = AndroidRelease.read(response("v3.0"))

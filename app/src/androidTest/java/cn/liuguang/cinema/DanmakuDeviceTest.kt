@@ -61,7 +61,7 @@ class DanmakuDeviceTest {
         }+"</i>"
         ui.runOnIdle {
             settings.set(model.store,"private" to true,"engine" to kind,"speed" to "1.0","decoder" to "soft",
-                "backgroundMode" to "pause","routes" to "manual","danmaku" to false,"dm.auto" to false,
+                "backgroundMode" to "pause","routes" to "manual","danmaku" to false,
                 "dm.order" to CommentPreference.orders.first(),"dm.color" to 0,"dm.advance" to 0,"dm.speed" to 1f,"dm.area" to 50,"dm.density" to 1,
                 "dm.top" to true,"dm.scroll" to true,"dm.colorful" to true,"dm.rules" to CommentRules().encode(),
                 "danmakuAlpha" to 217,"danmakuSize" to 22)
@@ -91,9 +91,9 @@ class DanmakuDeviceTest {
         select(hasText("暖金色"))
         select(hasText("密集"))
         val style=DanmakuStyle.read(model.store)
-        assertEquals(24,style.size)
-        assertEquals(204,style.alpha)
-        assertEquals(500,style.advanceMs)
+        assertEquals(23f,style.size,.01f)
+        assertEquals(214,style.alpha)
+        assertEquals(100,style.advanceMs)
         assertEquals(75,style.area)
         assertEquals(2,style.color)
         assertEquals(2,style.density)

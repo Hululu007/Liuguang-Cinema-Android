@@ -21,6 +21,7 @@ private class DirectoryPipeException(message: String, cause: Throwable? = null) 
 
 class DirectoryHost(private val context: Context, private val store: Vault) {
     private val folder = File(context.noBackupFilesDir, "directories").apply { mkdirs() }
+    internal val accounts = SiteAccounts(store)
     private val sessions = DirectorySessions(context)
     private val scripts = Semaphore(2)
     private val verify = Semaphore(3)
@@ -115,11 +116,16 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
     }
     fun trust(site: Site, hash: String) {
         require(site.requiresDirectory && hash.matches(Regex("[0-9a-f]{64}")) && File(folder, hash).isFile)
+        if (store.string(grant(site)) != hash) accounts.revoke(grant(site))
         store.put(grant(site), hash)
         approvedFiles[hash] = File(folder,hash)
     }
-    fun revoke(site: Site) = store.put(grant(site), null)
+    fun revoke(site: Site) {
+        accounts.revoke(grant(site))
+        store.put(grant(site), null)
+    }
     internal fun prune(remaining: List<Site>, closed: DirectoryRequest? = null) = synchronized(folder) {
+        accounts.prune(remaining)
         if (closed != null) checking.remove(closed)
         val keep = remaining.asSequence().filter { it.requiresDirectory }.distinctBy(::grant).mapNotNull(::approved).toMutableSet()
         approvedFiles.entries.removeAll { it.value !in keep }
@@ -199,6 +205,9 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
             site.needsWindow(query.optString("op"),query.optString("flag")) && DirectoryForeground.available()
         // Never accept a capability from component data.
         query.remove("_window")
+        query.remove("_cookieMap")
+        val bindings = if (native) accounts.bindings(site,file.name) else emptyList()
+        if (bindings.isNotEmpty()) query.put("_cookieMap",true)
         val key = "${if (native) "native.$dns" else scope}.${grant(site)}.${file.name}"
         var retried = false
         while (true) {
@@ -210,7 +219,9 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                     if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
                     currentCoroutineContext().ensureActive()
                     withTimeoutOrNull(if (interactive) 185_000L else 21_000L) {
-                        exchange(remote,file,input,window,site.name, if (interactive)
+                        val mapped = if (bindings.isEmpty()) null else SiteCookieCall(accounts,store,bindings,
+                            interactive,interactive && query.optString("op") == "player",query.optString("value"))
+                        exchange(remote,file,input,window,site.name,mapped, if (interactive)
                             cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(query.optString("flag")) else null,payload,
                             if (native && payload != null) currentCoroutineContext()[ProxyStream] else null)
                     } ?: throw UserProblem("目录响应超时，请重试或更换站点")
@@ -329,7 +340,7 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
 
     internal class DirectoryDismissed : CancellationException("已关闭站点窗口")
 
-    private suspend fun exchange(remote: IDirectory, file: File, query: String, window: String, caption: String, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?): String {
+    private suspend fun exchange(remote: IDirectory, file: File, query: String, window: String, caption: String, mapped: SiteCookieCall?, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?): String {
         val job = SupervisorJob(currentCoroutineContext()[Job])
         val scope = CoroutineScope(Dispatchers.IO + job)
         val count = AtomicInteger(0)
@@ -350,6 +361,12 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
         }
         try {
             val bridge = object : IReadPublic.Stub() {
+                private val reads = AtomicInteger()
+                override fun cookie(key: String, write: Boolean, value: String): String {
+                    if (!job.isActive || mapped == null || key.length > 32 || value.length > 4096 ||
+                        reads.incrementAndGet() > 256) return ""
+                    return mapped.access(key,write,value)
+                }
                 override fun openLive(): ParcelFileDescriptor? {
                     if (!job.isActive || relay == null || relay.attached) return null
                     return mediaPipe(relay,remote,requestId)
@@ -404,8 +421,16 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                             yield()
                             val obj = runCatching { JSONObject(headers) }.getOrNull()
                             val safe = DirectoryWire.safeHeaders(obj, 8192)
-                            val result = Net.exchange(address, verb, safe, body, 8 * 1024 * 1024,
-                                publicOnly = true, timeoutSeconds = 12, allowAnyPort = true)
+                            val marker = safe.entries.singleOrNull { it.key.equals("Cookie",true) }?.value.orEmpty()
+                            val result = if (mapped != null) {
+                                // This transport is used only for opaque references. The
+                                // ordinary native client still owns all unrelated requests.
+                                mapped.exchange(verb,address,marker,body)
+                            } else {
+                                require("lg_site=" !in marker)
+                                Net.exchange(address, verb, safe, body, 8 * 1024 * 1024,
+                                    publicOnly = true, timeoutSeconds = 12, allowAnyPort = true)
+                            }
                             val wire = DirectoryWire.encode(result.code, "", result.url, result.headers, result.bytes)
                             DirectoryIo.send(pipe[1],wire)
                         } catch (_: Exception) { runCatching { pipe[1].closeWithError("来源拒绝读取") } }
@@ -433,6 +458,8 @@ class DirectoryHost(private val context: Context, private val store: Vault) {
                 if (raw.isEmpty()) throw DirectoryPipeException("目录进程未返回内容，请检查设备架构和组件版本")
                 completed = true
                 if (dismissed.get()) throw DirectoryDismissed()
+                currentCoroutineContext().ensureActive()
+                mapped?.finish()
                 return raw
             } finally { runCatching { pipe[0].close() } }
         } finally {

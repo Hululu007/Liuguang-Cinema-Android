@@ -92,6 +92,7 @@ internal class AdaptiveQuality {
     private var raisedAt = -1L
     private var handled = 0
     private var penalty = 0
+    private var restoring = false
     private val stalls = ArrayDeque<Long>()
     var targetBps = 0L
         private set
@@ -100,7 +101,7 @@ internal class AdaptiveQuality {
     val targetMs get() = (pressure.horizon*1000).toLong()
 
     fun stall(now: Long) {
-        while (stalls.size >= 16) stalls.removeFirst()
+        while (stalls.size >= 16) { stalls.removeFirst(); handled = maxOf(0,handled-1) }
         stalls.addLast(now)
     }
 
@@ -115,7 +116,7 @@ internal class AdaptiveQuality {
 
     fun next(now: Long, delivery: DeliveryMeter.Reading, bufferedMs: Long, rate: Float,
              waiting: Boolean, maySwitch: Boolean, active: StreamChoice?, videoBps: Int, audioBps: Long,
-             steps: List<StreamChoice>): StreamChoice? {
+             steps: List<StreamChoice>, protection: Boolean = false): StreamChoice? {
         val speed = if (rate.isFinite() && rate > 0) rate.toDouble().coerceIn(.25,4.0) else 1.0
         val reserve = bufferedMs.coerceAtLeast(0) / (1000.0 * speed)
         val throughput = delivery.bps.takeIf { !delivery.stale && it.isFinite() && it > 0 } ?: 0.0
@@ -135,22 +136,34 @@ internal class AdaptiveQuality {
         val index = steps.indexOf(active)
         if (index < 0) return null
         val up = steps.getOrNull(index-1)
-        while (stalls.isNotEmpty() && now-stalls.first() > 60_000) stalls.removeFirst()
-        handled = minOf(handled,stalls.size)
+        while (stalls.isNotEmpty() && now-stalls.first() > 60_000) {
+            stalls.removeFirst()
+            handled = maxOf(0,handled-1)
+        }
         val severe = waiting && (reserve <= 4.5 || ratio > 0 && ratio < .85)
-        val deficit = ratio > 0 && ratio < .68 && reserve <= 6 && (pressure.slope < -.18 || waiting)
-        val burst = stalls.size >= 3 && stalls.size > handled && reserve <= 4.5 && ratio < .95
+        val deficit = ratio > 0 && ratio < (if (protection) .92 else .68) && reserve <= 6 &&
+            (pressure.slope < -.18 || waiting)
+        // Respond early only when actual throughput confirms the deficit.
+        val strained = protection && ratio > 0 && ratio < .92 && !delivery.stale
+        val burst = stalls.size >= (if (strained) 2 else 3) && stalls.size > handled && reserve <= 4.5 && ratio < .95
         bufferingAt = since(severe,bufferingAt,now)
         deficitAt = since(deficit,deficitAt,now)
         val imminent = !waiting && deficit && pressure.slope < -.30 && reserve <= -pressure.slope*3
-        val reduce = severe && now-bufferingAt >= 8000 || burst ||
-            deficit && now-deficitAt >= (if (imminent) 3000 else 10000)
+        val draining = strained && deficit && pressure.slope < -.32 && reserve <= -pressure.slope*5
+        val reduce = severe && now-bufferingAt >= (if (strained) 4000 else 8000) || burst ||
+            deficit && now-deficitAt >= (if (draining) 1800 else if (imminent) 3000 else 10000)
         if (now < lowerAfter) handled = stalls.size
-        val down = if (reduce && now >= lowerAfter) SourceLadder.lower(steps,index,targetBps,audioBps) else null
+        val down = if (reduce && now >= lowerAfter) {
+            // A costly URL switch that still exceeds the measured capacity
+            // causes a second outage. Pick the best sustainable known variant.
+            if (strained) SourceLadder.sustainable(steps,index,targetBps,audioBps)
+            else SourceLadder.lower(steps,index,targetBps,audioBps)
+        } else null
         if (down != null) {
             if (raisedAt >= 0 && now-raisedAt <= 150_000) penalty = minOf(3,penalty+1)
-            lowerAfter = now+45_000
-            raiseAfter = now+90_000L*(1+penalty)
+            restoring = protection
+            lowerAfter = now + if (strained) 23_000 else 45_000
+            raiseAfter = now+(if (restoring) 35_000L else 90_000L)*(1+penalty)
             handled = stalls.size
             interrupted()
             return down
@@ -164,9 +177,11 @@ internal class AdaptiveQuality {
         val good = !deficit && !waiting && up != null && throughput > 0 && reserve >= pressure.horizon*.75 &&
             stable >= .65 && ready && pressure.slope >= -.05
         stableAt = since(good,stableAt,now)
-        if (good && now-stableAt >= 60_000L*(1+penalty) && now >= raiseAfter) {
+        val observeMs = if (restoring && higher > 0) 25_000L else 60_000L
+        if (good && now-stableAt >= observeMs*(1+penalty) && now >= raiseAfter) {
             raisedAt = now
-            raiseAfter = now+90_000
+            restoring = restoring && index > 1
+            raiseAfter = now + if (restoring) 35_000 else 90_000
             interrupted()
             return up
         }
@@ -209,6 +224,20 @@ internal object SourceLadder {
             if (cheapest == null || rate < cheapest.bps) cheapest = candidate
         }
         return cheapest
+    }
+
+    fun sustainable(steps: List<StreamChoice>, index: Int, budget: Long, audioBps: Long): StreamChoice? {
+        val active = steps.getOrNull(index) ?: return null
+        if (budget <= 0 || active.bps <= 0) return lower(steps,index,budget,audioBps)
+        val limit = (budget - audioBps.coerceAtLeast(0)).coerceAtLeast(0)
+        var lightest: StreamChoice? = null
+        for (i in index+1..steps.lastIndex) {
+            val candidate = steps[i]
+            if (candidate.bps <= 0 || candidate.bps >= active.bps * .90) continue
+            if (candidate.bps <= limit) return candidate
+            if (lightest == null || candidate.bps < lightest.bps) lightest = candidate
+        }
+        return lightest ?: lower(steps,index,budget,audioBps)
     }
 
     fun steps(choices: List<StreamChoice>, activeUrl: String): List<StreamChoice> {

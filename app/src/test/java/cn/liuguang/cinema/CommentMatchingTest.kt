@@ -14,7 +14,7 @@ class CommentMatchingTest {
 
     @Test fun preferenceDefaultsToDesktopAutoAndSupportsOrderSwapping() {
         val pref = CommentPreference()
-        assertTrue(pref.auto)
+        assertEquals(CommentPreference.AUTO,pref.source)
         val orders = CommentPreference.orders.map { pref.copy(order = it).groups(true) }.distinct()
         assertEquals(6, orders.size)
         for (order in orders) {

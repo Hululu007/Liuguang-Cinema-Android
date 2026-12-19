@@ -60,8 +60,8 @@ internal class TitlePronunciations(names: Sequence<String>) {
         .distinctBy { it.lowercase(Locale.ROOT) }.take(2400)
         .map { Title(it,searchLetters(it)) }.toList()
 
-    private class Matcher(val term: String) {
-        private val tones = Mandarin.index
+    internal class Matcher(val term: String) {
+        private val tones get() = Mandarin.index
         private val length = term.length
         private var current = IntArray(length+1)
         private var next = IntArray(length+1)
@@ -121,6 +121,10 @@ internal class TitlePronunciations(names: Sequence<String>) {
             if (i % 32 == 0) context.ensureActive()
             val score = matcher.match(title.folded)
             if (score < NONE) results += TvPrediction(title.text,score,score < 10)
+            else if (text.length>=2) {
+                val near=SearchRelevance.similar(text,title.folded)
+                if (near>=530) results+=TvPrediction(title.text,if (near>=900) 28 else if (near>=630) 64 else 76,false)
+            }
         }
         // The source order (recent searches, current catalog, library, remote hints)
         // breaks ties of the same rank and length.

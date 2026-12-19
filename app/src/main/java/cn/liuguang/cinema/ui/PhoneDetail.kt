@@ -31,7 +31,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import cn.liuguang.cinema.platform.CinemaShare
 
 @Composable internal fun LensBar(model: CinemaModel, page: Screen, title: String, back: () -> Unit,
                                  solid: Boolean = true, actions: @Composable RowScope.(Boolean) -> Unit = {}) {
@@ -162,7 +161,7 @@ import cn.liuguang.cinema.platform.CinemaShare
                     model.store.toggleFavorite(film)
                 }
                 HeaderTool("分享", Icons.Outlined.Share) {
-                    if (!CinemaShare.shareFilm(context, film)) model.alert("无法打开系统分享")
+                    model.shareFilm(state)
                 }
                 if (change != null) HeaderTool("换源",Icons.Outlined.SwapHoriz,action = change)
                 if (download != null) HeaderTool("下载",Icons.Outlined.Download,action = download)
@@ -249,6 +248,7 @@ import cn.liuguang.cinema.platform.CinemaShare
                 Column(Modifier.padding(horizontal = LocalLayout.current.edge)) {
                     if (state.error.isNotEmpty()) Hint(state.error)
                     if (model.playbackIssue.isNotBlank()) Hint(model.playbackIssue,"重试播放") { model.play(model.currentPlayback()) }
+                    BiliDetailAccess(model,state)
                     Credits(model,film)
                     if (film.lines.size > 1) Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                         Text("线路",Modifier.padding(end = 10.dp),style = typography.labelLarge,color = palette.onSurfaceVariant)

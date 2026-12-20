@@ -54,7 +54,8 @@ import androidx.compose.ui.layout.LayoutCoordinates
     val action: () -> Unit = if (server) local else ({ model.shareInput = "" })
     val light = LocalDaylight.current
     val wide = layout.width >= 380.dp && LocalDensity.current.fontScale <= 1.22f
-    LazyColumn(Modifier.fillMaxSize(),contentPadding = PaddingValues(top = 8.dp,bottom = 32.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    FeedList(Modifier.fillMaxSize(),enabled=model.screen == (if (server) Screen.Server else Screen.Cloud),
+        contentPadding = PaddingValues(top = 8.dp,bottom = 32.dp),verticalArrangement = Arrangement.spacedBy(12.dp)) {
         item {
             Row(Modifier.fillMaxWidth().focusRing(largeRadius).clip(largeRadius)
                 .background(Brush.linearGradient(listOf(ink,Color(0xff122c42),ink)))

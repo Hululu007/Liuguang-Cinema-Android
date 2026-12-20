@@ -281,7 +281,8 @@ internal object QualityMenu {
     if (menu == Drawer.Match) { MatchComments(state,item); return }
     if (layout.tv && menu == Drawer.Episodes) { TvEpisodeChoices(state,item); return }
     LaunchedEffect(menu) {
-        if (layout.tv && menu != Drawer.More && menu != Drawer.Speed && menu != Drawer.Video && state.drawer == menu)
+        if (layout.tv && menu != Drawer.More && menu != Drawer.Speed && menu != Drawer.Video &&
+            (menu != Drawer.Text || item.audio) && state.drawer == menu)
             runCatching { focus.requestFocus() }
     }
     val videoChoices = if (menu == Drawer.Tracks) remember(item.streams) {
@@ -290,7 +291,8 @@ internal object QualityMenu {
     val audioChoices = if (menu == Drawer.Tracks) remember(item.audioStreams) {
         QualityMenu.rows(item.audioStreams,video=false)
     } else emptyList()
-    LazyColumn(Modifier.fillMaxWidth().testTag("playback-options").focusRequester(focus), contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp),
+    FeedList(Modifier.fillMaxWidth(),viewport=Modifier.testTag("playback-options").focusRequester(focus),
+        enabled=state.drawer==menu,tvBack=false,contentPadding = PaddingValues(12.dp, 4.dp, 12.dp, 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)) {
         when (menu) {
             Drawer.Match -> Unit
@@ -438,7 +440,9 @@ internal object QualityMenu {
             }
             Drawer.Text -> {
                 if (!item.audio) item {
-                    Tags(listOf("字幕", "弹幕"),if (messages) 1 else 0) {
+                    if (layout.tv) TvCaptionTabs(messages) {
+                        if (!loading) state.commentsTab = it
+                    } else Tags(listOf("字幕", "弹幕"),if (messages) 1 else 0) {
                         if (!loading) state.commentsTab = it == 1
                     }
                 }
@@ -521,6 +525,7 @@ internal object QualityMenu {
                     "解码输出" to service.ijk?.let { "${player.videoSize.width} × ${player.videoSize.height} · ${it.fps().toInt()} fps" }.orEmpty(),
                     "目标缓冲" to if (nativeQueue != null) "${nativeQueue.next} ms 恢复 · ${formatBytes(nativeQueue.bytes.toLong())} 上限"
                         else "${service.plan.min / 1000}–${service.plan.max / 1000} 秒 · ${formatBytes(service.targetBytes.toLong())}",
+                    "WebDAV 读取" to service.davReadAhead,
                     "再次缓冲" to "${service.stalls} 次",
                     "下一集" to if (service.prefetched) "已预存开头" else "",
                     "来源" to item.episode.url.label(), "分集" to item.title, "线路" to item.currentLine.name,

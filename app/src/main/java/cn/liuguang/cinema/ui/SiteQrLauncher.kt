@@ -30,6 +30,7 @@ internal class SiteQrLauncher(
     private val album = QrAlbum.Temporary(owner)
     private var dialog: AlertDialog? = null
     private var task: Job? = null
+    private var expire: Job? = null
     private var closed = false
     private var asked = false
     private var permission: ActivityResultLauncher<String>? = null
@@ -106,7 +107,7 @@ internal class SiteQrLauncher(
     private fun explain(site: LoginSite) {
         val export = Build.VERSION.SDK_INT >= 29
         val purpose = if (export)
-            "将本次站点二维码临时存入 LiuguangCinema 相册，再打开${site.clientName}。请在扫一扫里选最新图片，核对授权对象和权限。图片可能同步到云相册，请勿转发。结束后会尝试清理临时图片。"
+            "将当前二维码临时存入 LiuguangCinema 相册，打开${site.clientName}首页。请点「扫一扫」，从相册选图并核对权限。如站点更新二维码，请返回后再扫描新图。图片可能同步到云相册，请勿转发。结束后会尝试清理临时图片。"
         else "将打开${site.clientName}。此设备不会自动保存站点图片，也可以用另一台设备扫码。请仔细核对授权对象和权限。"
         present(builder().setTitle("用${site.clientName}扫码")
             .setMessage(purpose)
@@ -123,7 +124,8 @@ internal class SiteQrLauncher(
             if (!direct && Build.VERSION.SDK_INT >= 29) {
                 // Recheck the package before producing an album copy.
                 if (site.installedClient(owner) == null) return note("未找到可验证的${site.clientName}客户端")
-                album.prepare(qr.bitmap,site.clientName)
+                expire?.cancel()
+                album.prepare(qr.bitmap,site.clientName,qr.fingerprint)
                 if (!available()) return
             }
             armed = true
@@ -131,8 +133,12 @@ internal class SiteQrLauncher(
             if (!available()) return
             sent = if (direct) qr.code?.authorize(owner) == Handoff.SENT else site.openScannerOrClient(owner)
             if (sent) {
+                if (!direct && album.stamp.isNotEmpty()) expire = owner.lifecycleScope.launch {
+                    delay(180_000)
+                    album.clear()
+                }
                 delivered(site)
-                if (!direct && album.stamp.isNotEmpty()) note("请在扫一扫中选择 ${album.stamp} 的二维码，核对后确认")
+                if (!direct && album.stamp.isNotEmpty()) note("请在首页点「扫一扫」，选择 ${album.stamp} 的二维码，核对后确认")
             } else if (direct && site.installedClient(owner) != null) explain(site)
             else note("无法打开${site.clientName}，请使用另一台设备扫码")
         } catch (cancel: CancellationException) {
@@ -140,14 +146,23 @@ internal class SiteQrLauncher(
         } catch (error: Exception) {
             if (available()) note(error.forUser())
         } finally {
+            if (!sent && !direct) clearAlbum()
             if (armed && !sent) aborted()
         }
+    }
+
+    fun clearAlbum() {
+        expire?.cancel()
+        expire = null
+        album.clear()
     }
 
     private fun note(text: String) = Toast.makeText(owner.applicationContext,text,Toast.LENGTH_LONG).show()
 
     override fun close() {
+        if (closed) return
         closed = true
+        expire?.cancel()
         permission?.unregister()
         permission = null
         task?.cancel()

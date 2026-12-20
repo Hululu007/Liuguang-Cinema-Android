@@ -97,7 +97,7 @@ import org.json.JSONArray
                 Text("管理片源")
             }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false).heightIn(max = LocalLayout.current.height * .64f),list,
+        FeedList(Modifier.fillMaxWidth().weight(1f,false).heightIn(max = LocalLayout.current.height * .64f),list,tvBack=false,
             verticalArrangement = Arrangement.spacedBy(5.dp)) {
             if (matches.isEmpty()) item { Hint("没有找到站点，试试其他关键词") }
             items(matches,key = { it.second.hash }) { (repo,site) ->
@@ -106,7 +106,7 @@ import org.json.JSONArray
                 val day = LocalDaylight.current
                 Row(Modifier.fillMaxWidth().focusRing().clip(radius)
                     .then(if (active) Modifier.glass(radius,Optic.Card,day.choice) else Modifier)
-                    .semantics { selected = active }.clickable(role = Role.RadioButton) { model.chooseSite(site) }
+                    .semantics { selected = active }.clickable(role = Role.RadioButton) { model.chooseSite(site,explicit=true) }
                     .padding(start = 12.dp,top = 9.dp,bottom = 9.dp,end = 5.dp),verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
                     val tint = if (active) day.onChoice else palette.onSurface
@@ -116,7 +116,7 @@ import org.json.JSONArray
                         Text(site.name,style = typography.titleMedium,fontWeight = FontWeight.SemiBold,color = tint,
                             maxLines = 2,overflow = TextOverflow.Ellipsis)
                         val info = when {
-                            !model.catalog.authorized(site) && LocalDirectoryPolicy.needsAuto(site) -> "打开时自动启用"
+                            !model.catalog.authorized(site) && model.catalog.canAutoEnable(site) -> "打开时自动启用"
                             !model.catalog.authorized(site) -> if (site.requiresDirectory) "确认后启用" else "没有可读目录"
                             active -> "使用中"
                             !site.offersSearch -> "仅浏览"

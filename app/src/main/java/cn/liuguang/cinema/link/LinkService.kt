@@ -14,6 +14,7 @@ import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.NotificationChannels
+import cn.liuguang.cinema.platform.LegalAccess
 import cn.liuguang.cinema.widget.CinemaWidgets
 import java.net.Socket
 import kotlinx.coroutines.*
@@ -21,7 +22,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.channels.Channel
 import java.io.InterruptedIOException
 import java.net.ConnectException
@@ -32,6 +32,8 @@ import javax.net.ssl.SSLHandshakeException
 class LinkService : Service() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var runner: Job? = null
+    private val notices = MutableStateFlow<String?>(null)
+    private var lastPostedAt = 0L
     @Volatile private var active: LinkClient? = null
     private val networkSignal = Channel<Unit>(Channel.CONFLATED)
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -49,8 +51,24 @@ class LinkService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
     override fun onCreate() {
         super.onCreate()
+        if (!LegalAccess.allowed(this)) { stopSelf(); return }
         CinemaData.initialize(this)
         NotificationChannels.ensure(this)
+        scope.launch(Dispatchers.Main.immediate) {
+            val store = CinemaData.vault
+            // Rapid route changes must leave the latest status in the drawer.
+            // Refresh on privacy / live status changes even with a stable link.
+            notices.combine(store.revision) { text,_ ->
+                Triple(text,store.flag("private"),FocusIslandNotifier.isEnabled(store))
+            }.distinctUntilChanged().collectLatest { (text,privacy,_) ->
+                if (text == null) return@collectLatest
+                if (!privacy) delay((lastPostedAt+650L-SystemClock.elapsedRealtime()).coerceAtLeast(0L))
+                ensureActive()
+                if (text != notices.value || !store.flag("link.enabled")) return@collectLatest
+                runCatching { getSystemService(NotificationManager::class.java).notify(41765,notification(text)) }
+                lastPostedAt = SystemClock.elapsedRealtime()
+            }
+        }
         val connectivity = getSystemService(ConnectivityManager::class.java)
         if (connectivity != null) {
             val callback = object : ConnectivityManager.NetworkCallback() {
@@ -72,28 +90,43 @@ class LinkService : Service() {
         val open = PendingIntent.getActivity(this, 41, Intent(this, MainActivity::class.java).setAction("site_link")
             .addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP), flags)
         val stop = PendingIntent.getService(this, 42, Intent(this, javaClass).setAction("stop"), flags)
-        val builder = Notification.Builder(this, NotificationChannels.LIVE_ISLAND).setContentTitle("流光影院 · 站点联动")
-            .setContentText(text).setContentIntent(open).setSmallIcon(R.drawable.notification)
+        val store = CinemaData.vault
+        val payload = FocusIslandNotifier.linkPayload(text.startsWith("已连接"),text)
+        val privacy = store.flag("private")
+        val builder = Notification.Builder(this, NotificationChannels.LIVE_ISLAND)
+            .setContentTitle(payload.title)
+            .setContentText(if (privacy) payload.state else payload.content)
+            .setContentIntent(open).setSmallIcon(FocusIslandNotifier.icon(payload))
+            .setColor(FocusIslandNotifier.tone(payload).argb)
+            .setCategory(Notification.CATEGORY_SERVICE).setVisibility(Notification.VISIBILITY_PRIVATE)
+            .setShowWhen(false).setLocalOnly(true)
             .setOngoing(true).setOnlyAlertOnce(true)
-            .addAction(Notification.Action.Builder(null, "停止", stop).build())
-        FocusIslandNotifier.apply(this, builder,
-            FocusIslandNotifier.linkPayload(text.startsWith("已连接"), text),
-            useProgressStyle = !text.startsWith("已连接"))
+            .addAction(Notification.Action.Builder(android.graphics.drawable.Icon.createWithResource(this,
+                R.drawable.notify_link), "停止联动", stop).build())
+        if (!privacy && FocusIslandNotifier.isEnabled(store))
+            FocusIslandNotifier.apply(this,builder,payload,useProgressStyle=payload.indeterminate)
         return builder.build()
     }
     private fun report(text: String) {
         status.value = text
-        getSystemService(NotificationManager::class.java).notify(41765, notification(text))
+        notices.value = text
         runCatching { CinemaWidgets.updateAll(this) }
     }
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!CinemaData.ready || !LegalAccess.allowed(this)) { stopSelf(); return START_NOT_STICKY }
         val store = CinemaData.vault
         if (intent?.action == "stop") store.put("link.enabled", false)
-        if (!store.flag("link.enabled")) { stopSelf(); return START_NOT_STICKY }
+        if (!store.flag("link.enabled")) {
+            CinemaData.catalog.stopRelaying()
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val invite = invitation
         invitation = null
         if (runner?.isActive == true && invite == null && intent?.action != "retry") return START_STICKY
+        notices.value = null
         startForeground(41765, notification("正在连接电脑"))
+        lastPostedAt = SystemClock.elapsedRealtime()
         val target = invite?.peer ?: Peer.read(store.json("link.peer"))
         if (target == null) { stopSelf(); return START_NOT_STICKY }
         val previous = runner
@@ -114,8 +147,9 @@ class LinkService : Service() {
                 return@launch
             }
             var primary=peer.path
-            val scopes = store.revision.map { DeviceSync.scope(store) }.distinctUntilChanged()
-            catalog.generation.combine(scopes) { revision, mask -> revision to mask }.collectLatest {
+            // Revision numbers also invalidate a quick revoke / restore pair that emits
+            // the same final options. Ordinary progress and preference writes stay live.
+            combine(catalog.generation, store.syncRevision, store.siteAccountRevision, store.biliRevision) { _, _, _, _ -> Unit }.collectLatest {
                 while (isActive && store.flag("link.enabled")) {
                     val routes = routesFor(this@LinkService,peer)
                     if (routes.isEmpty()) {
@@ -129,10 +163,38 @@ class LinkService : Service() {
                     val route=chooseRoute(peer, routes, failures, primary)
                     val radio=route==LinkPath.RADIO
                     val label=route.title
-                    val sites = catalog.sharedSites().associateBy { it.hash }
-                    val sync = DeviceSync(store, catalog, peer, syncStatus)
+                    val sites = catalog.linkedSites().announce(catalog.sharedSites())
+                    val sync = DeviceSync(store, catalog, peer, syncStatus, syncRequests)
                     val socket = Socket()
-                    val connection = LinkClient(peer, sites, socket) { site, request -> catalog.query(site, request, true) }
+                    val playback = LinkedPlayback()
+                    val interaction = LinkedInteraction(catalog,store,requestLocal = { request, allowed ->
+                        localEntry.offer(sync,request) {
+                            progressSession === sync && runCatching {
+                                sync.checkCurrent()
+                                catalog.checkShared(request.site)
+                                allowed()
+                            }.getOrDefault(false)
+                        }
+                    })
+                    val connection = LinkClient(peer, sites, socket,
+                        interaction = interaction,
+                        relay = LinkedMedia(catalog),
+                        verification = { site, search, video ->
+                            val valid = {
+                                progressSession === sync && runCatching {
+                                    sync.checkCurrent()
+                                    catalog.checkShared(site)
+                                    catalog.siteAccounts.biliConsent(site) != null
+                                }.getOrDefault(false)
+                            }
+                            valid() && runCatching {
+                                review.offer(scope, sync, search, video, LinkedPrivacy(store.linkSensitiveValues()), valid)
+                            }.getOrDefault(false)
+                        },
+                        selected = { site, request, film -> catalog.queryShared(site,request,film) },
+                        query = { site, request -> catalog.queryShared(site, request) },
+                        playback = playback,
+                        resolve = { site, token, split -> playback.resolve(catalog,site,token,split) })
                     active = connection
                     val current = currentCoroutineContext()
                     val blocker = CoroutineScope(current).launch(start = CoroutineStart.UNDISPATCHED) {
@@ -141,6 +203,7 @@ class LinkService : Service() {
                     try {
                         report("正在通过${label}连接 ${peer.name}")
                         suspend fun exchange() {
+                            if (radio) report("蓝牙已接通，正在核对电脑身份")
                             connection.run(pending, Build.MODEL, sync, route) {
                                 current.ensureActive()
                                 synchronized(store) {
@@ -155,6 +218,9 @@ class LinkService : Service() {
                                 while (networkSignal.tryReceive().isSuccess) { /* Drop stale wakeups. */ }
                                 store.flush()
                                 current.ensureActive()
+                                sync.checkCurrent()
+                                progressSession = sync
+                                activeSyncScopes.value = sync.activeScopes
                                 report("已连接 ${peer.name} · $label · ${sites.size} 个站点")
                             }
                         }
@@ -173,9 +239,16 @@ class LinkService : Service() {
                         }
                         report("等待 ${peer.name} 上线 · ${if (routes.size > 1 && failures % 2 == 1) "正在切换连接方式" else advice}")
                     } finally {
+                        if (progressSession === sync) progressSession = null
+                        review.clear(sync)
+                        localEntry.clear(sync)
                         blocker.cancel()
                         connection.close()
-                        if (active === connection) active = null
+                        if (active === connection) {
+                            active = null
+                            activeSyncScopes.value = 0
+                            syncStatus.value = "连接后自动同步"
+                        }
                     }
                     val switching = routes.size > 1 && failures % 2 != 0
                     if (!switching && pending == null && failures >= 2 && route==LinkPath.LAN && LinkPath.LAN in routes) {
@@ -212,14 +285,29 @@ class LinkService : Service() {
         networkCallback = null
         scope.cancel()
         networkSignal.close()
-        if (!CinemaData.vault.flag("link.enabled") && !status.value.startsWith("配对未完成")) status.value = "已关闭"
+        if (CinemaData.ready && !CinemaData.vault.flag("link.enabled")) {
+            CinemaData.catalog.stopRelaying()
+            if (!status.value.startsWith("配对未完成")) status.value = "已关闭"
+        }
         syncStatus.value = "连接后自动同步"
+        progressSession = null
+        activeSyncScopes.value = 0
         stopForeground(STOP_FOREGROUND_REMOVE)
         super.onDestroy()
     }
 
     companion object {
         val syncStatus = MutableStateFlow("连接后自动同步")
+        internal val activeSyncScopes = MutableStateFlow(0)
+        internal val review = LinkedBiliReview()
+        internal val localEntry = LinkedLocalEntry()
+        @Volatile private var progressSession: DeviceSync? = null
+        internal val sendingProgress get() = progressSession?.sendingProgress == true
+        internal fun requestProgress() { progressSession?.requestProgress() }
+        private val syncRequests = MutableStateFlow(0L)
+        internal fun requestSync() {
+            if (activeSyncScopes.value != 0) syncRequests.value++
+        }
         val status = MutableStateFlow("尚未连接")
         @Volatile private var invitation: Invitation? = null
         private fun routesFor(context: Context,peer: Peer) = peer.available(
@@ -270,6 +358,12 @@ class LinkService : Service() {
         fun connect(context: Context, request: Invitation) {
             require(request.peer.routes().isNotEmpty() && Peer.read(CinemaData.vault.json("link.peer")) == null)
             require(routesFor(context,request.peer).isNotEmpty())
+            // Materialize exactly the choices shown at confirmation. Existing
+            // pairings and an explicit zero are never upgraded implicitly.
+            val store = CinemaData.vault
+            synchronized(store) {
+                if (store.string("link.scopes").isEmpty()) store.put("link.scopes",DeviceSync.selected(store).encode())
+            }
             invitation = request
             CinemaData.vault.put("link.enabled", true)
             try { context.startForegroundService(Intent(context,LinkService::class.java)) }
@@ -285,9 +379,10 @@ class LinkService : Service() {
             invitation = null
             val store = CinemaData.vault
             store.put("link.enabled", false)
+            CinemaData.catalog.stopRelaying()
             if (forget) {
                 store.put("link.peer", null)
-                store.put("link.scopes", null)
+                store.put("link.scopes", "0")
                 store.put("link.seen", null)
                 store.put("link.importCursor", null)
                 store.put("link.sendCursor", null)

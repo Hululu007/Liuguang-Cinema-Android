@@ -76,6 +76,7 @@ import kotlinx.coroutines.*
         if ("offset" in fields) fields["offset"] = ((number - 1) * 20).toString()
         if ("count" in fields) fields["count"] = "20"
         val batch = WidgetEngine.run(context,currentWidget,next,fields)
+        currentCoroutineContext().ensureActive()
         val merged = (if (number == 1) batch else rows + batch).distinctBy { it.film.identity to it.film.name }
         last = batch.isEmpty() || number > 1 && merged.size <= rows.size
         page = number
@@ -93,77 +94,86 @@ import kotlinx.coroutines.*
                 TextButton({ cancel() }) { Text("取消") }
             }
             if (error.isNotEmpty()) Text(error,style = typography.bodyMedium,color = palette.error)
-            LazyColumn(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(12.dp),contentPadding = PaddingValues(vertical = 12.dp)) {
-                when (tab) {
-                    0 -> {
-                        item { Text("预览来源与模块后，再决定是否安装。精选组件不提供影片播放地址。", color = palette.onSurfaceVariant) }
-                        itemsIndexed(WidgetEngine.featured) { i,(name,title) ->
-                            Panel {
-                                Entry(title, when (name) {
-                                    "calendar" -> "Bangumi · 每周放送、口碑和搜索"
-                                    "series" -> "TVmaze · 原名查剧和分区节目表"
-                                    else -> "内置片单 · 可离线浏览"
-                                },listOf(Icons.Outlined.CalendarToday,Icons.Outlined.Public,Icons.Outlined.Movie,Icons.Outlined.Theaters,Icons.Outlined.Headphones,Icons.Outlined.LocationCity)[i]) {
-                                    perform {
-                                        val script = context.assets.open("widgets/$name.js").bufferedReader().use { it.readText() }
-                                        examine(script,"builtin:$name")
+            val list = key(tab,current?.id,module?.id) { rememberLazyListState() }
+            val feed = rememberFeed(list)
+            Box(Modifier.weight(1f)) {
+                LazyColumn(Modifier.fillMaxSize().then(feed.input),list,verticalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(top=12.dp,bottom=feed.bottomInset(12.dp))) {
+                    when (tab) {
+                        0 -> {
+                            item { Text("预览来源与模块后，再决定是否安装。精选组件不提供影片播放地址。", color = palette.onSurfaceVariant) }
+                            itemsIndexed(WidgetEngine.featured) { i,(name,title) ->
+                                Panel {
+                                    Entry(title, when (name) {
+                                        "calendar" -> "Bangumi · 每周放送、口碑和搜索"
+                                        "series" -> "TVmaze · 原名查剧和分区节目表"
+                                        else -> "内置片单 · 可离线浏览"
+                                    },listOf(Icons.Outlined.CalendarToday,Icons.Outlined.Public,Icons.Outlined.Movie,Icons.Outlined.Theaters,Icons.Outlined.Headphones,Icons.Outlined.LocationCity)[i]) {
+                                        perform {
+                                            val script = context.assets.open("widgets/$name.js").bufferedReader().use { it.readText() }
+                                            examine(script,"builtin:$name")
+                                        }
                                     }
                                 }
                             }
                         }
-                    }
-                    1 -> {
-                        if (current == null || module == null) item { Hint("暂无已安装组件。","浏览精选") { tab = 0 } }
-                        else {
+                        1 -> {
+                            if (current == null || module == null) item { Hint("暂无已安装组件。","浏览精选") { tab = 0 } }
+                            else {
+                                item {
+                                    Tags(library.map { it.name },library.indexOf(current)) {
+                                        reset(); active = library[it].id; moduleId = ""
+                                    }
+                                    Text(current.summary,style = typography.bodySmall)
+                                    Buttons {
+                                        Action("设为首选",Icons.Outlined.PushPin) { store.put("preferredWidget",current.id); model.alert("已设为首选") }
+                                        if (WidgetEngine.valid(current.source)) Action("检查更新") { perform {
+                                            examine(WidgetEngine.remote(current.source),current.source,updating = current)
+                                        } }
+                                        Action("移除",Icons.Outlined.DeleteOutline) { drop = current }
+                                    }
+                                    Section("数据源")
+                                    Tags(current.modules.map { it.title }, current.modules.indexOf(module)) {
+                                        reset(); moduleId = current.modules[it].id
+                                    }
+                                    WidgetFields(module,selected,false) { values ->
+                                        selected = values; rows = emptyList(); page = 0; cancel()
+                                    }
+                                    Action("加载片单",Icons.Outlined.PlayArrow,true,work == null) { load(current,module,selected) }
+                                }
+                                items(rows) { row ->
+                                    Entry(row.film.name,row.film.subtitle,if (row.category) Icons.Outlined.Folder else Icons.Outlined.Movie) {
+                                        if (row.category) choose = row else model.searchFor(row.film.name,"")
+                                    }
+                                }
+                            }
+                        }
+                        else -> {
                             item {
-                                Tags(library.map { it.name },library.indexOf(current)) {
-                                    reset(); active = library[it].id; moduleId = ""
-                                }
-                                Text(current.summary,style = typography.bodySmall)
+                                Text("支持明文 WidgetMetadata 脚本或 .fwd 订阅清单。脚本可向公共网络发送你填写的参数，切勿输入个人凭据。")
+                                Field("公开 HTTPS 地址",address,paste = true) { address = it }
                                 Buttons {
-                                    Action("设为首选",Icons.Outlined.PushPin) { store.put("preferredWidget",current.id); model.alert("已设为首选") }
-                                    if (WidgetEngine.valid(current.source)) Action("检查更新") { perform {
-                                        examine(WidgetEngine.remote(current.source),current.source,updating = current)
-                                    } }
-                                    Action("移除",Icons.Outlined.DeleteOutline) { drop = current }
-                                }
-                                Section("数据源")
-                                Tags(current.modules.map { it.title }, current.modules.indexOf(module)) {
-                                    reset(); moduleId = current.modules[it].id
-                                }
-                                WidgetFields(module,selected,false) { values ->
-                                    selected = values; rows = emptyList(); page = 0; cancel()
-                                }
-                                Action("加载片单",Icons.Outlined.PlayArrow,true,work == null) { load(current,module,selected) }
-                            }
-                            items(rows) { row ->
-                                Entry(row.film.name,row.film.subtitle,if (row.category) Icons.Outlined.Folder else Icons.Outlined.Movie) {
-                                    if (row.category) choose = row else model.searchFor(row.film.name,"")
+                                    Action("预览链接",Icons.Outlined.Link,true,work == null && WidgetEngine.valid(address.trim())) {
+                                        val link = address.trim()
+                                        perform { examine(WidgetEngine.remote(link),link) }
+                                    }
+                                    Action("本地文件",Icons.Outlined.FolderOpen) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
                                 }
                             }
-                            if (rows.isNotEmpty() && !last && module.fields.any { it.name in setOf("page","offset") })
-                                item { Action("加载下一页", enabled = work == null) { load(current,module,selected,page+1) } }
-                        }
-                    }
-                    else -> {
-                        item {
-                            Text("支持明文 WidgetMetadata 脚本或 .fwd 订阅清单。脚本可向公共网络发送你填写的参数，切勿输入个人凭据。")
-                            Field("公开 HTTPS 地址",address,paste = true) { address = it }
-                            Buttons {
-                                Action("预览链接",Icons.Outlined.Link,true,work == null && WidgetEngine.valid(address.trim())) {
-                                    val link = address.trim()
-                                    perform { examine(WidgetEngine.remote(link),link) }
+                            if (sources.isNotEmpty()) item { Section("订阅清单") }
+                            items(sources) { entry ->
+                                Entry(entry.name,entry.address.label(),Icons.Outlined.Widgets) {
+                                    perform { examine(WidgetEngine.remote(entry.address),entry.address,entry) }
                                 }
-                                Action("本地文件",Icons.Outlined.FolderOpen) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert("找不到文件选择器") } }
-                            }
-                        }
-                        if (sources.isNotEmpty()) item { Section("订阅清单") }
-                        items(sources) { entry ->
-                            Entry(entry.name,entry.address.label(),Icons.Outlined.Widgets) {
-                                perform { examine(WidgetEngine.remote(entry.address),entry.address,entry) }
                             }
                         }
                     }
+                }
+                val next = if (tab == 1 && rows.isNotEmpty() && !last &&
+                    module?.fields?.any { it.name == "page" || it.name == "offset" } == true) page + 1 else null
+                FeedNavigation(feed,next,work != null,model.screen == Screen.Widgets && preview == null && drop == null && choose == null) {
+                    if (next != null && work == null && page + 1 == next && current != null && module != null &&
+                        model.screen == Screen.Widgets) load(current,module,selected,next)
                 }
             }
         }

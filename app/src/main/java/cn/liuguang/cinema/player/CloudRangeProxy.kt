@@ -5,6 +5,7 @@ import androidx.media3.datasource.okhttp.OkHttpDataSource
 import cn.liuguang.cinema.data.CloudSettings
 import cn.liuguang.cinema.data.LocalHttpRequest
 import cn.liuguang.cinema.data.Net
+import cn.liuguang.cinema.data.Playback
 import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
@@ -35,7 +36,7 @@ import java.util.concurrent.TimeUnit
 internal class CloudRangeProxy {
     companion object {
         private const val MAX_CLIENTS = 8
-        private const val MAX_CHUNK = 8 * 1024 * 1024
+        private const val MAX_CHUNK = CloudSettings.MAX_CHUNK_MB * 1024 * 1024
         const val MAX_WINDOW = 16 * 1024 * 1024
         private const val COPY_BUFFER = 64 * 1024
         private val reservedHeaders = setOf("range","if-range","accept-encoding","content-length","transfer-encoding",
@@ -44,25 +45,28 @@ internal class CloudRangeProxy {
         // Reserve the whole ordered window before submitting any work. A later chunk
         // must never take the last permits away from the first chunk in a stream.
         private val budget = Semaphore(MAX_WINDOW)
-        private fun pool(name: String) = ThreadPoolExecutor(MAX_CLIENTS,MAX_CLIENTS,15,TimeUnit.SECONDS,
-            ArrayBlockingQueue(MAX_CLIENTS * 6)) { r -> Thread(r,"cloud-proxy-$name").apply { isDaemon = true } }
+        private fun pool(name: String, workers: Int = MAX_CLIENTS) = ThreadPoolExecutor(workers,workers,15,TimeUnit.SECONDS,
+            ArrayBlockingQueue(MAX_CLIENTS * CloudSettings.MAX_THREADS)) { r -> Thread(r,"cloud-proxy-$name").apply { isDaemon = true } }
             .apply { allowCoreThreadTimeOut(true) }
         private val clients = pool("conn")
         private val watchers = pool("disconnect")
-        private val chunks = pool("chunk")
+        private val chunks = pool("chunk",CloudSettings.MAX_THREADS)
     }
 
     private class Route(
         val request: Request,
         val client: OkHttpClient,
         val threads: Int,
-        val chunkBytes: Int
+        val chunkBytes: Int,
+        val dav: Boolean
     ) {
+        @Volatile var window = 0
+        @Volatile var davSize = minOf(chunkBytes,384 * 1024)
         @Volatile var probe: Probe? = null
         @Volatile var sequential = false
     }
 
-    private class Probe(
+    internal class Probe(
         val size: Long? = null,
         val type: String = "application/octet-stream",
         val partial: Boolean = false,
@@ -73,7 +77,11 @@ internal class CloudRangeProxy {
             tag.length >= 2 && tag.first() == '"' && tag.last() == '"' &&
                 (1 until tag.lastIndex).none { tag[it] == '"' || tag[it].code <= 32 || tag[it].code == 127 }
         }
-        val validator = strongTag ?: modified
+        val validator = strongTag ?: modified?.takeIf { date ->
+            date.length == 29 && date.endsWith(" GMT") && runCatching {
+                java.time.ZonedDateTime.parse(date,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME)
+            }.isSuccess
+        }
 
         fun verify(response: Response,total: Long?) {
             fun changed(key: String,expected: String?) =
@@ -186,16 +194,26 @@ internal class CloudRangeProxy {
         headers: Map<String,String>,
         config: CloudSettings.Accel,
         hintName: String = "",
-        chunkBytesOverride: Int? = null
+        chunkBytesOverride: Int? = null,
+        davRoot: String = "",
+        publicOnly: Boolean = false,
+        drive: Playback? = null
     ): String {
         val source = Request.Builder().url(url).header("Accept-Encoding","identity")
         val scoped = headers.filter { (k,v) ->
             k.isNotBlank() && v.isNotBlank() && k.trim().lowercase() !in reservedHeaders
         }
-        scoped.forEach { (k,v) -> source.header(k,v) }
+        if (drive == null) scoped.forEach { (k,v) -> source.header(k,v) }
         val request = source.build()
         val origin = request.url
-        val client = if (scoped.isEmpty()) http else http.newBuilder().addNetworkInterceptor { chain ->
+        val base = if (publicOnly) MediaNetwork.publicTransport else http
+        val client = if (drive != null) {
+            require(publicOnly && davRoot.isEmpty() && drive.episode.url == url && drive.driveMedia?.preview == false)
+            MediaNetwork.driveClient(drive)
+        } else if (davRoot.isNotEmpty()) {
+            require(!publicOnly && cn.liuguang.cinema.data.Servers.allowedDav(davRoot,url))
+            DavTransport.client(base,davRoot,scoped)
+        } else if (scoped.isEmpty()) base else base.newBuilder().addNetworkInterceptor { chain ->
             val req = chain.request()
             val out = req.newBuilder()
             val same = (!origin.isHttps || req.url.isHttps) && MediaNetwork.isSameCloudOrOrigin(origin,req.url)
@@ -206,13 +224,14 @@ internal class CloudRangeProxy {
         }.build()
         start()
         val token = UUID.randomUUID().toString().replace("-","")
-        val chunkBytes = chunkBytesOverride?.coerceIn(16 * 1024,MAX_CHUNK)
-            ?: config.chunkMb.coerceIn(1,8) * 1024 * 1024
+        // A large custom upper bound must not reduce a parallel route to one worker.
+        val chunkBytes = minOf(MAX_WINDOW / config.connections,
+            chunkBytesOverride?.coerceIn(16 * 1024,MAX_CHUNK) ?: config.limitBytes)
         if (routes.size >= 6) {
             val oldest = routes.remove(routes.keys.first())
             active.filter { it.route === oldest }.forEach { it.cancel() }
         }
-        routes[token] = Route(request,client,if (config.enabled) config.threads.coerceIn(1,6) else 1,chunkBytes)
+        routes[token] = Route(request,client,config.connections,chunkBytes,davRoot.isNotEmpty())
         val ext = extractExtension(hintName).ifEmpty { extractExtension(request.url.encodedPath) }
         val suffix = if (ext.isNotEmpty()) "/media.$ext" else ""
         return "http://127.0.0.1:$port/cloud/$token$suffix"
@@ -227,6 +246,28 @@ internal class CloudRangeProxy {
         val parsed = url.toHttpUrlOrNull() ?: return false
         return parsed.scheme == "http" && parsed.host == "127.0.0.1" && parsed.port == port &&
             parsed.encodedPath.startsWith("/cloud/") && routes.containsKey(parsed.pathSegments.getOrNull(1))
+    }
+
+    /** Current negotiated read window, independent of the requested policy. */
+    @Synchronized internal fun readWindow(url: String): Int {
+        if (!isOwnUrl(url)) return 0
+        val id = url.toHttpUrlOrNull()?.pathSegments?.getOrNull(1) ?: return 0
+        val route = routes[id] ?: return 0
+        return when {
+            route.sequential -> 1
+            route.probe == null -> 0
+            else -> maxOf(1,route.window)
+        }
+    }
+
+    @Synchronized fun davReadAhead(): String {
+        val route = routes.values.lastOrNull { it.dav } ?: return ""
+        return when {
+            route.sequential -> "顺序读取"
+            route.window > 1 -> "并行预读 · ${route.window} 块 · 单块最多 ${route.chunkBytes / 1024} KiB"
+            route.probe == null -> "正在确认分段读取支持"
+            else -> "按需读取"
+        }
     }
 
     @Synchronized fun clearRoutes() {
@@ -307,6 +348,59 @@ internal class CloudRangeProxy {
         }
     }
 
+    // Combine capability discovery with the first playable bytes. A NAS which
+    // ignores Range streams that same response instead of paying for two GETs.
+    // null means the complete request was handled, otherwise return its tail.
+    private fun openDav(transfer: Transfer, route: Route, range: CloudRangeRequest?,
+                        header: String?, reply: Reply): CloudRangeRequest? {
+        val start = range?.first ?: 0L
+        val last = minOf(range?.last ?: Long.MAX_VALUE, start + minOf(Long.MAX_VALUE - start,COPY_BUFFER - 1L))
+        val call = transfer.call(route,"bytes=$start-$last")
+        try {
+            call.execute().use { response ->
+                transfer.checkActive()
+                if (response.code == 200) {
+                    val info = Probe(response.identityLength(),response.header("Content-Type") ?: "application/octet-stream",
+                        false,response.header("ETag"),response.header("Last-Modified"))
+                    val current = synchronized(route) {
+                        route.sequential = true
+                        route.probe ?: info.also { route.probe = it }
+                    }
+                    direct(transfer,route,current,range,header,reply,response)
+                    return null
+                }
+                if (response.code != 206) {
+                    reply.error(response.code.takeIf { it in 400..599 } ?: 502)
+                    return null
+                }
+                val bytes = CloudByteRange.from(response)
+                if (bytes.first != start || bytes.last != minOf(last,bytes.total-1)) throw ProtocolException("Incorrect opening range")
+                val sample = response.body!!.byteStream().readCloudChunk(bytes.length.toInt())
+                val info = Probe(bytes.total,response.header("Content-Type") ?: "application/octet-stream",
+                    true,response.header("ETag"),response.header("Last-Modified"))
+                val current = synchronized(route) { route.probe ?: info.also { route.probe = it } }
+                current.verify(response,bytes.total)
+                val target = range?.resolve(bytes.total) ?: CloudByteRange(0,bytes.total-1,bytes.total)
+                // A changing DAV file cannot be stitched from independently fetched versions.
+                if (current.validator == null && bytes != target) {
+                    route.sequential = true
+                } else {
+                    transfer.checkActive()
+                    reply.start(if (range == null) 200 else 206,current.type,target.length,true,
+                        if (range == null) null else target.contentRange)
+                    reply.out.write(sample)
+                    reply.out.flush()
+                    if (bytes == target) return null
+                    return CloudRangeRequest(bytes.last + 1,target.last)
+                }
+            }
+        } finally {
+            transfer.release(call)
+        }
+        direct(transfer,route,checkNotNull(route.probe),range,header,reply)
+        return null
+    }
+
     private fun handle(transfer: Transfer) {
         val conn = transfer.socket
         conn.soTimeout = 15_000
@@ -325,27 +419,36 @@ internal class CloudRangeProxy {
             finally { transfer.cancel() }
         }
         try {
+            val requested = request.range?.let { CloudRangeRequest.parse(it) ?: return reply.error(416,route.probe?.size) }
+            val range = if (route.dav && route.probe == null && request.method == "GET" &&
+                (requested == null || requested.first != null)) {
+                openDav(transfer,route,requested,request.range,reply) ?: return
+            } else requested
             val info = probe(route,transfer)
+            if (route.dav && (!info.partial || info.validator == null)) route.sequential = true
             transfer.checkActive()
             val total = info.size
             if (request.method == "HEAD") {
                 if (route.probe == null) return reply.error(502)
                 return reply.start(200,info.type,total,info.partial && !route.sequential)
             }
-            val range = request.range?.let { CloudRangeRequest.parse(it) ?: return reply.error(416,total) }
             val target = if (total == null || total == 0L) null
                 else if (range == null) CloudByteRange(0,total-1,total) else range.resolve(total)
             if (range != null && total != null && target == null) return reply.error(416,total)
+            // Near the end of a DAV file a seek can be shorter than one nominal
+            // chunk. Size the fan-out by the bootstrap slice, not the buffer target.
+            val unit = if (route.dav) minOf(route.chunkBytes,192 * 1024) else route.chunkBytes
             if (target != null && info.partial && !route.sequential && route.threads > 1 &&
-                target.total > route.chunkBytes) {
+                target.total > unit && (!route.dav || target.length > unit)) {
                 val count = minOf(route.threads,MAX_WINDOW / route.chunkBytes,
-                    ((target.length - 1) / route.chunkBytes + 1).coerceAtMost(6).toInt())
+                    ((target.length - 1) / unit + 1).coerceAtMost(CloudSettings.MAX_THREADS.toLong()).toInt())
                 // Each slot can grow to the steady chunk length after the short
                 // bootstrap reads. Reserve its entire slab before launching work.
                 val slab = minOf(route.chunkBytes.toLong(),(target.length-1)/count+1).toInt()
                 val bytes = count * slab
                 val reservation = CloudChunkWindow.reserve(budget,bytes)
                 if (reservation != null) {
+                    route.window = count
                     val next = reservation.use {
                         parallel(transfer,route,info,target,count,slab,range != null,reply,it)
                     }
@@ -360,7 +463,7 @@ internal class CloudRangeProxy {
                     }
                 }
             }
-            direct(transfer,route,info,range,request.range,reply)
+            direct(transfer,route,info,range,if (reply.committed) target?.header else request.range,reply)
         } catch (_: IOException) {
             if (!transfer.cancelled) reply.error(502)
         }
@@ -386,6 +489,11 @@ internal class CloudRangeProxy {
                     // and grow in place as the reader consumes consecutive bytes.
                     val lead = queued - target.first
                     val wanted = when {
+                        // Keep the first DAV batches equally short. A seek to a non-key
+                        // frame needs several hundred KiB before the first picture and
+                        // must not wait for the full steady-state (up to 2 MiB) block.
+                        route.dav && lead < 1152 * 1024 -> 192 * 1024
+                        route.dav -> route.davSize
                         lead == 0L -> 192 * 1024
                         lead < 640 * 1024 -> 512 * 1024
                         lead < 1536 * 1024 -> 1024 * 1024
@@ -400,10 +508,15 @@ internal class CloudRangeProxy {
                     val task = try {
                         reservation.submit(chunks) {
                             transfer.checkActive()
+                            val start = System.nanoTime()
                             call.execute().use { response ->
                                 if (CloudByteRange.from(response) != part) throw ProtocolException("Mismatched media range")
                                 info.verify(response,part.total)
                                 response.body!!.byteStream().readCloudChunk(buffer,length)
+                            }
+                            if (route.dav && length >= 192 * 1024 && !transfer.cancelled) {
+                                val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                                route.davSize = DavTransport.nextSize(length,elapsed,route.chunkBytes)
                             }
                         }
                     } catch (_: RejectedExecutionException) {
@@ -452,11 +565,12 @@ internal class CloudRangeProxy {
     }
 
     private fun direct(
-        transfer: Transfer,route: Route,info: Probe,range: CloudRangeRequest?,header: String?,reply: Reply
+        transfer: Transfer,route: Route,info: Probe,range: CloudRangeRequest?,header: String?,reply: Reply,
+        existing: Response? = null
     ) {
-        val call = transfer.call(route,header)
+        val call = if (existing == null) transfer.call(route,header) else null
         try {
-            call.execute().use { response ->
+            (existing ?: requireNotNull(call).execute()).use { response ->
                 transfer.checkActive()
                 if (response.code !in 200..299)
                     return reply.error(response.code.takeIf { it in 400..599 } ?: 502,info.size)
@@ -525,7 +639,7 @@ internal class CloudRangeProxy {
                 reply.out.flush()
             }
         } finally {
-            transfer.release(call)
+            if (call != null) transfer.release(call)
         }
     }
 }

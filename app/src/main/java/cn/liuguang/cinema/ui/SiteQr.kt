@@ -14,10 +14,12 @@ import kotlinx.coroutines.withContext
 /** A challenge belongs to its current site dialog only. Never cache, log, share
  * across windows or send a repository-provided intent to the system. */
 internal class SiteQr private constructor(
-    val bitmap: Bitmap, val app: LoginSite?, val code: LoginCode?, val readable: Boolean
+    val bitmap: Bitmap, val app: LoginSite?, val code: LoginCode?, val readable: Boolean,
+    val fingerprint: String = ""
 ) {
     val button: String get() = when {
         app == null -> "选择扫码客户端"
+        app == LoginSite.UC || app == LoginSite.BAIDU -> "打开${app.clientName}首页扫码"
         code != null -> "用${app.clientName}授权"
         else -> "用${app.clientName}扫码"
     }
@@ -29,7 +31,7 @@ internal class SiteQr private constructor(
             // cannot safely pass the URL as a deep link.
             val host = text.takeIf { it.length <= 4096 }?.toHttpUrlOrNull()?.host
             val known = host?.let { h -> LoginSite.entries.singleOrNull { it.owns(h) } }
-            return SiteQr(bitmap, code?.site ?: known ?: hint, code, true)
+            return SiteQr(bitmap, code?.site ?: known ?: hint, code, true, text.sha256())
         }
 
         /** Examine only an image offered by the active site. No screenshot, file or upload. */

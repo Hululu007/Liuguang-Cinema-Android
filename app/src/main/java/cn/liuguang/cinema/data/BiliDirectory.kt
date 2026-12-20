@@ -10,19 +10,27 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONObject
 import org.jsoup.Jsoup
 
+internal class BiliVerificationNeeded : UserProblem(BiliDirectory.verification)
+
 /** Local Bili directories use the active account only on official HTTPS APIs.
  * Public clients, imported metadata and paired devices always use guest requests. */
 internal class BiliDirectory(private val read: suspend (String, Map<String,String>) -> String = { url, headers ->
-    Net.read(url, headers, 3*1024*1024, publicOnly=true, timeoutSeconds=9, follow=false).catalogText(6*1024*1024)
+    val response = if (BiliApi.official(url)) BiliApi.read(url,headers,3*1024*1024,9)
+        else {
+            require(headers.isEmpty())
+            Net.read(url,limit=3*1024*1024,publicOnly=true,timeoutSeconds=9,follow=false)
+        }
+    response.catalogText(6*1024*1024)
 }) {
     private data class Visitor(
         val cookie: String,
         val key: String,
         val until: Long,
         val userAgent: String = "",
-        val verified: Boolean = false
+        val verified: Boolean = false,
+        val proof: Long = 0
     )
-    internal data class Credentials(
+    internal class Credentials(
         val cookie: String,
         val buvid3: String,
         val buvid4: String,
@@ -35,25 +43,33 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
     // site only when returning the page and keep paired callers in a guest scope.
     private val official = CatalogMemo()
     @Volatile private var visitor: Visitor? = null
+    @Volatile private var lastVerified = 0L
     @Volatile private var publicVisitor: Visitor? = null
     private val epoch = java.util.concurrent.atomic.AtomicLong()
     private val pageCache = ConcurrentHashMap<String, PageEntry>()
     private val headers = mapOf("Referer" to "https://www.bilibili.com/","Origin" to "https://www.bilibili.com")
 
-    fun clearSession() {
+    @Synchronized fun clearSession() {
         epoch.incrementAndGet()
         visitor = null
         official.invalidate()
         pageCache.clear()
     }
 
-    fun clearCache() {
-        clearSession()
+    @Synchronized fun clearCache(keepVerification: Boolean = false) {
+        if (keepVerification && currentProof() != null) {
+            epoch.incrementAndGet()
+            official.invalidate()
+            pageCache.clear()
+        } else clearSession()
         publicVisitor = null
         clearShared()
     }
 
-    private fun cleanCookie(raw: String): String {
+    /** Accept only the official API's visitor/challenge state. A verification page
+     * cannot sign into another account, export its profile or replace an app login. */
+    private fun cleanCookie(raw: String, session: String): String {
+        if (raw.length !in 1..16384 || raw.any(Char::isISOControl)) return ""
         val out = linkedMapOf<String, String>()
         for (part in raw.split(';')) {
             val trimmed = part.trim()
@@ -61,12 +77,17 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
             if (eq <= 0) continue
             val name = trimmed.substring(0, eq).trim()
             val value = trimmed.substring(eq + 1).trim()
-            if (name.matches(Regex("[A-Za-z0-9_.-]{1,64}")) &&
-                value.length in 1..1024 && value.none { it.isISOControl() || it == ';' }) {
-                out[name] = value
+            if (name.equals("SESSDATA",true)) {
+                if (value.isNotEmpty() && value != session) return ""
+                continue
             }
+            if (name !in visitorCookies || value.length !in 1..2048 ||
+                value.any { it !in '!'..'~' || it == ';' }) continue
+            if (out.put(name,value)?.let { it != value } == true) return ""
         }
-        return out.entries.take(32).joinToString("; ") { "${it.key}=${it.value}" }
+        if (out.isEmpty()) return ""
+        if (session.isNotEmpty()) out["SESSDATA"] = session
+        return out.entries.joinToString("; ") { "${it.key}=${it.value}" }.takeIf { it.length <= 8192 }.orEmpty()
     }
 
     private fun headersFor(guest: Visitor?): Map<String, String> = buildMap {
@@ -87,6 +108,7 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
     }
 
     private fun parseWbiKey(doc: JSONObject): String {
+        if (requiresVerification(doc)) throw BiliVerificationNeeded()
         val data = doc.optJSONObject("data") ?: doc.optJSONObject("result")
         val pair = data?.optJSONObject("wbi_img") ?: throw UserProblem("暂时不能读取哔哩哔哩搜索参数")
         fun image(name: String) = pair.text(name).toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty()
@@ -115,6 +137,7 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
                 val nav = async { JSONObject(read("$api/x/web-interface/nav", navHeaders)) }
                 spi.await() to nav.await()
             }
+            if (requiresVerification(spiDoc) || requiresVerification(navDoc)) throw BiliVerificationNeeded()
             val spi = spiDoc.optJSONObject("data")
             val code = spi?.text("b_3").orEmpty()
             if (!code.matches(Regex("[a-zA-Z0-9_-]{6,128}"))) throw UserProblem("哔哩哔哩暂未提供访客会话")
@@ -129,6 +152,34 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
                 if (!it.verified) publicVisitor = it
             }
         }
+    }
+
+    /** Never expose a validated local visitor to the public guest path, linked
+     * devices or components. Callers must already have authorized the account. */
+    private fun currentProof(): Visitor? =
+        visitor?.takeIf { it.proof != 0L && System.nanoTime() < it.until }
+    // A proof can expire without a write. Keep old bindings retired even after 0 → valid → expired.
+    internal fun proofRevision() = currentProof()?.proof ?: -lastVerified
+    internal fun verifiedCredentials(session: String): Credentials? {
+        val active = currentProof()?.takeIf { cookieValue(it.cookie,"SESSDATA").orEmpty() == session } ?: return null
+        return Credentials(active.cookie,cookieValue(active.cookie,"buvid3").orEmpty(),
+            cookieValue(active.cookie,"buvid4").orEmpty(),active.key,active.userAgent)
+    }
+
+    private fun localHeaders(session: String, guest: Boolean): Map<String,String> {
+        if (guest) return headers
+        val verified = verifiedCredentials(session)
+        if (verified != null) return headers + mapOf("Cookie" to verified.cookie,"User-Agent" to verified.userAgent)
+        return if (session.isEmpty()) headers else headers + ("Cookie" to "SESSDATA=$session")
+    }
+
+    /** Called by the host only after checking a live per-component grant. */
+    internal suspend fun componentVisitor(session: String): Credentials {
+        require(session.isNotBlank() && session.length <= 4096 && session.none { it !in '!'..'~' || it == ';' })
+        val active = visit(userSession=session)
+        check(cookieValue(active.cookie,"SESSDATA") == session)
+        return Credentials(active.cookie,cookieValue(active.cookie,"buvid3").orEmpty(),
+            cookieValue(active.cookie,"buvid4").orEmpty(),active.key,active.userAgent)
     }
 
     /** Shared public visitor cookie (buvid3/buvid4) and WBI signing key. */
@@ -147,19 +198,55 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
 
     internal suspend fun wbiKey(): String = credentials().key
 
+    /** The active account may differ from the new candidate. Validate the
+     * candidate without modifying this directory, even on success. */
+    internal suspend fun checkLogin(raw: String, agent: String, session: String, syncProof: String): LoginStep.Bili? {
+        if (session.length !in 1..4096 || session.any { it !in '!'..'~' || it == ';' }) return null
+        val cookie = cleanCookie(raw,session).takeIf(String::isNotEmpty) ?: return null
+        val ua = agent.trim().takeIf { it.length in 1..512 && it.all { c -> c in ' '..'~' } } ?: return null
+        val doc = JSONObject(read("$api/x/web-interface/nav",headers + mapOf("Cookie" to cookie,"User-Agent" to ua)))
+        if (requiresVerification(doc)) return null
+        val data = BiliClient.data(doc)
+        if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) return null
+        val profile = BiliClient.parseNavProfile(data)
+        val visitor = runCatching {
+            Credentials(cookie,cookieValue(cookie,"buvid3").orEmpty(),cookieValue(cookie,"buvid4").orEmpty(),
+                parseWbiKey(doc),ua)
+        }.getOrNull()?.takeIf { it.buvid3.isNotBlank() }
+        return LoginStep.Bili(profile,session,syncProof,visitor)
+    }
+
+    /** Install only after the vault has committed the corresponding login. */
+    @Synchronized internal fun acceptLogin(result: LoginStep.Bili) {
+        val candidate = result.visitor ?: return
+        if (cookieValue(candidate.cookie,"SESSDATA") != result.session) return
+        lastVerified = epoch.incrementAndGet()
+        visitor = Visitor(candidate.cookie,candidate.key,System.nanoTime()+1_800_000_000_000L,
+            candidate.userAgent,verified=true,proof=lastVerified)
+        official.invalidate()
+        pageCache.clear()
+    }
+
     /** Captures cookies from the in-app official Bilibili verification WebView, validates
      * them live against Bilibili's WBI API, and stores them in memory only. */
-    suspend fun completeVerification(rawCookie: String, userAgent: String, sampleQuery: String = ""): Boolean {
+    suspend fun completeVerification(rawCookie: String, userAgent: String, sampleQuery: String = "",
+                                     accountSession: String = "", video: String = "",
+                                     current: () -> Boolean = { true }): Boolean {
+        if (!current() || accountSession.length > 4096 ||
+            accountSession.any { it !in '!'..'~' || it == ';' }) return false
         val version = epoch.get()
-        val sanitized = cleanCookie(rawCookie)
+        val sanitized = cleanCookie(rawCookie,accountSession)
         if (sanitized.isEmpty()) return false
-        val ua = userAgent.trim().take(320).takeIf { it.none(Char::isISOControl) }.orEmpty()
-        val hasBuvid = sanitized.contains("buvid3=", ignoreCase = true)
+        val ua = userAgent.trim().takeIf { it.length in 1..512 && it.all { c -> c in ' '..'~' } } ?: return false
+        val hasBuvid = cookieValue(sanitized,"buvid3") != null
         val effectiveCookie = if (hasBuvid) sanitized else {
-            val spi = runCatching { JSONObject(read("$api/x/frontend/finger/spi", headers)).optJSONObject("data") }.getOrNull()
+            val spi = try { JSONObject(read("$api/x/frontend/finger/spi", headers)).optJSONObject("data") }
+                catch (cancel: CancellationException) { throw cancel }
+                catch (_: Exception) { return false }
             val b3 = spi?.text("b_3").orEmpty().takeIf { it.matches(Regex("[a-zA-Z0-9_-]{6,128}")) }.orEmpty()
-            if (b3.isNotEmpty()) "$sanitized; buvid3=$b3" else sanitized
+            if (b3.isNotEmpty()) "$sanitized; buvid3=$b3" else return false
         }
+        if (!current()) return false
         val key = try { fetchWbiKey(effectiveCookie, ua) } catch (e: CancellationException) { throw e } catch (_: Exception) { return false }
         val candidate = Visitor(effectiveCookie, key, System.nanoTime() + 1_800_000_000_000L, ua, verified = true)
         val probe = sampleQuery.trim().take(128).ifEmpty { "纪录片" }
@@ -168,18 +255,32 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         val args = if (owner != null) mapOf("mid" to owner, "pn" to "1", "ps" to "10")
         else mapOf("search_type" to "video", "keyword" to probe, "page" to "1", "order" to "totalrank", "duration" to "0")
         val ok = try {
-            val doc = JSONObject(read("$api$path?" + webQuery(key, args, System.currentTimeMillis() / 1000), headersFor(candidate)))
-            val code = doc.optInt("code", -1)
-            val voucher = doc.optJSONObject("data")?.text("v_voucher").orEmpty()
-            code == 0 && voucher.isEmpty()
+            if (!current()) return false
+            val id = video.takeIf { it.isNotEmpty() }?.let { canonical(it) ?: return false }
+            val url = if (id != null) api + BiliClient.detailPath(id)
+                else "$api$path?" + webQuery(key,args,System.currentTimeMillis()/1000)
+            val data = BiliClient.data(JSONObject(read(url,headersFor(candidate))))
+            when {
+                id != null && id.startsWith("av") -> data.text("aid") == id.drop(2)
+                id != null && id.startsWith("ss") -> data.text("season_id") == id.drop(2)
+                id != null -> data.text("bvid") == id
+                owner != null -> data.optJSONObject("list")?.optJSONArray("vlist") != null
+                else -> data.optJSONArray("result") != null || data.optInt("numResults",-1) == 0
+            }
         } catch (e: CancellationException) { throw e } catch (_: Exception) { false }
         if (!ok) return false
         gate.withLock {
-            if (version != epoch.get()) return false
-            visitor = candidate
-            epoch.incrementAndGet()
-            official.invalidate()
-            pageCache.clear()
+            currentCoroutineContext().ensureActive()
+            if (!current()) return false
+            synchronized(this) {
+                // Do not enter the vault from inside this lock. Account changes
+                // advance the epoch while holding the vault, including A → B → A.
+                if (version != epoch.get()) return false
+                lastVerified = epoch.incrementAndGet()
+                visitor = candidate.copy(proof=lastVerified)
+                official.invalidate()
+                pageCache.clear()
+            }
         }
         return true
     }
@@ -206,12 +307,12 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         val doc = JSONObject(read("$api$path?"+webQuery(guest.key,query,System.currentTimeMillis()/1000),
             headersFor(guest)))
         val statusCode = doc.optInt("code")
-        if (!doc.optJSONObject("data")?.text("v_voucher").isNullOrEmpty() || statusCode in setOf(-352, -412)) {
+        if (requiresVerification(doc)) {
             gate.withLock {
                 if (visitor === guest) visitor = null
                 if (publicVisitor === guest) publicVisitor = null
             }
-            throw UserProblem(verification)
+            throw BiliVerificationNeeded()
         }
         if (statusCode in setOf(-403,-101,-400)) gate.withLock {
             if (visitor === guest) visitor = null
@@ -250,7 +351,10 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         } }.awaitAll()
         val pages = results.mapNotNull { it.getOrNull() }
         val films = pages.flatMap { it.films }.distinctBy { it.id }
-        if (films.isEmpty()) results.firstNotNullOfOrNull { it.exceptionOrNull() }?.let { throw it }
+        if (films.isEmpty()) {
+            val failures = results.mapNotNull { it.exceptionOrNull() }
+            (failures.firstOrNull { it is BiliVerificationNeeded } ?: failures.firstOrNull())?.let { throw it }
+        }
         CatalogPage(films=films,page=request.page,pages=pages.maxOfOrNull { it.pages } ?: request.page)
     }
 
@@ -286,16 +390,36 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         return CatalogPage(categories,videos(doc.objects("list")), filters=doc.optJSONObject("filters"))
     }
 
+    /** This page is built into the player. Reuse the official directory
+     * reader, but give results the same identity as personal library items. */
+    suspend fun discover(request: CatalogRequest, privateMode: Boolean, userSession: String, reload: Boolean = false): CatalogPage {
+        if (request.op == "detail") {
+            val id = request.value
+            val endpoint = api+BiliClient.detailPath(id)
+            val session = userSession.takeIf { !privateMode && it.length in 1..4096 &&
+                it.none { c -> c.isISOControl() || c == ';' || c.isWhitespace() } }.orEmpty()
+            val official = localHeaders(session,privateMode)
+            val data = BiliClient.data(JSONObject(read(endpoint,official)))
+            currentCoroutineContext().ensureActive()
+            val page = if (id.startsWith("ep")) "https://www.bilibili.com/bangumi/play/$id" else officialPage(id)
+            return CatalogPage(films=listOf(BiliClient.officialDetail(Film("bili",id,id,webPage=page),data)))
+        }
+        val all = request.filters["scope"] != "video"
+        val site = Site("builtin","bili","哔哩哔哩",3,if (all) "csp_BiliYs" else "csp_Bili")
+        val page = query(site,request,linked=privateMode,userSession=if (privateMode) "" else userSession,reload=reload)
+        return page.copy(films=page.films.map { it.copy(site="bili") })
+    }
+
     suspend fun query(site: Site, request: CatalogRequest, linked: Boolean = false, userSession: String = "",
                       reload: Boolean = false): CatalogPage {
         val guestOnly = linked || site.fromPeer
         val session = userSession.takeIf { !guestOnly && it.length in 1..4096 &&
             it.none { c -> c.isISOControl() || c == ';' || c.isWhitespace() } }.orEmpty()
-        val detailHeaders = if (session.isNotEmpty()) headers + ("Cookie" to "SESSDATA=$session") else headers
+        val detailHeaders = localHeaders(session,guestOnly)
         val version = epoch.get()
         val cacheKey = when {
             request.op == "home" || request.op == "detail" ||
-                request.op == "category" && request.value in setOf(popular,ranked) ->
+                request.op == "category" && (request.value == popular || request.value in ranks) ->
                 "${site.hash}|$guestOnly|${session.sha256()}|${request.op}|${request.page}|${request.value}|$version"
             else -> null
         }
@@ -317,8 +441,9 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
                     CatalogPage(films=rows,page=request.page,
                         pages=if (feed.optBoolean("no_more") || rows.isEmpty()) request.page else request.page+1)
                 }
-                request.op == "category" && request.value == ranked -> {
-                    val feed = BiliClient.data(JSONObject(read("$api/x/web-interface/ranking/v2?rid=0&type=all",detailHeaders)))
+                request.op == "category" && request.value in ranks -> {
+                    val rid = ranks.getValue(request.value)
+                    val feed = BiliClient.data(JSONObject(read("$api/x/web-interface/ranking/v2?rid=$rid&type=all",detailHeaders)))
                     CatalogPage(films=videos(feed.objects("list")))
                 }
                 request.op == "search" -> search(request,guestOnly,session,version,searchesSeasons(site),reload)
@@ -367,7 +492,17 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
     }
 
     companion object {
-        const val verification = "哔哩哔哩需要在官方页面验证后搜索"
+        const val verification = "哔哩哔哩需要在官方页面完成验证"
+        private val visitorCookies = setOf("buvid3","buvid4","buvid_fp","buvid_fp_plain","bili_ticket",
+            "bili_ticket_expires","b_nut","_uuid","b_lsid","bili_voucher","gaia_vtoken")
+        internal fun requiresVerification(doc: JSONObject): Boolean {
+            val code = doc.optInt("code",-1)
+            if (code == -352 || code == -412) return true
+            // Gateways may wrap a challenge with an apparent expired-login code.
+            // Only an explicit, non-empty voucher in the envelope is a signal.
+            return listOf(doc,doc.optJSONObject("data"),doc.optJSONObject("result"))
+                .any { (it?.opt("v_voucher") as? String)?.isNotBlank() == true }
+        }
         private const val PAGE_CACHE_TTL_MS = 90_000L
         private val shared = BiliDirectory()
         internal suspend fun sharedCredentials(): Credentials = shared.credentials()
@@ -387,7 +522,13 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         private const val popular = "lg-public-popular"
         private const val ranked = "lg-public-ranking"
         private val feeds = listOf(Category(popular,"热门视频"),Category(ranked,"全站排行"))
-        fun verificationUrl(query: String): String {
+        private val regions = mapOf(1 to "动画",3 to "音乐",4 to "游戏",36 to "知识",188 to "科技",160 to "生活")
+        private val ranks = regions.keys.associateBy { "$ranked-$it" } + (ranked to 0)
+        val discovery = feeds + regions.map { Category("$ranked-${it.key}",it.value+"榜") }
+        internal fun verificationVideo(value: String): String =
+            canonical(value)?.takeIf { value == it } ?: BiliWebPage.parse(value)?.id?.takeIf { video.matches(it) }.orEmpty()
+        fun verificationUrl(query: String, video: String = ""): String {
+            if (video.isNotEmpty()) return officialPage(requireNotNull(canonical(video)))
             val owner = uploader.matchEntire(query)?.groupValues?.get(1)
             return if (owner != null) "https://space.bilibili.com/$owner/video"
                 else urlParams("https://search.bilibili.com/video","keyword" to query.take(128))

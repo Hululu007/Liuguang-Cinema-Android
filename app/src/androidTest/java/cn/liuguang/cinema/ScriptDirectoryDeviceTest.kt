@@ -283,4 +283,81 @@ class ScriptDirectoryDeviceTest {
             assertFalse(File(scratch,"directories/$hash").isFile)
         } finally { scratch.deleteRecursively() }
     }
+
+    @Test fun scriptOptionsUpgradeOnlyAnExistingGrantAndNeverReviveAfterClear() = runBlocking {
+        check(BuildConfig.DEBUG)
+        val scratch = java.nio.file.Files.createTempDirectory(app.cacheDir.toPath(),"script-options-").toFile()
+        val context = object : ContextWrapper(app) { override fun getNoBackupFilesDir() = scratch }
+        try {
+            val store = Vault(context)
+            val catalog = Catalog(context,store)
+            try {
+                val source = """{"sites":[{"key":"x","api":"./state.js","type":3}]}"""
+                val repo = catalog.import(root,source,"测试").entries.single()
+                val site = repo.sites.single()
+                val code = """
+                    import {load} from "assets://js/lib/cat.js";
+                    function home(){
+                      const title=load("<p>设置</p>")("p").text();
+                      return {list:[{vod_name:title,vod_id:(local.get("quality")||"default")+"-"+!!local.get("token")}]}
+                    }
+                    function action(cmd){
+                      if (cmd==="clear") local.clear(); else local.set("quality",cmd);
+                    }
+                """.trimIndent().toByteArray()
+                val legacy = "script.local." + site.hash
+                store.put(legacy,JSONObject().put("""["x","quality"]""","old").put("""["x","token"]""","test-only"))
+                val sha = catalog.review(site,code)
+                catalog.trust(site,sha)
+                suspend fun read() = catalog.query(site,CatalogRequest("home"),reload=true).films.single().id
+                // A new grant cannot inherit any legacy state.
+                assertEquals("default-false",read())
+                // Recreate an installed v1 grant in this disposable store only.
+                store.put(DirectoryScriptState.key(site.componentId),null)
+                assertEquals("old-false",read())
+                val result = catalog.spiderAction(site,"clear")
+                assertTrue(result.contains("核对"))
+                assertEquals("default-false",read())
+                catalog.spiderAction(site,"updated")
+                assertEquals("updated-false",read())
+                store.put("private",true)
+                try {
+                    assertEquals("default-false",read())
+                    catalog.spiderAction(site,"hidden")
+                } finally { store.put("private",null) }
+                assertEquals("updated-false",read())
+                catalog.revoke(site)
+                catalog.trust(site,catalog.review(site,code))
+                assertEquals("default-false",read())
+            } finally {
+                catalog.dispose()
+                store.flush()
+            }
+        } finally { scratch.deleteRecursively() }
+    }
+
+    @Test fun binaryProxyReturnsMoreThanOneEvaluationWithoutRunningTheHandlerAgain() = runBlocking {
+        val site = Site(root,"proxy","代理",3,"https://example.org/proxy.js")
+        val script = ScriptBundle("""
+            let calls=0;
+            function handleProxy() {
+              if (++calls!==1) throw new Error();
+              const data=new Uint8Array(2*1024*1024+7);
+              for (let i=0;i<data.length;i++) data[i]=(i*17+i%97)&255;
+              return [206,"video/mp2t",data,{"X-Test":"proxy"}];
+            }
+        """.trimIndent(),null)
+        var body: ByteArray? = null
+        val raw = withTimeout(21000) {
+            ScriptSandbox.call(app,site,script,"proxy","","",JSONObject(),payload={
+                check(body==null)
+                body=it
+            })
+        }
+        val header = JSONObject(raw)
+        assertEquals(206,header.getInt("status"))
+        assertEquals("",header.getString("body"))
+        assertEquals("proxy",header.getJSONObject("headers").getString("X-Test"))
+        assertArrayEquals(ByteArray(2*1024*1024+7) { (it*17+it%97).toByte() },body)
+    }
 }

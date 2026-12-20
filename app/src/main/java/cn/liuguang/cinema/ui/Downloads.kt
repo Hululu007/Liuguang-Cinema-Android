@@ -214,7 +214,8 @@ private fun Download.actionable() = state == Download.STATE_DOWNLOADING || state
             val chosen = pageContent(panel == tab,group).takeIf { it in groups }.orEmpty()
             val shown = section.filter { chosen.isEmpty() || info.optJSONObject(it.request.id)?.text("album") == chosen }
             val state = key(panel,chosen) { rememberLazyListState() }
-            LazyColumn(Modifier.fillMaxSize(),state,contentPadding = PaddingValues(layout.edge,6.dp,layout.edge,28.dp),
+            FeedList(Modifier.fillMaxSize(),state,enabled=panel == tab && model.screen == Screen.Downloads,
+                contentPadding = PaddingValues(layout.edge,6.dp,layout.edge,28.dp),
                 verticalArrangement = Arrangement.spacedBy(11.dp)) {
                 if (error.isNotEmpty()) item { Hint(error,"重试") { refresh++ } }
                 else if (tasks == null) item { CircularProgressIndicator() }

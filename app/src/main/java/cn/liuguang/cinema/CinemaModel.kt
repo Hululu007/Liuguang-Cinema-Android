@@ -15,6 +15,7 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import org.json.JSONArray
@@ -40,6 +41,22 @@ data class PageState(
     val loading: Boolean = false, val problem: String = "", val more: Boolean = false,
     val recovered: Boolean = false
 )
+
+/** Filters discovered on a category enrich the existing home. Keep the
+ * exact card pages and selection of siblings belonging to that home only. */
+internal fun CatalogPage.mergeShelfFilters(
+    category: String, response: CatalogPage, retained: MutableMap<String,PageState>?
+): CatalogPage {
+    val merged = withCategoryFilters(category,response)
+    if (retained != null && merged !== this) {
+        for (entry in retained.entries) {
+            val saved = entry.value
+            if (saved.home === this) entry.setValue(saved.copy(home=merged))
+        }
+    }
+    return merged
+}
+
 data class DetailState(
     val film: Film, val line: Int = 0, val index: Int = 0, val loading: Boolean = false,
     val error: String = "", val alternatives: List<Film> = emptyList(), val finding: Boolean = false, val handoff: Resume? = null
@@ -50,7 +67,11 @@ data class SearchState(
     val next: Map<String, Int> = emptyMap(), val revision: Long = -1, val started: Long = 0L,
     val sites: Map<String,SiteProgress> = emptyMap()
 )
-internal data class BiliVerificationRequest(val url: String, val query: String, val onVerified: () -> Unit)
+internal class BiliVerificationRequest(
+    val url: String, val query: String, val video: String,
+    val revision: Long, val generation: Long, val origin: Screen,
+    val valid: () -> Boolean, val onVerified: () -> Unit, val changes: StateFlow<*>?
+)
 
 internal object SearchSettings {
     const val KEY = "search.concurrency"
@@ -184,15 +205,50 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     internal var spiderAction by mutableStateOf<cn.liuguang.cinema.ui.SpiderActionRequest?>(null)
         private set
     fun openSpiderAction(site: Site, title: String, payload: String, initialResponse: Boolean = false) {
-        spiderAction = cn.liuguang.cinema.ui.SpiderActionRequest(site, title, payload, initialResponse=initialResponse)
+        // Only locally opened catalog cards carry this indication. A pending
+        // player command and a remote operation have their own entry points.
+        val digest = if (site.script && !site.fromPeer) catalog.siteGrant(site) else null
+        spiderAction = cn.liuguang.cinema.ui.SpiderActionRequest(site, title, payload, initialResponse=initialResponse,
+            scriptDigest=digest,scriptRevision=digest?.let { store.siteAccountRevision.value })
     }
     fun dismissSpiderAction() { spiderAction = null }
-    fun startBiliVerification(query: String, onVerified: () -> Unit) {
-        biliVerification = BiliVerificationRequest(BiliDirectory.verificationUrl(query), query, onVerified)
+    internal fun startBiliVerification(query: String, video: String = "", valid: () -> Boolean = { true },
+                                       changes: StateFlow<*>? = null, onVerified: () -> Unit) {
+        if (biliVerification != null || !ready || !valid()) return
+        if (store.flag("private")) return alert("无痕浏览不使用验证会话，请退出无痕模式后重试")
+        val id = BiliDirectory.verificationVideo(video)
+        val term = query.trim().take(128)
+        biliVerification = BiliVerificationRequest(BiliDirectory.verificationUrl(term,id),term,id,
+            store.siteAccountRevision.value,catalog.generation.value,screen,valid,onVerified,changes)
     }
-    fun dismissBiliVerification() { biliVerification = null }
-    suspend fun completeBiliVerification(cookie: String, userAgent: String, query: String): Boolean =
-        catalog.completeBiliVerification(cookie, userAgent, query)
+
+    internal fun dismissBiliVerification(request: BiliVerificationRequest) {
+        if (biliVerification === request) biliVerification = null
+    }
+
+    internal fun verificationCurrent(request: BiliVerificationRequest): Boolean =
+        biliVerification === request && ready && !store.flag("private") &&
+            request.revision == store.siteAccountRevision.value && request.generation == catalog.generation.value &&
+            request.origin == screen && request.valid()
+
+    internal suspend fun completeBiliVerification(request: BiliVerificationRequest, cookie: String,
+                                                   userAgent: String, current: () -> Boolean): Boolean {
+        if (!verificationCurrent(request)) return false
+        val accepted = withContext(Dispatchers.IO) {
+            catalog.completeBiliVerification(cookie,userAgent,request.query,request.video) {
+                current() && verificationCurrent(request)
+            }
+        }
+        return accepted && current() && verificationCurrent(request)
+    }
+
+    internal fun retryDetail(film: Film) {
+        val target = detail
+        if (target?.error == BiliDirectory.verification && target.film === film &&
+            catalog.biliOrigin(store,film)) {
+            startBiliVerification("",film.id,valid={ detail === target }) { open(film) }
+        } else open(film)
+    }
     var query by mutableStateOf("")
     var appearance by mutableStateOf("system")
     var systemLight by mutableStateOf("classicLight")
@@ -255,10 +311,15 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     var promptTvPush by mutableStateOf(false)
     internal var wallpaper by mutableStateOf<Film?>(null)
     private var listing: Job? = null
+    private var homeVerification: HomeVerification? = null
     private class InterruptedPage(val site: Site, val revision: Long, val failed: PageState)
     private var interruptedPage by mutableStateOf<InterruptedPage?>(null)
     private val connectivity by lazy { app.getSystemService(ConnectivityManager::class.java) }
     private var searching: SearchBatch? = null
+    // Only an actively submitted batch may carry its original account
+    // revision to an additional page. Automatic searches start as guests.
+    private var submission: SearchSubmission? = null
+    private var boundHome: Long? = null
     // One result set for this screen, including already paged films. Filtered views
     // share the same Film objects and never populate the memo in private mode.
     private var aggregate: SearchState? = null
@@ -280,9 +341,26 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            store.roomRevision.collect {
+            store.siteAccountRevision.collect { revision ->
+                if (homeVerification?.current(selected,page,revision) == false) homeVerification = null
+                if (boundHome?.let { it != revision } == true) {
+                    boundHome = null
+                    listing?.cancel()
+                    interruptedPage = null
+                    shelves.clear()
+                    page = PageState(problem="账号或授权已变化，请重新选择站点")
+                }
+                if (submission?.let { it.bound && it.revision != revision } == true) {
+                    searching?.cancel()
+                    submission = null
+                    aggregate = null
+                    search = SearchState(query,problem="账号或授权已变化，请重新搜索")
+                }
                 val active = cn.liuguang.cinema.player.PlaybackService.instance.value?.current ?: playback
-                if (active?.biliAccess?.usable(store) == false) {
+                if (active?.siteMedia?.usable(catalog) == false) {
+                    endVideo()
+                    alert("站点账号授权已变化，请重新选择片源")
+                } else if (active?.biliAccess?.usable(store) == false) {
                     endVideo()
                     alert("账号或隐私模式已变化，请重新打开哔哩哔哩视频")
                 }
@@ -356,6 +434,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
 
     fun go(target: Screen) {
         if (target == screen) return
+        biliVerification = null
         biliPrompt = null
         settingsTarget = null
         toolProvider = null
@@ -375,6 +454,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
     }
     fun back(): Boolean {
+        if (biliVerification != null) { biliVerification = null; return true }
         if (biliPrompt != null) { biliPrompt = null; return true }
         resolving?.cancel()
         if (wallpaper != null) { wallpaper = null; return true }
@@ -432,7 +512,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             if (target != null && catalog.authorized(target)) select(target)
             return
         }
-        val manual = if (update && target != null) pending else pending.filter { it.first.fromPeer }
+        val manual = if (update && target != null) pending else pending.filterNot { catalog.canAutoEnable(it.first) }
         val auto = pending.filter { it.first !in manual.map { row -> row.first } }
         if (manual.isNotEmpty()) directoryRequest = DirectoryRequest(manual,if (update) null else target,imported)
         if (auto.isNotEmpty()) autoEnableGroups(auto, target, imported, update)
@@ -504,7 +584,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         go(Screen.Folder)
     }
 
-    internal fun chooseSite(site: Site) {
+    internal fun chooseSite(site: Site, explicit: Boolean = false) {
         if (catalog.find(site.hash) !== site) return
         picker = false
         when (site.hostTool()) {
@@ -519,13 +599,14 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             SiteTool.None -> Unit
         }
         val pending = site.requiresDirectory && !catalog.authorized(site)
-        if (pending && !LocalDirectoryPolicy.needsAuto(site)) {
+        if (pending && !catalog.canAutoEnable(site)) {
             prepareDirectories(target=site)
             return
         }
         // The listing job already awaits local setup in Catalog.query. Select
         // immediately so a slow activation cannot later undo a second tap.
-        if (pending && site === selected) load() else select(site)
+        if (pending && site === selected) load() else selectSite(site,
+            explicit && site.script && !pending && !store.flag("private") && store.string(SiteAccounts.KEY).isNotEmpty())
         if (screen == Screen.Sources) go(Screen.Home)
     }
 
@@ -630,10 +711,11 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         if (!changingRepository && screen == Screen.Search && query.isNotBlank()) searchFor()
     }
-    fun select(site: Site?) {
+    fun select(site: Site?) = selectSite(site,false)
+    private fun selectSite(site: Site?, explicit: Boolean) {
         if (site != null && site.hostTool() != SiteTool.None) { chooseSite(site); return }
         picker = false
-        if (site === selected && page.problem.isEmpty()) return
+        if (site === selected && page.problem.isEmpty() && !explicit) return
         if (site != null && !store.flag("private")) {
             val latest = (listOf(site.hash) + store.array("recentSites").strings()).distinct().filter { catalog.find(it) != null }.take(8)
             store.put("recentSites",JSONArray(latest))
@@ -647,10 +729,13 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         listing?.cancel()
         interruptedPage = null
+        boundHome = null
+        homeVerification = null
         selected = site
         store.put("active", site?.hash.orEmpty())
         page = PageState()
-        if (site != null) loadPage("", emptyMap(), more = false, automatic = false)
+        if (site != null) loadPage("", emptyMap(), more = false, automatic = false,
+            visit=if (explicit) ScriptVisit(site,store.siteAccountRevision.value,"home") else null)
         if (repositoryChanged && screen == Screen.Search && query.isNotBlank()) searchFor()
     }
     // Remember completed shelves while the remote moves up and down. A refresh, site
@@ -700,12 +785,28 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     fun load(category: String = page.category, filters: Map<String, String> = page.filters, more: Boolean = false) =
         loadPage(category, filters, more, automatic = false, refresh = !more)
 
-    private fun loadPage(category: String, filters: Map<String, String>, more: Boolean, automatic: Boolean, refresh: Boolean = false) {
+    internal fun canVerifyHome(site: Site?, failed: PageState) =
+        homeVerification?.current(site,failed,store.siteAccountRevision.value) == true
+
+    internal fun verifyHome(site: Site?, failed: PageState) {
+        val challenge = homeVerification ?: return
+        fun current() = screen == Screen.Home && homeVerification === challenge && selected === site &&
+            page === failed && canVerifyHome(site,failed) && site != null && catalog.find(site.hash) === site
+        startBiliVerification(challenge.query,valid=::current) {
+            if (current()) loadPage(failed.category,failed.filters,failed.more,automatic=false,
+                refresh=!failed.more,visit=challenge.visit)
+        }
+    }
+
+    private fun loadPage(category: String, filters: Map<String, String>, more: Boolean, automatic: Boolean,
+                         refresh: Boolean = false, visit: ScriptVisit? = null) {
         val site = selected ?: return
         val revision = catalog.generation.value
+        val accessAtStart = store.siteAccountRevision.value
         val old = page
         if (!more && category == old.category && filters == old.filters) shelves.clear()
         if (more && (old.loading || !old.more)) return
+        homeVerification = null
         listing?.cancel()
         interruptedPage = null
         val keep = old.category == category && old.filters == filters
@@ -718,9 +819,17 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         listing = viewModelScope.launch {
             try {
                 val needHome = category.isEmpty() && !more
+                var opening = visit
+                suspend fun readHome(reload: Boolean): CatalogPage {
+                    val request = CatalogRequest("home")
+                    val selectedVisit = opening
+                    opening = null
+                    return if (selectedVisit == null || automatic || !needHome) catalog.query(site,request,reload=reload)
+                    else catalog.submittedQuery(site,request,selectedVisit,reload) { boundHome = selectedVisit.revision }
+                }
                 val preferDouban = needHome && !site.ownRecommendations && !store.flag("private") && RecommendationSettings.preferDouban(store)
                 val preferredHome = if (needHome && preferDouban) coroutineScope {
-                    val homeTask = async { site.enterHome(refresh) { catalog.query(site,CatalogRequest("home"),reload=it) } }
+                    val homeTask = async { site.enterHome(refresh,::readHome) }
                     val rows = try {
                         withTimeoutOrNull(2500) { discovery.popular { !store.flag("private") && RecommendationSettings.preferDouban(store) } }.orEmpty()
                     } catch (e: CancellationException) {
@@ -731,7 +840,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     val douban = DoubanRecommendations.films(rows)
                     if (douban.isEmpty()) home else home.copy(films = douban)
                 } else {
-                    if (needHome) site.enterHome(refresh) { catalog.query(site,CatalogRequest("home"),reload=it) } else old.home
+                    if (needHome) site.enterHome(refresh,::readHome) else old.home
                 }
                 val (actual,result) = if (needHome && filters.isEmpty()) {
                     site.openingShelf(preferredHome) { request -> catalog.query(site,request,reload = refresh) }
@@ -743,8 +852,18 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 ensureActive()
                 if (selected !== site || catalog.find(site.hash) !== site) return@launch
                 val films = (if (more) old.current.films + result.films else result.films).distinctBy { it.identity }
-                page = PageState(result.copy(films = films, page = number), preferredHome, actual, filters, recovered = recovering,
+                val retained = shelves.takeIf {
+                    !needHome && preferredHome === old.home && shelfSite == site.hash &&
+                        shelfGeneration == revision && catalog.generation.value == revision
+                }
+                val home = preferredHome.mergeShelfFilters(actual,result,retained)
+                page = PageState(result.copy(films = films, page = number), home,
+                    actual, filters, recovered = recovering,
                     more = result.pages > number && result.films.isNotEmpty() && (!more || films.size > old.current.films.size))
+                if (!more && !automatic && (result.extensionNotice || needHome && preferredHome.extensionNotice) &&
+                    screen == Screen.Home && !picker && message.isEmpty() && DirectoryForeground.available() &&
+                    catalog.generation.value == revision && catalog.authorized(site) && !store.flag("private"))
+                    message = "此扩展有使用提示，请查看来源说明。"
             } catch (ex: CancellationException) { throw ex }
             catch (ex: SiteCatalogInteractionException) {
                 if (!isActive || selected !== site || catalog.find(site.hash) !== site) return@launch
@@ -758,6 +877,8 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 ensureActive()
                 if (selected !== site) return@launch
                 page = page.copy(loading = false, problem = if (offline) "网络已断开，恢复连接后自动重试" else ex.forUser())
+                homeVerification = HomeVerification.pending(site,page,ex,accessAtStart,
+                    visit?.takeIf { it.revision == boundHome })
                 if (offline) interruptedPage = InterruptedPage(site, revision, page)
             }
         }
@@ -770,6 +891,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         searchSubset = emptySet()
         catalog.clearLookupCache()
         store.put("private",enabled)
+        if (enabled) catalog.stopRelaying()
     }
     private fun leaveSearch() {
         aggregate = null
@@ -778,21 +900,40 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             searchScope = ""
         } else {
             searching?.cancel()
-            search = search.copy(loading = false)
+            submission?.retire()
+            search = search.copy(loading=false,next=if (submission?.bound == true) emptyMap() else search.next,
+                problem=if (search.problem == BiliDirectory.verification) "本次搜索已结束，请重新提交关键词" else search.problem)
         }
     }
     fun clearSearch() {
         searching?.cancel()
+        submission = null
         aggregate = null
         query = ""
         search = SearchState()
     }
-    fun searchFor(keyword: String = query, scope: String = searchScope, append: Boolean = false) {
+    fun searchFor(keyword: String = query, scope: String = searchScope, append: Boolean = false, submitted: Boolean = false) {
         if (keyword.isBlank() || append && (search.loading || search.next.isEmpty() || search.keyword != keyword ||
                 keyword != query.trim() || scope != searchScope)) return
         if (screen != Screen.Search) go(Screen.Search)
         searching?.cancel()
         val term = keyword.trim().take(128)
+        val previousSubmit = submission
+        val revisionAtSubmit = store.siteAccountRevision.value
+        val continuing = previousSubmit?.takeIf { it.matches(term,scope,searchSubset,revisionAtSubmit) }
+        val submittedSearch = when {
+            store.flag("private") -> null
+            append -> continuing
+            submitted -> SearchSubmission(term,scope,searchSubset,revisionAtSubmit)
+            else -> null
+        }
+        if (previousSubmit?.revision != submittedSearch?.revision || previousSubmit?.bound == true && continuing == null)
+            aggregate = null
+        submission = submittedSearch
+        if (append && previousSubmit?.bound == true && submittedSearch == null) {
+            search = SearchState(term,problem="站点或账号授权已变化，请重新搜索")
+            return
+        }
         // Switching the filter reuses still-fresh site pages. An explicit repeat
         // of the same query in the same scope remains a refresh.
         val refresh = !append && search.keyword == term && searchScope == scope
@@ -812,7 +953,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         val next = if (append) search.next else emptyMap()
         val candidates = catalog.sites().filter { matchesScope(it.hash,scope,searchSubset) }
-        val ranked = searchOrder(candidates.filter { catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it) },selected,store.array("pinnedSites").strings(),next)
+        val ranked = searchOrder(candidates.filter { catalog.authorized(it) || catalog.canAutoEnable(it) },selected,store.array("pinnedSites").strings(),next)
         val available = ranked.take(96)
         val previous = search.takeIf { append }
         val old = previous?.results.orEmpty()
@@ -820,7 +961,14 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         val initial = SearchState(term,true,old,revision=revision,started=previous?.started ?: now,
             sites=previous?.sites.orEmpty())
         val batch = SearchBatch(viewModelScope,initial,available,pages,SearchSettings.read(store),
-            query = { site,number,reload -> catalog.query(site,CatalogRequest("search",term,number),reload = reload) },
+            query = { site,number,reload ->
+                val request = CatalogRequest("search",term,number)
+                if (submittedSearch != null && site.script)
+                    catalog.submittedQuery(site,request,ScriptSearch(site,submittedSearch.revision,term,number),reload) {
+                        submittedSearch.bound = true
+                    }
+                else catalog.query(site,request,reload=reload)
+            },
             secondary = { site,alternate,number,reload ->
                 currentCoroutineContext().ensureActive()
                 if (catalog.generation.value!=revision || catalog.find(site.hash)!==site ||
@@ -849,17 +997,47 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     else -> null
                 }
             })
+        startSearchBatch(batch,refresh,next)
+    }
+
+    internal fun startSearchBatch(batch: SearchBatch, refresh: Boolean, next: Map<String,Int>) {
+        if (screen != Screen.Search) {
+            batch.cancel()
+            return
+        }
+        searching?.cancel()
         searching = batch
         batch.start(refresh,next)
+    }
+
+    internal fun verifySearchSite(state: SearchState, hash: String? = null) {
+        val pending = SearchVerification.pending(state,hash) ?: return
+        val batch = searching
+        if (batch == null || !batch.active) {
+            if (search === state) search = state.copy(problem="本次搜索已结束，请重新提交关键词")
+            return
+        }
+        val scope = searchScope
+        val subset = searchSubset.toSet()
+        fun current() = screen == Screen.Search && searching === batch && batch.active && pending.current(search,query) &&
+            scope == searchScope && subset == searchSubset && matchesScope(pending.site,scope,subset) &&
+            submission?.matches(search.keyword,scope,subset,store.siteAccountRevision.value) != false
+        startBiliVerification(pending.query,valid=::current) {
+            if (current()) retrySearchSite(pending.site)
+        }
     }
 
     internal fun retrySearchSite(hash: String) {
         val old = search
         if (screen != Screen.Search || old.keyword != query.trim() || old.sites[hash]?.failed != true ||
             !matchesScope(hash,searchScope,searchSubset)) return
+        if (searching?.active != true || submission?.matches(old.keyword,searchScope,searchSubset,store.siteAccountRevision.value) == false) {
+            search = old.copy(problem="搜索条件或授权已变化，请重新搜索")
+            return
+        }
         val site = catalog.find(hash)
         if (site == null || old.revision != catalog.generation.value ||
-            !catalog.authorized(site) && !LocalDirectoryPolicy.needsAuto(site)) {
+            !catalog.authorized(site) && !catalog.canAutoEnable(site)) {
             search = old.copy(problem="片源已更新，请重新搜索")
             return
         }
@@ -869,13 +1047,14 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     internal fun editSearch(value: String) {
         if (value == query) return
         if (value.isEmpty()) { clearSearch(); return }
+        submission?.retire()
         searching?.cancel()
         if (search.loading) search = search.copy(loading=false)
         query = value.take(128).dropLastWhile { it.isHighSurrogate() }
     }
     internal fun selectSearchSites(hashes: Set<String>,submit: Boolean = true) {
         val allowed = catalog.sites().filter { it.offersSearch &&
-            (catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it)) }.mapTo(linkedSetOf()) { it.hash }
+            (catalog.authorized(it) || catalog.canAutoEnable(it)) }.mapTo(linkedSetOf()) { it.hash }
         val selected = hashes.intersect(allowed)
         if (selected.isEmpty()) return
         val target = when {
@@ -886,7 +1065,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         if (target == searchScope && (target != CUSTOM_SCOPE || selected == searchSubset)) return
         predictionCache.clear()
         searchSubset = if (target == CUSTOM_SCOPE) selected else emptySet()
-        if (!submit || query.isBlank()) searchScope = target else searchFor(scope=target)
+        if (!submit || query.isBlank()) searchScope = target else searchFor(scope=target,submitted=true)
     }
 
     fun open(film: Film, swap: Boolean = false, playNow: Boolean = false) {
@@ -976,14 +1155,15 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         if (screen != Screen.Detail) go(Screen.Detail)
         loadingDetail?.cancel()
         alternatives?.cancel()
-        val readyFromSearch = site != null && (fromSearch || swap) && freshEpisodeList(site,film)
+        val opensForm = site != null && (site.settingsDirectory || site.nativeForm(film))
+        val readyFromSearch = !opensForm && site != null && (fromSearch || swap) && freshEpisodeList(site,film)
         detail = DetailState(film, loading = !readyFromSearch && (site != null || film.site == "bili"),alternatives = peers)
         loadingDetail = viewModelScope.launch {
             try {
                 val base = when {
                     film.site == "bili" -> BiliClient.detail(store,film)
                     site == null || readyFromSearch -> film
-                    site.settingsDirectory -> withContext(DirectoryGesture()) {
+                    opensForm -> withContext(DirectoryGesture.card()) {
                         catalog.detail(site,film)
                     }
                     else -> catalog.detail(site,film)
@@ -1012,7 +1192,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     handoff = handoff, alternatives = if (fromSearch) full.switchCandidates(peers) else peers)
                 val metadata = site?.recommendationShelf == true && full.lines.isEmpty() && !site.fromPeer
                 if (!fromSearch && !swap && site != null && (site.changeable || metadata) && !site.curated &&
-                    !site.settingsDirectory && !store.flag("private"))
+                    !opensForm && !store.flag("private"))
                     findSources(automatic = true)
                 if (!store.flag("private") && RecommendationSettings.doubanEnabled(store) &&
                     CoverArt.eligible(full) && (full.score.isBlank() || full.picture.isBlank())) {
@@ -1032,7 +1212,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             } catch (ex: CancellationException) {
                 // A dialog dismissal can cancel only the directory call. Don't
                 // leave a spinner, or pop a different page after a newer request.
-                if (isActive && site?.settingsDirectory == true && screen == Screen.Detail &&
+                if (isActive && opensForm && screen == Screen.Detail &&
                     detail?.film?.identity == film.identity && detail?.loading == true) back()
                 throw ex
             }
@@ -1043,7 +1223,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     detail = pending
                     // Only retry this read after explicit in-app login. Do not replay
                     // tool actions, another title or a replaced source.
-                    val retry: (() -> Unit)? = if (site.settingsDirectory) null else ({
+                    val retry: (() -> Unit)? = if (opensForm) null else ({
                         if (screen == Screen.Detail && detail === pending && catalog.find(site.hash) === site &&
                             catalog.authorized(site)) open(film,swap,playNow)
                     })
@@ -1162,7 +1342,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             return
         }
         val priority = (listOfNotNull(catalog.find(film.site)) + candidates.mapNotNull { catalog.find(it.site) }).toSet()
-        val sites = searchOrder(catalog.sites().filter { catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it) }, selected,
+        val sites = searchOrder(catalog.sites().filter { catalog.authorized(it) || catalog.canAutoEnable(it) }, selected,
             store.array("pinnedSites").strings(), emptyMap(), catalog.find(film.site))
             .sortedByDescending { it in priority || it.hash in searchSubset }.take(36)
         val slots = Semaphore(SearchSettings.read(store))
@@ -1331,15 +1511,14 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 return@work
             }
             val share = CloudShare.parse(rawUrl)
-            val nativeShare = share != null && catalog.find(value.film.site)?.let {
-                !it.fromPeer && it.requiresDirectory && (share.provider == Provider.UC || useSite ||
-                    catalog.siteAccounts.status(it,LoginSite.of(share.provider)) != SiteAccess.NATIVE)
-            } == true
-            if (initialIssue == null && share != null && !nativeShare && !value.live && value.cacheId.isEmpty()) {
+            // A local component may turn a share or magnet into its own
+            // managed queue, playback proxy or authorization interface.
+            val nativeFile = catalog.componentFirst(catalog.find(value.film.site),rawUrl,useSite)
+            if (initialIssue == null && share != null && !nativeFile && !value.live && value.cacheId.isEmpty()) {
                 if (accept()) presentShare(rawUrl,value.film.site,CloudEpisode.parse(rawUrl,null))
                 return@work
             }
-            if (initialIssue == null && cn.liuguang.cinema.player.MagnetStream.isMagnet(rawUrl) && !value.live && value.cacheId.isEmpty()) {
+            if (initialIssue == null && !nativeFile && cn.liuguang.cinema.player.MagnetStream.isMagnet(rawUrl) && !value.live && value.cacheId.isEmpty()) {
                 message = "正在解析磁力节点，请稍候…"
                 val opened = cn.liuguang.cinema.player.MagnetStream.open(
                     getApplication(), rawUrl, value.film.name, value.film.picture
@@ -1360,6 +1539,18 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                     else -> catalog.preparePlayback(value,recoverEmpty=store.string("routes","auto")=="auto",
                         gesture=true) { qualityHeaders = it }
                 }
+            } catch (e: BiliVerificationNeeded) {
+                currentCoroutineContext().ensureActive()
+                if (!offerLogin || !accept() || !catalog.biliOrigin(store,value.film)) throw e
+                val before = detail
+                val source = catalog.find(value.film.site)
+                resolving = null
+                playbackIssue = e.forUser()
+                startBiliVerification("",value.film.id,valid={
+                    owner == playbackAttemptId && detail === before && accept() &&
+                        catalog.find(value.film.site) === source && catalog.biliOrigin(store,value.film)
+                }) { resolvePlayback(accept,onReady,useSite,offerLogin=false) { value } }
+                return@work
             } catch (e: BiliPermissionProblem) {
                 currentCoroutineContext().ensureActive()
                 if (!offerLogin || !accept() || !catalog.biliOrigin(store,value.film) ||

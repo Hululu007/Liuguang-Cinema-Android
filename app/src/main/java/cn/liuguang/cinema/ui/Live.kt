@@ -65,7 +65,9 @@ import androidx.compose.ui.platform.testTag
     var name by remember { mutableStateOf("") }
     var epgUrl by remember { mutableStateOf("") }
     var validation by remember { mutableStateOf("") }
-    fun insert(url: String, inline: String) {
+    var checking by remember { mutableStateOf<Job?>(null) }
+    var verified by remember { mutableStateOf<Pair<String,LiveCodec.Listing>?>(null) }
+    fun insert(url: String, inline: String, listing: LiveCodec.Listing) {
         val row = JSONObject().put("name", name.trim().ifBlank { if (url.isEmpty()) "本地列表" else url.label() })
             .put("url", url).put("inline", inline).put("epg", epgUrl.trim())
         val value = LiveSource(row.text("name"), url, row.text("epg"), inline)
@@ -73,36 +75,51 @@ import androidx.compose.ui.platform.testTag
             it.text("url") == url && it.text("inline") == inline
         }))
         id = value.key
+        verified = value.key to listing
         store.put("live.source", id)
         changes++
+        force++
         group = "全部"; query = ""; search = false; later = false
         pick = ""
         name = ""; input = ""; epgUrl = ""
         adding = false
     }
-    val selectFile = rememberLauncherForActivityResult(ReadDocument()) { uri ->
-        if (uri != null) scope.launch {
+    fun checkList(url: String = "", uri: android.net.Uri? = null, pasted: String = "") {
+        checking?.cancel()
+        adding = true
+        validation = ""
+        val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                val text = MediaExtras.readText(context, uri)
-                withContext(Dispatchers.Default) { LiveCodec.parse(text) }
-                insert("", text)
+                val text = if (uri == null) pasted else MediaExtras.readText(context, uri)
+                val listing = LiveCodec.channels(LiveSource("",url,inline = text))
+                ensureActive()
+                if (model.showing(Screen.Live)) insert(url,text,listing)
             } catch (ex: Exception) {
                 if (ex is CancellationException) throw ex
                 validation = ex.forUser()
-                adding = true
+            } finally {
+                if (checking === currentCoroutineContext().job) checking = null
             }
         }
+        checking = job
+        job.start()
+    }
+    val selectFile = rememberLauncherForActivityResult(ReadDocument()) { uri ->
+        if (uri != null) checkList(uri = uri)
     }
     val activePage = model.showing(Screen.Live)
     var loaded by remember(source) { mutableIntStateOf(-1) }
     LaunchedEffect(source,force,activePage) {
+        if (!activePage) checking?.cancel()
         if (!activePage || source == null || loaded == force) return@LaunchedEffect
         val activeForce = force
         busy = true
         error = ""
         epgError = ""
         try {
-            val listing = LiveCodec.channels(source)
+            val prepared = verified
+            verified = null
+            val listing = if (prepared?.first == source.key && source in local) prepared.second else LiveCodec.channels(source)
             ensureActive()
             if (activeForce != force) return@LaunchedEffect
             list = withContext(Dispatchers.Default) {
@@ -113,7 +130,7 @@ import androidx.compose.ui.platform.testTag
             val guide = override.ifBlank { source.epg }.ifBlank { listing.guide }
             epg = emptyMap()
             if (guide.isNotBlank()) try {
-                val guides = LiveCodec.guideFrom(guide,source.fromPeer && override.isBlank())
+                val guides = LiveCodec.guideFrom(guide,source.publicOnly && override.isBlank())
                 epg = withContext(Dispatchers.Default) { guides.groupBy { it.channel } }
             } catch (ex: Exception) { if (ex is CancellationException) throw ex else epgError = "节目单更新失败，直播可继续使用" }
             loaded = activeForce
@@ -175,9 +192,10 @@ import androidx.compose.ui.platform.testTag
         val surface = sky.unifiedHeaderSurface
         FollowHeader(model,Screen.Live,scrolled)
         Box(Modifier.fillMaxSize()) {
-            LazyColumn(Modifier.fillMaxSize(),state,contentPadding = PaddingValues(bottom = phoneDockClearance)) {
+            FeedList(Modifier.fillMaxSize(),state,enabled=model.screen == Screen.Live,bottom=phoneDockClearance,
+                contentPadding = PaddingValues(bottom = phoneDockClearance)) {
                 item {
-                    RoomCover("television","电视直播","M3U  ·  TXT  ·  XMLTV",
+                    RoomCover("television","电视直播","M3U  ·  TXT  ·  JSON  ·  XMLTV",
                         mark = { BroadcastDate(now,it) },
                         footer = { CinemaButton("订阅直播链接",Icons.Outlined.AddLink) { validation = ""; adding = true } })
                 }
@@ -185,7 +203,7 @@ import androidx.compose.ui.platform.testTag
                     Column(Modifier.padding(horizontal = layout.edge),verticalArrangement = Arrangement.spacedBy(10.dp)) {
                         Section("其他导入方式")
                         Panel {
-                            RoomEntry("导入本地列表","选择 M3U 或 TXT 文件",Icons.Outlined.FolderOpen,LocalPositive.current) { openFile() }
+                            RoomEntry("导入本地列表","选择 M3U、TXT 或 JSON 文件",Icons.Outlined.FolderOpen,LocalPositive.current) { openFile() }
                             RoomEntry("从仓库读取","导入包含直播频道的仓库",Icons.Outlined.Layers,palette.tertiary,true) { model.go(Screen.Sources) }
                         }
                         Text("频道支持收藏和快速换台。添加节目单后可查看播出进度，部分频道还支持回看。",
@@ -240,7 +258,8 @@ import androidx.compose.ui.platform.testTag
                 scope.launch { state.scrollToItem(0) }
             }
             if (selected != null) ProgrammeGuide(model,selected,programmes(selected),now,jump,openGuide) { tune(selected,it) }
-            else LazyColumn(Modifier.fillMaxSize().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),state,
+            else FeedList(Modifier.fillMaxSize().consumeWindowInsets(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),state,
+                enabled=model.screen == Screen.Live,bottom=phoneDockClearance,tvBack=!search,
                 contentPadding = PaddingValues(bottom = phoneDockClearance)) {
                 if (!search && !compact) item("cover") {
                     RoomCover("television",prior?.name ?: "电视直播", when {
@@ -366,7 +385,8 @@ import androidx.compose.ui.platform.testTag
                 Row(Modifier.weight(1f).padding(top=4.dp),horizontalArrangement=Arrangement.spacedBy(layout.gap)) {
                     if (mainList) {
                         val size = if(split) Modifier.weight(if(layout.tv) .98f else .85f) else Modifier.fillMaxWidth()
-                        LazyColumn(size.fillMaxHeight().testTag("live-stations"),state=rows,
+                        FeedList(size.fillMaxHeight(),state=rows,viewport=Modifier.testTag("live-stations"),
+                            enabled=model.screen == Screen.Live,tvBack=!search && (selected == null || dual),
                             contentPadding=PaddingValues(start=4.dp,end=4.dp,top=5.dp,bottom=18.dp),
                             verticalArrangement=Arrangement.spacedBy(6.dp)) {
                             if (shown.isEmpty() && list.isNotEmpty()) item {
@@ -416,16 +436,31 @@ import androidx.compose.ui.platform.testTag
             force++
         }
     }
-    if (adding) Form("添加直播列表", { adding = false }) {
+    if (adding) Form("添加直播列表", { checking?.cancel(); adding = false }) {
         Field("名称（选填）", name, limit = 80) { name = it }
-        Field("M3U 或 TXT 链接", input,paste = true) { input = it }
+        Field("列表链接或 M3U、TXT、JSON 内容",input,lines = 2,limit = 65537,paste = true) {
+            checking?.cancel()
+            validation = ""
+            input = it
+        }
         Field("XMLTV 节目单（选填）", epgUrl) { epgUrl = it }
         if (validation.isNotBlank()) Text(validation, color = palette.error)
+        val tooLong = input.length > 65536
+        if (tooLong) Text("内容较长，请改用文件导入",color = palette.error)
+        val address = input.trim()
+        val link = address.web()
         val access = !LocalNetwork.address(epgUrl) || localAccess("读取此节目单需要本地网络权限。")
-        val network = !access || !LocalNetwork.address(input) || localAccess("读取此直播列表需要本地网络权限。")
-        val valid = access && (epgUrl.isBlank() || epgUrl.trim().web())
-        Action("添加链接", Icons.Outlined.Add, true, input.trim().web() && network && valid) { insert(input.trim(), "") }
+        val network = !link || !LocalNetwork.address(address) || localAccess("读取此直播列表需要本地网络权限。")
+        val valid = checking == null && access && (epgUrl.isBlank() || epgUrl.trim().web())
+        Action(if (checking != null) "正在读取频道…" else if (link) "添加链接" else "添加列表",
+            Icons.Outlined.Add,true,address.isNotEmpty() && !tooLong && network && valid) {
+            if (link) checkList(address) else checkList(pasted = address)
+        }
         Action("从文件导入", Icons.Outlined.FolderOpen, enabled = valid) { openFile() }
+        Action("从仓库导入多份列表",Icons.Outlined.Layers,enabled = checking == null) {
+            adding = false
+            model.go(Screen.Sources)
+        }
     }
     remove?.let { item ->
         Confirm("移除直播列表？", item.name, "移除", { remove = null }) {

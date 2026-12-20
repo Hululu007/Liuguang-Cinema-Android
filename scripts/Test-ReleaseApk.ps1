@@ -5,7 +5,7 @@ param(
     [switch]$Signed,
     [string]$UpgradeFrom,
     [ValidatePattern('^[a-fA-F0-9]{64}$')][string]$ExpectedCertificate,
-    [string]$Tag = 'v3.0.6',
+    [string]$Tag = 'v3.2.0',
     [string]$BuildTools = (Join-Path $env:ANDROID_HOME 'build-tools/37.0.0')
 )
 $ErrorActionPreference = 'Stop'

@@ -26,7 +26,7 @@ import coil3.compose.SubcomposeAsyncImage
 @Composable internal fun WideLiveWelcome(model: CinemaModel, now: Long, add: () -> Unit, open: () -> Unit) {
     val layout = LocalLayout.current
     val tall = layout.height > 575.dp
-    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(bottom=20.dp),
+    FeedColumn(Modifier.fillMaxSize(),inside=Modifier.padding(bottom=20.dp),enabled=model.screen == Screen.Live,
         verticalArrangement=Arrangement.spacedBy(18.dp)) {
         Box(Modifier.fillMaxWidth().heightIn(min = if(tall) 328.dp else 225.dp).clip(largeRadius).background(ink)) {
             val backdrop = rememberPageLayer(true)
@@ -37,7 +37,7 @@ import coil3.compose.SubcomposeAsyncImage
                 verticalArrangement=Arrangement.spacedBy(13.dp)) {
                 BroadcastDate(now,backdrop)
                 Text("把喜欢的频道带到这里",color=pearl,style=typography.headlineLarge,maxLines=2)
-                Text("M3U  ·  TXT  ·  XMLTV",color=pearl.copy(.84f),style=typography.bodyLarge)
+                Text("M3U  ·  TXT  ·  JSON  ·  XMLTV",color=pearl.copy(.84f),style=typography.bodyLarge)
                 FlowRow(horizontalArrangement=Arrangement.spacedBy(10.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     CinemaButton("订阅直播链接",Icons.Outlined.AddLink,action=add)
                     CinemaButton("本地列表",Icons.Outlined.FolderOpen,active=false,action=open)

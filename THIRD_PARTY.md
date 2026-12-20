@@ -12,7 +12,7 @@
 
 ## 播放器原生库
 
-应用使用 FFmpeg 项目代码，FFmpeg 采用 LGPL 2.1 或更高版本。与 3.0.6 安装包配套的[原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.0.6/Liuguang-Cinema-Android-3.0.6-native-sources.zip)和校验值随 APK 一同发布。允许依照适用的开源许可证修改、替换相应库，及为调试这些修改所必需的逆向工程。
+应用使用 FFmpeg 项目代码，FFmpeg 采用 LGPL 2.1 或更高版本。与 3.2.0 安装包配套的[原生组件源码](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.2.0/Liuguang-Cinema-Android-3.2.0-native-sources.zip)和校验值随 APK 一同发布。允许依照适用的开源许可证修改、替换相应库，及为调试这些修改所必需的逆向工程。
 
 - [GSYVideoPlayer 15.0.0](https://github.com/CarGuo/GSYVideoPlayer/blob/v15.0.0/doc/IJK_FFMPEG6_NATIVE.md) 提供 Maven 构件 `io.github.carguo:gsyvideoplayer-ex_so:15.0.0`。Java 绑定来自 `io.github.carguo:gsyijkjava:1.0.0`，对应源码 JAR 一并提供。GSY 与 IJK 的 Android 绑定采用 Apache 2.0，原生播放器与依赖保留各自的许可。IJK 源于 bilibili/ijkplayer。项目未改动这些预编译库。播放器会话、数据源、输出视图及双端联动由本项目实现。
 - IJK 的构建输入来自[上游固定版本](https://github.com/CarGuo/ijkplayer/blob/4af4d9f9712efac867eef7de28372c7676335388/init-android-ffmpeg6.sh)。FFmpeg n6.1.7 已包含该分支针对 IJK 的补丁。三组构建参数均禁用 GPL 与 nonfree 组件。OpenSSL 3.5.10 使用 Apache 2.0，libyuv 使用 BSD 类许可，SoundTouch 使用 LGPL。
@@ -39,7 +39,7 @@
 
 | 范围 | 来源与许可 |
 | --- | --- |
-| 界面、窗口与媒体 | Kotlin、kotlinx.coroutines、AndroidX、Compose、Material、Material Icons、Media3、AndroidX JavaScriptEngine，Apache 2.0 |
+| 界面、窗口与媒体 | Kotlin、kotlinx.coroutines、AndroidX（含 Emoji2 1.4.0、App Startup 1.1.1）、Compose、Material、Material Icons、Media3、AndroidX JavaScriptEngine，Apache 2.0 |
 | 传输、图像、检索和二维码 | OkHttp、Okio、Coil、RE2/J、Gson、Jsoup（MIT）、ZXing、JourneyApps ZXing Android Embedded，Apache 2.0 / MIT |
 | 脚本隔离运行时 | [Skulpt 1.2.0](https://github.com/skulpt/skulpt)（MIT），由构建脚本校验固定摘要后打包至隔离 V8 沙箱使用，源码仓库不分发预编译文件 |
 | 磁力媒体 | [libtorrent4j 2.1.0-39](https://github.com/aldenml/libtorrent4j/tree/v2.1.0-39)，MIT。[libtorrent](https://github.com/arvidn/libtorrent/tree/24a3adf35d3e689bde700371337aad61b160bafa)，BSD。Boost 使用 Boost Software License 1.0 |

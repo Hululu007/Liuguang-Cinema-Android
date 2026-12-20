@@ -139,7 +139,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
 @Composable fun Form(title: String, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
     if (!LocalLayout.current.rail && !LocalCinema.current) {
         CinemaSheet(title,dismiss) {
-            Column(Modifier.fillMaxWidth().weight(1f,false).verticalScroll(rememberScrollState()).padding(bottom = 8.dp),
+            FeedColumn(Modifier.fillMaxWidth().weight(1f,false),inside=Modifier.padding(bottom = 8.dp),tvBack=false,
                 verticalArrangement = Arrangement.spacedBy(13.dp), content = content)
         }
         return
@@ -157,7 +157,8 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
             },
             shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface
         ) {
-            Column(Modifier.fillMaxWidth().glass(largeRadius,tint = LocalDaylight.current.unifiedHeaderSurface.copy(.96f)).verticalScroll(rememberScrollState()).padding(18.dp),
+            FeedColumn(Modifier.fillMaxWidth().glass(largeRadius,tint = LocalDaylight.current.unifiedHeaderSurface.copy(.96f)),
+                inside=Modifier.padding(18.dp),tvBack=false,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), style = typography.titleLarge)
@@ -172,8 +173,9 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
     val layout = LocalLayout.current
     Column(Modifier.fillMaxSize()) {
         Head(title, { model.back() })
-        Column(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 800.dp).fillMaxWidth()
-            .verticalScroll(rememberScrollState()).imePadding().padding(horizontal = layout.edge, vertical = layout.gap),
+        FeedColumn(Modifier.align(Alignment.CenterHorizontally).widthIn(max = 800.dp).fillMaxWidth().imePadding(),
+            inside=Modifier.padding(horizontal = layout.edge, vertical = layout.gap),
+            enabled=model.screen == remember(model) { model.screen },
             verticalArrangement = Arrangement.spacedBy(layout.gap)) {
             content()
             Spacer(Modifier.height(32.dp))

@@ -245,6 +245,10 @@ class Step5PlatformWidgetTest {
         val off = WidgetSnapshot.hubState(false, "已连接")
         assertFalse(off.connected)
         assertTrue(off.status.contains("已关闭"))
+        val privateLink = WidgetSnapshot.hubState(true, "已连接 测试设备 · 蓝牙 · 3 个站点", privateMode = true)
+        assertTrue(privateLink.connected)
+        assertEquals("站点联动 · 已连接", privateLink.status)
+        assertEquals("站点联动 · 等待扫码", WidgetSnapshot.hubState(true,"等待扫码 · 剩余 100 秒",true).status)
     }
 
     @Test fun systemProfileAndManifestDeclareDualWidgets() {

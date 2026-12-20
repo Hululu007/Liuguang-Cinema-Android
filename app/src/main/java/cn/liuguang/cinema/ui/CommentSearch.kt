@@ -3,7 +3,6 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.outlined.ManageSearch
@@ -79,7 +78,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
             else if (preferred != null && list.none { it.number == preferred }) status = "未确定当前集，请选择分集"
         }
     }
-    LazyColumn(Modifier.fillMaxWidth(), contentPadding = PaddingValues(14.dp,4.dp,14.dp,26.dp),
+    FeedList(Modifier.fillMaxWidth(),tvBack=false,contentPadding = PaddingValues(14.dp,4.dp,14.dp,26.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)) {
         item {
             Tags(listOf("聚合") + CommentSource.entries.map { it.label },selected.intValue) { index ->

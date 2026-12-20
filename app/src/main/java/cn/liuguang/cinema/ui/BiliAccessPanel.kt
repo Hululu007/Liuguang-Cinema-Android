@@ -57,7 +57,7 @@ import cn.liuguang.cinema.player.PlaybackService
             episode != null && runCatching { BiliWebPage.parse(episode.url) }.getOrNull()!=null
     }
     if (!official || state.loading) return
-    val revision by model.store.roomRevision.collectAsState()
+    val revision by model.store.siteAccountRevision.collectAsState()
     if (!remember(revision,site,film.site) { model.catalog.biliOrigin(model.store,film) }) return
     val session = remember(revision) { model.store.string("bili.session").isNotBlank() }
     if (session && state.error.isEmpty()) {
@@ -81,7 +81,7 @@ import cn.liuguang.cinema.player.PlaybackService
 
 @Composable internal fun BiliTrackAccess(model: CinemaModel, engine: PlaybackService, media: Playback) {
     val access = media.biliAccess ?: return
-    val revision by model.store.roomRevision.collectAsState()
+    val revision by model.store.siteAccountRevision.collectAsState()
     val local = remember(revision,access) { access.allowed && model.catalog.biliOrigin(model.store,media.film) }
     if (!local) {
         Text("哔哩哔哩 · 游客播放",Modifier.padding(14.dp),style=typography.bodyMedium,color=palette.onSurfaceVariant)

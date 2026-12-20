@@ -1,8 +1,6 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
@@ -80,7 +78,7 @@ import cn.liuguang.cinema.player.DanmakuStyle
             val submit = LocalSheetSubmit.current
             // Leave the actions reachable when the keyboard and the enlarged
             // preview cannot fit together. Only the preview and editor scroll.
-            Column(Modifier.fillMaxWidth().weight(1f,false).verticalScroll(rememberScrollState()),
+            FeedColumn(Modifier.fillMaxWidth().weight(1f,false),tvBack=false,
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 InterfaceSample(applied,value ?: applied*100f)
                 Field("字号 %",raw,Modifier.testTag("font-percent"),decimal=true,limit=6) { edit = it }

@@ -2,7 +2,6 @@ package cn.liuguang.cinema.ui
 
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material.icons.Icons
@@ -37,7 +36,7 @@ import cn.liuguang.cinema.data.*
             TextButton({ draft=all }) { Text("全选") }
             TextButton({ draft=emptySet() }) { Text("清空") }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),tvBack=false) {
             if (groups.isEmpty()) item { Text("没有匹配的站点",Modifier.padding(12.dp)) }
             groups.forEach { (origin,rows) ->
                 item(key="repo:$origin") {
@@ -122,7 +121,7 @@ import cn.liuguang.cinema.data.*
         val records = remember(state.sites,failing) {
             state.sites.entries.filter { !failing || it.value.failed }
         }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),tvBack=false) {
             if (records.isEmpty()) item { Text("没有待重试的站点",Modifier.padding(14.dp)) }
             items(records,key={it.key}) { (id,row) ->
                 val text = when (row.phase) {
@@ -132,6 +131,8 @@ import cn.liuguang.cinema.data.*
                     SearchPhase.Timeout -> "请求超时"
                     SearchPhase.Failed -> "暂时无法读取"
                     SearchPhase.Verify -> "需要验证"
+                    SearchPhase.Expired -> "哔哩哔哩登录已过期"
+                    SearchPhase.Forbidden -> "哔哩哔哩账号无访问权限"
                 }
                 Row(Modifier.fillMaxWidth().heightIn(min=65.dp).padding(horizontal=8.dp,vertical=6.dp),
                     verticalAlignment=Alignment.CenterVertically) {
@@ -144,7 +145,7 @@ import cn.liuguang.cinema.data.*
                     }
                     if (row.phase==SearchPhase.Verify) TextButton({
                         status=false
-                        model.startBiliVerification(state.keyword) { model.retrySearchSite(id) }
+                        model.verifySearchSite(state,id)
                     }) { Text("验证") }
                     else if (row.failed) TextButton({ model.retrySearchSite(id) }) { Text("重试") }
                     else if (row.phase==SearchPhase.Complete) Icon(Icons.Outlined.Check,null,Modifier.size(20.dp),tint=palette.secondary)

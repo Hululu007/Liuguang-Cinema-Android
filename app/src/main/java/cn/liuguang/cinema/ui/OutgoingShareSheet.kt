@@ -97,7 +97,7 @@ import kotlinx.coroutines.*
         }
     }
     CinemaSheet("选择分享内容",::dismiss) {
-        Column(Modifier.fillMaxWidth().weight(1f,false).verticalScroll(rememberScrollState())) {
+        FeedColumn(Modifier.fillMaxWidth().weight(1f,false),tvBack=false) {
             ShareCheck("视频链接",if (link==null) "没有可公开分享的页面或链接" else "",
                 includeLink,link!=null && !busy) { includeLink=it }
             ShareCheck("影片详情",if (details.isEmpty()) "暂无可分享的详情" else "",

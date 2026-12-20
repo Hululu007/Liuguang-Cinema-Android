@@ -9,6 +9,31 @@ class CatalogMemoTest {
     private val page = CatalogPage(films = listOf(Film("a","42","灯塔")))
     private val key = CatalogMemo.Key("a",1,CatalogRequest("detail","42"))
 
+    @Test fun settingChangesDiscardBothAudiencesAndRejectPendingReadsOfOnlyThatComponent() = runBlocking {
+        val memo = CatalogMemo()
+        val home = key.copy(request=CatalogRequest("home"))
+        val desktop = home.copy(shared=true)
+        val other = home.copy(site="b")
+        val changed = CatalogPage(films=listOf(Film("a","43","已更新")))
+        memo.read(desktop) { page }
+        assertTrue(memo.visiblePages(1,mapOf("a" to 0L)).isEmpty())
+        assertEquals("43",memo.read(home) { changed }.films.single().id)
+        memo.read(other) { page }
+        val started = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Unit>()
+        val pending = async {
+            runCatching { memo.read(key) { started.complete(Unit); done.await(); page } }.exceptionOrNull()
+        }
+        started.await()
+        memo.settingsChanged(setOf("a"))
+        assertEquals("43",memo.read(desktop) { changed }.films.single().id)
+        assertEquals("42",memo.read(home) { page }.films.single().id)
+        assertEquals("42",memo.read(other) { error("Unrelated repository lost its cache") }.films.single().id)
+        done.complete(Unit)
+        assertTrue(pending.await() is UserProblem)
+        assertEquals("43",memo.read(key) { changed }.films.single().id)
+    }
+
     @Test fun oneReadUntilExpiryAndRefreshRespectsBoundaries() = runBlocking {
         var tick = 0L
         val memo = CatalogMemo { tick }

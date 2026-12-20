@@ -13,6 +13,8 @@ import androidx.media3.exoplayer.*
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.upstream.DefaultBandwidthMeter
 import android.os.SystemClock
+import cn.liuguang.cinema.link.LinkService
+import cn.liuguang.cinema.link.DeviceSync
 import java.net.URI
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
@@ -30,6 +32,7 @@ import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.NotificationChannels
+import cn.liuguang.cinema.platform.LegalAccess
 import cn.liuguang.cinema.widget.CinemaWidgets
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -45,7 +48,7 @@ internal object CloudPlayback {
     fun adjustPlan(base: BufferPlan, config: CloudSettings.Accel, cloud: Boolean): BufferPlan {
         if (!cloud || !config.enabled) return base
         val extra = minOf(CloudRangeProxy.MAX_WINDOW.toLong(),
-            config.threads.coerceIn(1,6).toLong() * config.chunkMb.coerceIn(1,8) * 1024 * 1024)
+            config.connections.toLong() * config.limitBytes)
         val bytes = (base.bytes.toLong() + extra).coerceAtMost(96L * 1024 * 1024).toInt()
         val ceiling = (base.ceiling.toLong() + extra).coerceAtMost(128L * 1024 * 1024).toInt().coerceAtLeast(bytes)
         // Unlike a progressive socket, a parallel route releases only whole
@@ -59,7 +62,7 @@ internal object CloudPlayback {
     /** Bounds simultaneous upstream media connections for cloud links. */
     fun limiter(config: CloudSettings.Accel): okhttp3.Interceptor? {
         if (!config.enabled) return null
-        val permits = java.util.concurrent.Semaphore(config.threads.coerceIn(1, 6), true)
+        val permits = java.util.concurrent.Semaphore(config.connections, true)
         return okhttp3.Interceptor { chain ->
             if (!permits.tryAcquire(5500, java.util.concurrent.TimeUnit.MILLISECONDS))
                 throw java.io.IOException("网盘连接数已满")
@@ -145,6 +148,7 @@ class PlaybackService : MediaSessionService() {
         link.reset()
         ongoing = null
         loadPolicy?.guard = null
+        loadPolicy?.samples = null
     }
 
     private fun startSampling(media: Playback, continuing: Boolean) {
@@ -155,6 +159,7 @@ class PlaybackService : MediaSessionService() {
         if (monitor) {
             loadPolicy?.guard = link
             ongoing = StreamingSamples()
+            loadPolicy?.samples = ongoing
         }
         delivery = DeliveryMeter()
         if (!continuing) {
@@ -349,6 +354,9 @@ class PlaybackService : MediaSessionService() {
     var quality by mutableStateOf(Tracks.EMPTY)
         private set
     private var lastSaved = -1L
+    private var lastSavedAt = 0L
+    private val userSeeks = UserSeekProgress()
+    private var seekRecord: Job? = null
     private var prepared = false
     private var seeking = false
     private var retried = false
@@ -382,8 +390,11 @@ class PlaybackService : MediaSessionService() {
     private var manifestProbe: ManifestProbe? = null
     private var cloudProxy: CloudRangeProxy? = null
     private fun getCloudProxy(): CloudRangeProxy = cloudProxy ?: CloudRangeProxy().also { cloudProxy = it }
+    internal val davReadAhead get() = if (current?.davRoot.isNullOrEmpty()) ""
+        else cloudProxy?.davReadAhead()?.ifEmpty { null } ?: "直接读取"
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (!::session.isInitialized) { stopSelf(); return START_NOT_STICKY }
         when (intent?.action) {
             "island_toggle" -> if (owned != null && current != null) {
                 if (player.isPlaying) player.pause() else player.play()
@@ -422,8 +433,9 @@ class PlaybackService : MediaSessionService() {
         override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
             health.reset()
             resetMeasurements()
-            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
+            if (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT) {
                 seeking = player.playbackState == Player.STATE_BUFFERING
+            }
             stopPrefetch()
         }
         override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
@@ -482,6 +494,28 @@ class PlaybackService : MediaSessionService() {
             announceNative()
         }
         override fun onPlayerError(error: PlaybackException) {
+            MediaDocumentFailure.find(error)?.let { document ->
+                val item = current ?: return
+                val active = exo ?: return
+                if (closing || active.playerError !== error) return
+                val probe = manifestProbe
+                val id = selection
+                buffering = false
+                captions.stop()
+                recovery?.cancel()
+                recovery = scope.launch {
+                    yield()
+                    if (id != selection || current !== item || owned !== active ||
+                        active.playerError !== error || closing) return@launch
+                    val next = if (!prepared) probe?.takePage(item) else null
+                    recovery = null
+                    if (next == null) {
+                        PlaybackHealth.error(error.errorCode)
+                        failure = document.kind.notice
+                    } else open(next,force=true,overrideEngine="exo",recovering=true,playNow=active.playWhenReady)
+                }
+                return
+            }
             if (retryManifest(error) || restoreQuality(error)) return
             if (fallbackStream != null || videoSwitch.manual) {
                 fallbackStream = null
@@ -576,7 +610,7 @@ class PlaybackService : MediaSessionService() {
         val previous = fallbackStream
         val fallbackIndex = indexed != null && !skipIndex && !preparedIndex
         if (closing || recovery?.isActive == true || previous == null && !fallbackIndex ||
-            target.biliAccess?.usable(store) == false || previous?.biliAccess?.usable(store) == false ||
+            !accessCurrent(target) || previous != null && !accessCurrent(previous) ||
             recoverySite != null && !canRecoverSite()) return false
         val causes = generateSequence<Throwable>(error) { it.cause }.take(12).toList()
         if (causes.any { it is javax.net.ssl.SSLException || it is SecurityException ||
@@ -591,7 +625,7 @@ class PlaybackService : MediaSessionService() {
         recovery = scope.launch {
             yield()
             if (closing || selection != epoch || target !== current || active.playerError !== error ||
-                target.biliAccess?.usable(store) == false || recoverySite != null && !canRecoverSite()) return@launch
+                !accessCurrent(target) || recoverySite != null && !canRecoverSite()) return@launch
             recovery = null
             skipIndex = fallbackIndex
             restoringStream = previous != null
@@ -773,6 +807,7 @@ class PlaybackService : MediaSessionService() {
 
     override fun onCreate() {
         super.onCreate()
+        if (!LegalAccess.allowed(this)) { stopSelf(); return }
         CinemaData.initialize(this)
         NotificationChannels.ensure(this)
         FocusIslandNotifier.cancelPlaybackIsland(this)
@@ -788,6 +823,13 @@ class PlaybackService : MediaSessionService() {
         session = MediaSession.Builder(this, transport).setSessionActivity(open).build()
         instance.value = this
         runCatching { CinemaWidgets.updateAll(this) }
+        scope.launch {
+            // A foreground player may outlive the activity that initiated it.
+            // Stop consuming an already open response as soon as access changes.
+            store.siteAccountRevision.collect {
+                if (current?.let { !accessCurrent(it) } == true) end()
+            }
+        }
         scope.launch {
             while (isActive) {
                 val waitingIntro = playing && viewing.timing.keepOpening &&
@@ -820,7 +862,9 @@ class PlaybackService : MediaSessionService() {
                 if (adapt(now) || recoverNativeVideo(now) || recoverSlowVideo() || !playing) continue
                 if (rollingWindow) continue
                 schedulePrefetch(now)
-                if (player.currentPosition / 10000 != lastSaved / 10000) persist()
+                val linked = LinkService.sendingProgress && current?.film?.site?.length == 64 && !store.flag("private")
+                if (ProgressSchedule.due(linked,player.currentPosition,lastSaved,now-lastSavedAt))
+                    persistProgress(periodic = true)
                 if (player.isCurrentMediaItemSeekable && !seeking && viewing.reachedCredits(player.currentPosition,player.duration)) {
                     val bonus = viewing.timing.bonusStart(player.duration)
                     if (bonus!=null) {
@@ -848,7 +892,8 @@ class PlaybackService : MediaSessionService() {
     private fun schedulePrefetch(now: Long) {
         if (prefetched || prefetchFailed || !options.preload || options.routes == "manual") return
         val media = current ?: return
-        if (media.live || media.audio || media.biliAccess != null || media.film.site == "bili" || media.cast != null ||
+        if (media.live || media.audio || media.biliAccess != null || media.siteMedia != null || media.driveMedia != null ||
+            media.cloudSource.isNotEmpty() || media.film.site == "bili" || media.cast != null ||
             media.cacheId.isNotBlank() || media.headers.isNotEmpty()) return
         val nextIndex = episodeOrder?.neighbor(media.index,1) ?: return
         val reserve = player.totalBufferedDuration
@@ -892,7 +937,7 @@ class PlaybackService : MediaSessionService() {
             playTrack(index)
         } else if (store.flag("next",true)) advance(1)
     }
-    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = session
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo) = if (::session.isInitialized) session else null
 
     private fun canUseSoftware() = !recoveredDecoder && options.routes == "auto" && options.decoder != "soft" &&
         !options.tunnel && softwareAlternative.isNotEmpty() && decoderName.isNotEmpty() && softwareAlternative != decoderName
@@ -1000,7 +1045,7 @@ class PlaybackService : MediaSessionService() {
     fun clearExplanation() { explanation = "" }
 
     private fun reopen(item: Playback, engine: String? = null, replacingVideo: Boolean = false) {
-        val mark = if (item.live || rollingWindow) 0L else player.currentPosition.coerceAtLeast(if (prepared) 0L else item.start)
+        val mark = handoffPosition(item)
         val running = player.playWhenReady
         // A manual DASH lock doesn't change the original URL. On an
         // audio-only or settings reopen retain the actual video rendition.
@@ -1060,13 +1105,17 @@ class PlaybackService : MediaSessionService() {
         pending.start()
     }
 
+    private fun accessCurrent(item: Playback) =
+        item.biliAccess?.usable(store) != false && item.siteMedia?.usable(CinemaData.catalog) != false &&
+            item.driveMedia?.usable(item) != false
+
     /** The list belongs to the last resolved episode. Do not re-query or reopen a stale drawer. */
     internal fun changeStream(item: Playback, choice: StreamChoice, automatic: Boolean = false) {
         if (closing || current!==item || item.resolvedIndex!=item.index || choice !in item.streams ||
             item.cast!=null || item.live || item.cacheId.isNotBlank()) return
         if (!automatic) cancelStreamSwitch()
         fun reject() = feedback.failed(SystemClock.elapsedRealtime(),automatic,true)
-        if (item.biliAccess?.usable(store) == false) return reject()
+        if (!accessCurrent(item)) return reject()
         if (!automatic && lockIndexed(item,choice)) return
         if (visibleStream == choice.url) { if (!automatic) lockVideoTrack(item); return }
         val bili = item.film.site == "bili"
@@ -1095,7 +1144,7 @@ class PlaybackService : MediaSessionService() {
             catch (_: Exception) { null }
             ensureActive()
             if (closing || epoch != selection || current !== item || ended || nextLookup?.isActive == true ||
-                stamp != catalog.playbackRevision || item.biliAccess?.usable(store)==false ||
+                stamp != catalog.playbackRevision || !accessCurrent(item) ||
                 !bili && (site == null || catalog.find(site.hash) !== site || !catalog.authorized(site)) ||
                 automatic && (!sourceAutomatic || !player.playWhenReady || seeking)) return@launch
             streamSwitch = null
@@ -1113,7 +1162,7 @@ class PlaybackService : MediaSessionService() {
 
     /** Switches the separated audio rendition at the current position without changing player engine. */
     internal fun changeAudioStream(item: Playback, choice: StreamChoice) {
-        if (closing || current !== item || item.biliAccess?.usable(store)==false || item.resolvedIndex != item.index || choice !in item.audioStreams ||
+        if (closing || current !== item || !accessCurrent(item) || item.resolvedIndex != item.index || choice !in item.audioStreams ||
             item.audioStream == choice.url || item.cast != null || item.live || item.cacheId.isNotBlank()) return
         val owner = item.biliAccess?.owner
         if (owner != null && (CinemaData.catalog.find(owner.hash) !== owner || !CinemaData.catalog.authorized(owner))) return
@@ -1183,7 +1232,7 @@ class PlaybackService : MediaSessionService() {
     internal fun skipRepeat(item:Playback, span:HlsBreak):Boolean {
         if (closing || current !== item || !prepared || rollingWindow || ended || !player.isCurrentMediaItemSeekable ||
             hlsTimeline?.suggestions?.contains(span)!=true || player.currentPosition !in span) return false
-        player.seekTo(span.endMs)
+        seekFromUser(span.endMs)
         return true
     }
 
@@ -1204,7 +1253,7 @@ class PlaybackService : MediaSessionService() {
     private fun attemptRecovery(item: Playback, error: PlaybackException): Boolean {
         if (closing || options.routes == "manual" || recovery?.isActive == true || item.cacheId.isNotEmpty()) return false
         val reason = error.errorCode / 1000
-        val position = if (item.live || rollingWindow) 0L else player.currentPosition.coerceAtLeast(item.start.takeIf { !prepared } ?: 0L)
+        val position = handoffPosition(item)
         val sessionId = selection
         val nextEngine: String?
         val next: Playback
@@ -1288,8 +1337,12 @@ class PlaybackService : MediaSessionService() {
     fun open(item: Playback, force: Boolean = false, overrideEngine: String? = null,
              recovering: Boolean = false, playNow: Boolean = true, replacingVideo: Boolean = false) {
         if (closing || !force && current == item && player.mediaItemCount > 0) return
-        if (item.biliAccess?.usable(store)==false) {
-            failure = "哔哩哔哩账号已变化，请重新选择本集"
+        if (!accessCurrent(item)) {
+            failure = when {
+                item.driveMedia != null -> "网盘账号已变化，请重新选择文件"
+                item.siteMedia != null -> "站点账号授权已变化，请重新选择本集"
+                else -> "哔哩哔哩账号已变化，请重新选择本集"
+            }
             return
         }
         val historyMs = when {
@@ -1392,16 +1445,22 @@ class PlaybackService : MediaSessionService() {
         val lowerPath = runCatching { URI(item.episode.url).path.orEmpty().lowercase() }.getOrDefault("")
         // Neither old signed URLs nor their outstanding reads belong to this selection.
         cloudProxy?.clearRoutes()
-        val useCloudProxy = cloud && accel.enabled && item.episode.url.web() && !item.discImage &&
-            item.manifestMime() == null && item.audioStream.isBlank() &&
+        val dav = DavTransport.parallel(item, accel)
+        val useCloudProxy = (cloud && accel.enabled || dav) && item.episode.url.web() && !item.discImage &&
+            item.manifestMime() == null && item.driveMedia?.preview != true && item.audioStream.isBlank() &&
             !item.live && item.cacheId.isBlank() && !lowerPath.endsWith(".m3u8") && !lowerPath.endsWith(".mpd")
         val playUri = if (useCloudProxy) {
             runCatching {
                 getCloudProxy().register(
                     item.episode.url,
-                    item.headers,
+                    if (dav) item.headers + ("User-Agent" to MediaNetwork.effectiveUserAgent(item.headers,options.agent))
+                        else item.headers,
                     accel,
-                    item.episode.name.ifBlank { item.film.name }
+                    item.episode.name.ifBlank { item.film.name },
+                    chunkBytesOverride = if (dav) DavTransport.blockSize(accel,options.multiplier) else null,
+                    davRoot = if (dav) item.davRoot else "",
+                    publicOnly = item.publicOnly,
+                    drive = item.takeIf { it.driveMedia != null }
                 )
             }.getOrDefault(item.episode.url)
         } else item.episode.url
@@ -1422,7 +1481,7 @@ class PlaybackService : MediaSessionService() {
             item.cacheId.isNotBlank() -> Offline.source(this,item.cacheId)
             useCloudProxy && playUri != item.episode.url -> getCloudProxy().dataSourceFactory()
             item.episode.url.web() -> {
-                if (exo != null) manifestProbe = ManifestProbe.forItem(item)
+                if (exo != null) manifestProbe = ManifestProbe.forItem(item,CinemaData.catalog)
                 if (options.preload && !store.flag("private") && WarmCache.eligible(item))
                     WarmCache.source(this,item,options.agent,manifestProbe)
                 else MediaNetwork.source(item,options.agent,probe=manifestProbe)
@@ -1590,9 +1649,14 @@ class PlaybackService : MediaSessionService() {
                         return@launch
                     }
                     var headers: Map<String, Map<String, String>> = emptyMap()
-                    val prepared = if (item.film.site == "bili") {
-                        BiliClient.resolve(store,next)
-                    } else CinemaData.catalog.preparePlayback(next,recoverEmpty=options.routes=="auto") { headers = it }
+                    val directFile = site != null && catalog.hostFilesFirst(site) &&
+                        (MagnetStream.isMagnet(next.episode.url) || CloudShare.parse(next.episode.url) != null) &&
+                        !catalog.componentFirst(site,next.episode.url)
+                    val prepared = when {
+                        item.film.site == "bili" -> BiliClient.resolve(store,next)
+                        directFile -> next
+                        else -> catalog.preparePlayback(next,recoverEmpty=options.routes=="auto") { headers = it }
+                    }
                     ensureActive()
                     if (CloudShare.parse(prepared.episode.url) != null) {
                         defer(share=prepared.episode.url)
@@ -1617,16 +1681,75 @@ class PlaybackService : MediaSessionService() {
         } else open(next)
         return true
     }
-    fun handoffPosition() = current?.handoffPosition(player.currentPosition,prepared,rollingWindow) ?: 0L
+    fun handoffPosition() = current?.let { handoffPosition(it) } ?: 0L
+    private fun handoffPosition(item: Playback): Long {
+        // Changing rendition can beat the decoder's first position callback.
+        // Read the intent without consuming it: open() still saves the old item.
+        val pending = userSeeks.current?.takeIf { current?.historyKey == item.historyKey }
+            ?.targetFor(selection,store.historyGrantRevision,store.siteAccountRevision.value)
+        return item.handoffPosition(pending ?: player.currentPosition,prepared,rollingWindow)
+    }
     fun retry() = current?.let { open(it.copy(start = handoffPosition()), true) }
-    fun persist() {
-        if (owned == null || closing || !prepared || rollingWindow) return
-        val item = current ?: return
-        val pos = player.currentPosition.coerceAtLeast(0)
-        if (pos == lastSaved || pos == 0L && !ended) return
-        lastSaved = pos
-        store.record(item, pos, player.duration, if (item.audio) null else viewing.timing.completed(pos,player.duration))
-        runCatching { CinemaWidgets.updateAll(this) }
+    internal fun seekFromUser(position: Long) = withUserSeek(position) { player.seekTo(position) }
+
+    internal fun <T> withUserSeek(position: Long, perform: () -> T): T {
+        seekRecord?.cancel()
+        seekRecord = null
+        userSeeks.clear()
+        val id = selection
+        val item = current
+        val grant = store.historyGrantRevision
+        val account = store.siteAccountRevision.value
+        val duration = owned?.duration ?: 0L
+        val eligible = item != null && !closing && prepared && !rollingWindow &&
+            position >= 0 && owned?.isCurrentMediaItemSeekable == true &&
+            UserSeekProgress.eligible(item,LinkService.sendingProgress,DeviceSync.selected(store),store.flag("private")) &&
+            accessCurrent(item)
+        val result = perform()
+        if (eligible && id == selection && !closing && prepared && item === current) {
+            val target = if (duration > 0L) position.coerceAtMost(duration) else position
+            val ticket = userSeeks.begin(id,target,grant,account,result as? java.util.concurrent.Future<*>)
+            seekRecord = scope.launch {
+                delay(180)
+                if (ticket === userSeeks.current) {
+                    seekRecord = null
+                    persistProgress()
+                }
+            }
+        }
+        return result
+    }
+
+    fun persist() = persistProgress()
+    private fun persistProgress(periodic: Boolean = false) {
+        val ticket = userSeeks.current
+        if (periodic && ticket != null) return
+        if (ticket != null) {
+            seekRecord?.cancel()
+            seekRecord = null
+        }
+        val item = current
+        if (owned == null || item == null || closing || !prepared || rollingWindow ||
+            ticket != null && !accessCurrent(item)) {
+            userSeeks.clear()
+            return
+        }
+        val position = player.currentPosition
+        val duration = player.duration
+        // Account changes and revocations use this same lock. A successful
+        // validation must still be current when we actually update history.
+        val widgets = synchronized(store) {
+            val target = if (ticket == null) null else
+                userSeeks.take(ticket,selection,store.historyGrantRevision,store.siteAccountRevision.value) ?: return
+            if (store.flag("private")) return
+            val pos = ProgressSchedule.positionToSave(position,lastSaved,ended,target) ?: return
+            val refresh = !periodic || lastSaved < 0L || pos / 10_000L != lastSaved / 10_000L
+            store.record(item, pos, duration, if (item.audio) null else viewing.timing.completed(pos,duration))
+            lastSaved = pos
+            lastSavedAt = SystemClock.elapsedRealtime()
+            refresh
+        }
+        if (widgets) runCatching { CinemaWidgets.updateAll(this) }
     }
     private fun releaseMagnet() {
         current?.film?.takeIf { it.site == "ephemeral:magnet" }?.let { MagnetStream.close(it.id) }
@@ -1690,9 +1813,11 @@ class PlaybackService : MediaSessionService() {
             base.handleCustomCommand(session, command, extras)
     }
     override fun onTaskRemoved(rootIntent: Intent?) {
+        if (!::session.isInitialized) return
         if (!player.playWhenReady || current?.audio != true && store.string("backgroundMode") != "audio") end()
     }
     override fun onDestroy() {
+        if (!::session.isInitialized) { scope.cancel(); super.onDestroy(); return }
         stopSampling()
         PlaybackHealth.end()
         persist()

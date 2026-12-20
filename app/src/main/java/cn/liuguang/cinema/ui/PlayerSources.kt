@@ -17,6 +17,13 @@ import kotlinx.coroutines.*
 internal fun Overlay.canSwitch(item: Playback): Boolean =
     !item.live && item.cacheId.isEmpty() && model.catalog.find(item.film.site) != null
 
+/** Only a stored checkpoint has a known timeline. A same-episode handoff
+ * instead takes the live playback clock when the new source is ready. */
+internal fun Playback.withStoredPosition(saved: Resume?): Playback {
+    if (saved == null || saved.finished || saved.position <= 0 || live) return this
+    return copy(start = saved.resumePosition,savedDuration = saved.duration.coerceAtLeast(0L))
+}
+
 /** Commit only if this drawer still belongs to the episode that initiated the search.
  * Read the clock at commit time, including when private viewing disables saved progress. */
 internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index: Int, inherit: Boolean) {
@@ -30,7 +37,7 @@ internal fun Overlay.switchTo(original: Playback, target: Film, line: Int, index
     if (!episode.url.web() && !episode.url.startsWith("rtsp://") && !EpisodeAddress.needsLookup(site,episode.url)) { model.alert("这个分集没有直连地址"); return }
     val same = inherit && original.samePart(target,line,index)
     val saved = if (same || !store.flag("resume",true)) null else store.resume(target,episode.name)
-    val request = Playback(target,line,index,start = saved?.takeUnless { it.finished }?.resumePosition ?: 0,headers = site.headers)
+    val request = Playback(target,line,index,headers = site.headers).withStoredPosition(saved)
     model.requestPlay(request, accept = {
         engine.current === original && model.screen == Screen.Player && drawer == Drawer.Sources
     }) { resolved ->
@@ -130,8 +137,7 @@ internal fun Overlay.chooseEpisode(item: Playback, line: Int, i: Int) {
     } else if (line != item.line || i != item.index) {
         val same = !item.live && item.samePart(item.film,line,i)
         val resume = if (!same && !item.live && store.flag("resume",true)) store.resume(item.film,name) else null
-        val position = resume?.takeUnless { it.finished }?.resumePosition ?: 0L
-        val next = item.selectEpisode(line,i,position)
+        val next = item.selectEpisode(line,i).withStoredPosition(resume)
         model.requestPlay(next,accept = { engine.current === item && model.screen == Screen.Player }) { resolved ->
             // Resolve may involve a network round trip. Re-read both position and pause intent now.
             val playNow = !same || engine.failure.isNotEmpty() || player.playWhenReady

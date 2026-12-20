@@ -5,7 +5,6 @@ import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -60,7 +59,7 @@ import kotlinx.coroutines.*
             LaunchedEffect(tv,focus) {
                 if (tv) { withFrameNanos { }; focus.requestFocus() }
             }
-            LazyColumn(Modifier.fillMaxWidth().weight(1f,false).testTag("legal-text").then(remote),
+            FeedList(Modifier.fillMaxWidth().weight(1f,false),viewport=Modifier.testTag("legal-text").then(remote),tvBack=false,
                 state=list,contentPadding=PaddingValues(8.dp),verticalArrangement=Arrangement.spacedBy(12.dp)) {
                 items(body.size) { i ->
                     val p = body[i]

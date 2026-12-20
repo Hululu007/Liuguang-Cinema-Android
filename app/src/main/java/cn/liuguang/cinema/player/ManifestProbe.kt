@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.player
 
 import androidx.media3.common.PlaybackException
+import cn.liuguang.cinema.data.Catalog
 import cn.liuguang.cinema.data.Playback
 import java.util.concurrent.atomic.AtomicReference
 import okhttp3.HttpUrl
@@ -44,7 +45,8 @@ internal object IcyStream {
  * unrecognized container can be reopened as HLS/DASH exactly once on this item.
  */
 internal class ManifestProbe private constructor(
-    private val address: String,private val root: HttpUrl
+    private val address: String,private val root: HttpUrl,
+    private val documents: DocumentSession? = null,private val replayManifest: Boolean = true
 ) : Interceptor {
     private val response = AtomicReference<PreparedManifest?>()
     val captured get() = response.get() != null
@@ -67,16 +69,24 @@ internal class ManifestProbe private constructor(
         }
         if (response.get() != null || radio ||
             req.header("Range")?.startsWith("bytes=0-",true) == false) return result
+        var entire = true
         if (result.code == 206) {
             val range = try { CloudByteRange.from(result) } catch (_: java.io.IOException) { return result }
-            if (range.first != 0L || range.length != range.total) return result
+            if (range.first != 0L) return result
+            entire = range.length == range.total
         } else if (result.code != 200 || result.header("Content-Range") != null) return result
         val length = result.body?.contentLength() ?: return result
-        if (length == 0L || length > PreparedManifest.MAX_BYTES) return result
-        // Only peek at full playlists. Normal media and HTML error pages require
-        // no extra buffering beyond the initial bytes needed by the extractor.
+        if (length == 0L || documents == null && (!entire || length > PreparedManifest.MAX_BYTES)) return result
+        // Normal media needs only the prefix. A document sample is bounded
+        // separately and only a full playlist can seed a replay.
         try {
-            val mime = PreparedManifest.mime(result.peekBody(512).bytes()) ?: return result
+            val prefix = result.peekBody(512).bytes()
+            val mime = PreparedManifest.mime(prefix)
+            if (mime == null) {
+                documents?.inspect(result,prefix,root)
+                return result
+            }
+            if (!replayManifest || !entire || length > PreparedManifest.MAX_BYTES) return result
             val body = result.peekBody(PreparedManifest.MAX_BYTES + 1L).bytes()
             if (body.size <= PreparedManifest.MAX_BYTES && (length < 0 || length == body.size.toLong())) {
                 response.compareAndSet(null,PreparedManifest(address,mime,body,result.request.url.toString()))
@@ -93,18 +103,25 @@ internal class ManifestProbe private constructor(
         return response.getAndSet(null)
     }
 
+    fun takePage(item: Playback): Playback? = documents?.takePage(item)
+
     companion object {
-        fun forItem(item: Playback): ManifestProbe? {
+        fun forItem(item: Playback,owner: Catalog? = null): ManifestProbe? {
             if (item.cast != null || item.cacheId.isNotBlank() || item.manifestMime() != null ||
                 item.audioStream.isNotBlank() || item.discImage) return null
-            return forUrl(item.episode.url)
+            val address = item.episode.url
+            val documents = owner?.let { DocumentSession.create(item,it) } ?: return forUrl(address)
+            val root = address.toHttpUrlOrNull() ?: return null
+            return ManifestProbe(address,root,documents,canReplay(root))
         }
 
         fun forUrl(address: String): ManifestProbe? {
             val root = address.toHttpUrlOrNull() ?: return null
-            val path = root.encodedPath.lowercase()
-            if (path.endsWith(".m3u8") || path.endsWith(".mpd") || path.endsWith(".ism")) return null
+            if (!canReplay(root)) return null
             return ManifestProbe(address,root)
+        }
+        private fun canReplay(root: HttpUrl) = !root.encodedPath.lowercase().let {
+            it.endsWith(".m3u8") || it.endsWith(".mpd") || it.endsWith(".ism")
         }
     }
 }

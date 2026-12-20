@@ -27,7 +27,11 @@ public final class Init {
     public static Application application() { return context() instanceof Application ? (Application) context() : null; }
     private static Runnable bind(Runnable runnable) {
         Context owner = context();
-        return () -> {
+        if (owner == null) {
+            Runnable callback = cn.liuguang.cinema.catalog.DirectoryWindow.bindCallback(runnable);
+            if (callback != null) return callback;
+        }
+        return cn.liuguang.cinema.catalog.DirectoryTransport.bind(() -> {
             Context previous = context();
             ClassLoader parent = Thread.currentThread().getContextClassLoader();
             try {
@@ -38,17 +42,18 @@ public final class Init {
                 init(previous);
                 Thread.currentThread().setContextClassLoader(parent);
             }
-        };
+        });
     }
     public static void execute(Runnable runnable) { if (runnable != null) EXECUTOR.execute(bind(runnable)); }
     public static void run(Runnable runnable) { execute(runnable); }
     public static void run(Runnable runnable, int delay) {
         if (runnable == null) return;
-        execute(() -> {
+        Runnable scheduled = bind(runnable);
+        EXECUTOR.execute(() -> {
             if (delay > 0) {
                 try { Thread.sleep(Math.min(30_000L, delay)); } catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
             }
-            runnable.run();
+            scheduled.run();
         });
     }
     public static void show(String message) {

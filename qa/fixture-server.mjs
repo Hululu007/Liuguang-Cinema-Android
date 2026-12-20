@@ -12,11 +12,32 @@ const mime = {".mp4":"video/mp4",".mp3":"audio/mpeg",".m3u8":"application/vnd.ap
 const sessions = new Map();
 const format = hfr
     ? /^\/(normal|burst|scarce)\/([a-z0-9]{1,24})\/(hfr\.m3u8|v(?:480|720|1080|1440)(?:\.m3u8|_\d{3}\.ts))$/
-    : /^\/(normal|drop|deny|broken|hold|shape|offline|radio|window|splice)\/([a-z0-9]{1,24})\/(stats|cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
+    : /^\/(normal|drop|deny|broken|hold|shape|offline|radio|window|splice|dav)\/([a-z0-9]{1,24})\/(stats|cinema\.mp4|long(?:\.m3u8|_\d{3}\.ts)|silent\.mp4|song\.mp3|master\.m3u8|v(?:240|480|720)(?:\.m3u8|_\d{3}\.ts)|dash\.mpd|(?:init|chunk)-stream\d+(?:-\d+)?\.m4s)$/;
 
 async function respond(req,res) {
     const parsed = new URL(req.url,"http://localhost/");
+    const dav = !hfr && parsed.pathname.match(/^\/dav\/([a-z0-9]{1,24})\/(cinema\.mp4|stats)?$/);
+    if (dav && !parsed.search) {
+        if (req.headers.authorization !== "Basic "+Buffer.from("cinema:qa").toString("base64"))
+            return res.writeHead(401).end();
+        if (req.method === "PROPFIND" && !dav[2] && req.headers.depth === "1") {
+            req.resume();
+            const size = statSync(resolve(root,"cinema.mp4")).size;
+            res.writeHead(207,{"Content-Type":"application/xml; charset=utf-8"});
+            return res.end('<?xml version="1.0" encoding="utf-8"?><d:multistatus xmlns:d="DAV:">'+
+                '<d:response><d:href>/dav/'+dav[1]+'/cinema.mp4</d:href><d:propstat><d:prop>'+
+                '<d:displayname>cinema.mp4</d:displayname><d:getcontentlength>'+size+'</d:getcontentlength>'+
+                '</d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>');
+        }
+        if (req.method === "GET" && dav[2] === "stats") {
+            const metrics = sessions.get(dav[1])?.dav;
+            if (!metrics) return res.writeHead(404).end();
+            res.writeHead(200,{"Content-Type":"application/json"});
+            return res.end(JSON.stringify(metrics));
+        }
+    }
     const match = parsed.pathname.match(format);
+    if (match?.[1] === "dav" && !dav) return res.writeHead(404).end();
     if (!["HEAD","GET"].includes(req.method) || !match || parsed.search) return res.writeHead(404).end();
     const [,mode,id,file] = match;
     if (!sessions.has(id)) {
@@ -92,6 +113,15 @@ async function respond(req,res) {
     console.log([id,time().toFixed(3),mode,file,status,start,end].join(" "));
     if (status >= 400) return res.writeHead(status).end();
     if (mode === "hold") await pause(6500);
+    if (mode === "dav") {
+        res.setHeader("ETag",'"cinema-qa-'+info.size+'"');
+        const state = session.dav ??= {active:0,peak:0,reads:0,slices:0,bytes:0};
+        state.peak = Math.max(state.peak,++state.active);
+        state.reads++;
+        if (range && range[2]) state.slices++;
+        res.on("close",()=>{state.active--});
+        await pause(70);
+    }
     if (res.destroyed) return;
     res.setHeader("Content-Type",mime[extname(file)]);
     res.setHeader("Accept-Ranges","bytes");
@@ -100,8 +130,18 @@ async function respond(req,res) {
     res.setHeader("Content-Length",end-start+1);
     res.writeHead(status);
     if (req.method === "HEAD") return res.end();
-    const data = createReadStream(resolve(root,file),{start,end,highWaterMark:hfr ? 32768 : 8192});
+    const data = createReadStream(resolve(root,file),{start,end,highWaterMark:hfr || mode === "dav" ? 32768 : 8192});
     res.on("close",()=>data.destroy());
+    if (mode === "dav") {
+        // Bound throughput per upstream request to expose sequential vs. parallel reads.
+        for await (const block of data) {
+            await pause(42);
+            if (res.destroyed) return;
+            session.dav.bytes += block.length;
+            res.write(block);
+        }
+        return res.end();
+    }
     if (!["shape","burst","scarce"].includes(mode) || !file.endsWith(".ts")) {
         data.on("error",()=>res.destroy());
         return data.pipe(res);

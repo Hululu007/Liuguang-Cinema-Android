@@ -23,6 +23,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.flow.first
 
 private val keyLetters = listOf("", "0 · 1", "ABC", "DEF", "GHI", "JKL", "MNO", "PQRS", "TUV", "WXYZ")
 
@@ -43,6 +44,11 @@ internal fun deleteTvLetter(value: String): String =
     val field = FocusRequester()
     val keys = List(10) { FocusRequester() }
     var typing by mutableStateOf(false)
+    var restoreField = false
+    fun dismissEditor() {
+        restoreField = true
+        typing = false
+    }
     var group by mutableIntStateOf(0)
         private set
     var destination by mutableIntStateOf(0)
@@ -82,7 +88,9 @@ internal fun deleteTvLetter(value: String): String =
                                      change: (String)->Unit,submit: ()->Unit) {
     val keyboard = LocalSoftwareKeyboardController.current
     val imeVisible = WindowInsets.isImeVisible
-    var seenIme by remember { mutableStateOf(false) }
+    val showing by rememberUpdatedState(imeVisible)
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
     val group = pad.group
     val expanded = group != 0
     val toRight = Modifier.onPreviewKeyEvent { event ->
@@ -90,14 +98,22 @@ internal fun deleteTvLetter(value: String): String =
             false
         else { focusChoices(); true }
     }
-    fun closeIme() { pad.typing=false; seenIme=false; keyboard?.hide() }
+    fun closeIme() {
+        if (!editable || !pad.typing) return
+        pad.dismissEditor()
+        keyboard?.hide()
+    }
     BackHandler(editable && (expanded || pad.typing)) {
         if (expanded) pad.close() else closeIme()
     }
-    LaunchedEffect(imeVisible,pad.typing) {
-        if (pad.typing) {
-            if (imeVisible) seenIme = true else if (seenIme) closeIme()
-        } else seenIme = false
+    // Some remotes deliver Back before the first visible IME frame. Others
+    // let the IME handle Back. Observe its whole transition while editing.
+    LaunchedEffect(pad.typing,editable,ime,density) {
+        if (!editable || !pad.typing) return@LaunchedEffect
+        val visible = snapshotFlow { showing || ime.getBottom(density) > 0 }
+        visible.first { it }
+        visible.first { !it }
+        closeIme()
     }
     LaunchedEffect(pad.typing,editable) {
         if (editable && pad.typing) {
@@ -141,8 +157,13 @@ internal fun deleteTvLetter(value: String): String =
         val digits = !expanded && maxWidth >= 212.dp && keyHeight / scale >= 44.dp
         Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(vertical=5.dp),
             verticalArrangement=Arrangement.spacedBy(gap)) {
-            if (pad.typing) QuickSearch(value,hint,Modifier.fillMaxWidth().focusRequester(pad.field),{
-                closeIme(); submit()
+            if (pad.typing) QuickSearch(value,hint,Modifier.fillMaxWidth().focusRequester(pad.field)
+                .tvRelease(pad,enabled=editable,beforeIme=true,accepts={ it == NativeKey.KEYCODE_BACK }) {
+                    closeIme()
+                },{
+                pad.typing=false
+                keyboard?.hide()
+                submit()
             },confirmComposition=true,change=change)
             else Row(Modifier.fillMaxWidth().heightIn(min=if (compact) 46.dp else 52.dp)
                 .testTag("tv-search-input").focusRequester(pad.field)
@@ -159,7 +180,7 @@ internal fun deleteTvLetter(value: String): String =
                 if (!narrow) Icon(Icons.Outlined.Keyboard,"系统输入法",Modifier.size(21.dp),tint=palette.onSurfaceVariant)
             }
             if (hideKeys) {
-                Text("按搜索键确认，或返回使用九键",Modifier.padding(horizontal=9.dp,vertical=5.dp),
+                Text("用输入法确认，或返回使用九键",Modifier.padding(horizontal=9.dp,vertical=5.dp),
                     style=typography.bodySmall,color=palette.onSurfaceVariant)
                 return@Column
             }

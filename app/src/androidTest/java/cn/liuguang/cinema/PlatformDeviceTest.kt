@@ -102,7 +102,11 @@ class PlatformDeviceTest {
                 }) { resolved = it }
                 Log.i("PlatformQA", "site=${site.name} pkg=${client.id} trusted=$trusted handoff=$handoff target=${resolved?.component} uri=${resolved?.data?.scheme} digests=$digests")
                 assertTrue("Installed official client ${client.id} failed trust check; digests=$digests", trusted)
-                if (site == LoginSite.ALI) {
+                if (site == LoginSite.UC || site == LoginSite.BAIDU) {
+                    assertEquals(Handoff.UNSUPPORTED,handoff)
+                    assertNull(resolved)
+                    assertEquals(client.id,pm.getLaunchIntentForPackage(client.id)?.component?.packageName)
+                } else if (site == LoginSite.ALI) {
                     // Official Aliyun Drive v6+ does not expose the passport confirmation page as an external deep link;
                     // UNSUPPORTED intentionally triggers album QR + scanner handoff in AuthorizationPage.
                     assertNotEquals("Trusted Aliyun client should not be reported as missing", Handoff.NO_APP, handoff)

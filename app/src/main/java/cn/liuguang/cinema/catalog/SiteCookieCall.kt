@@ -11,7 +11,51 @@ import org.json.JSONObject
 /** Only the host attaches a credential. Reconstruct provider requests from
  * allowed fields. Never forward arbitrary paths, verbs, headers or callbacks. */
 internal object SiteCookiePolicy {
-    class Target(val url: String, val body: ByteArray? = null, val playback: Boolean = false)
+    class Target(val url: String, val body: ByteArray? = null, val playback: Boolean = false, val search: Boolean = false)
+
+    /** Only a response from the official exchange may produce an account
+     * problem. A site message or an HTTP status alone cannot request login. */
+    internal fun biliProblem(reply: WebResult): BiliPermissionProblem? {
+        val doc = try {
+            JSONObject(BiliApi.checkStatus(reply).text())
+        } catch (challenge: BiliVerificationNeeded) { throw challenge }
+        catch (failure: UserProblem) {
+            if (reply.code !in 400..499 || reply.bytes.size > 64 * 1024) throw failure
+            val body = runCatching { JSONObject(reply.text()) }.getOrNull() ?: throw failure
+            throw (permission(body) ?: failure)
+        }
+        return permission(doc)
+    }
+
+    private fun permission(doc: JSONObject): BiliPermissionProblem? = try {
+        BiliClient.data(doc)
+        null
+    } catch (challenge: BiliVerificationNeeded) { throw challenge }
+    catch (access: BiliPermissionProblem) { access }
+    catch (_: UserProblem) { null }
+
+    /** An action, completed dialog, message or alternative route belongs to
+     * the component. Consult host permission failures only for empty output. */
+    internal fun missingReply(raw: String?): Boolean {
+        if (raw.isNullOrBlank()) return true
+        if (raw == DirectoryDetailResult.CLOSED || raw.length > 16 * 1024) return false
+        if (raw.startsWith("!directory/")) return true
+        val value = raw.trim()
+        if (value == "[]" || value == "null") return true
+        val doc = runCatching { JSONObject(value) }.getOrNull() ?: return false
+        if (doc.length() == 0) return true
+        if (doc.optJSONArray("list")?.length() != 0) return false
+        return doc.keys().asSequence().all { it in setOf("list","page","pagecount","pagesize","limit","total") }
+    }
+
+    /** Sites sometimes append their own tracking preferences. Retain only one
+     * complete, opaque reference. Never forward another cookie to a provider. */
+    fun reference(header: String): String? {
+        if (header.length !in 1..4096 || header.any { it.code !in 32..126 }) return null
+        val fields = header.split(';').map(String::trim)
+        val key = fields.singleOrNull { it.substringBefore('=').trim().equals("lg_site",true) } ?: return null
+        return key.takeIf { it.matches(Regex("lg_site=[a-f0-9]{32}")) }
+    }
 
     fun target(login: LoginSite, verb: String, address: String, body: ByteArray?,
                player: Boolean, file: String): Target? {
@@ -67,11 +111,39 @@ internal object SiteCookiePolicy {
     }
 
     private val identity = setOf("code","errno","status","data","result","info","isLogin","mid","name","uname",
-        "uid","user_id","nickname","nick_name","username","vip","vipType","vipStatus","vip_type","is_vip","svip",
+        "uid","user_id","userId","uk","nickname","nick_name","nickName","username","vip","vipType","vipStatus","vip_type","is_vip","svip",
         "is_svip","member_type","member_level","member_status","member_info","membership","level","type","identity")
+    private val publicFields = setOf("code","data","result","page","pagesize","numResults","numPages",
+        "result_type","type","aid","bvid","author","title","description","pic","cover","duration",
+        "pubdate","play","video_review","season_id","media_id","season_type","styles","index_show")
     private val media = setOf("list","video_list","video_info","download_url","url","dlink","fid","fs_id","resolution",
         "width","height","bitrate","format","dash","durl","video","audio","baseUrl","base_url","id","codecs",
         "quality","accept_quality","accept_description","duration","frameRate","frame_rate","bandwidth","mimeType","mime_type")
+
+    /** Only authenticated, single-file provider replies can supply these.
+     * Never inspect a component's player response for authority to send cookies. */
+    fun mediaAddresses(login: LoginSite, target: Target, file: String, clean: WebResult): Set<String> {
+        val provider = login.provider ?: return emptySet()
+        if (!target.playback || file.isBlank() || clean.url != target.url || clean.code !in 200..299)
+            return emptySet()
+        val url = target.url.toHttpUrlOrNull() ?: return emptySet()
+        val doc = runCatching { JSONObject(clean.text()) }.getOrNull() ?: return emptySet()
+        val expected = when (login) {
+            LoginSite.BAIDU -> "pan.baidu.com"
+            LoginSite.QUARK -> "drive-pc.quark.cn"
+            LoginSite.UC -> "pc-api.uc.cn"
+            else -> return emptySet()
+        }
+        if (url.host != expected || !url.isHttps || url.port != 443 || url.username.isNotEmpty() ||
+            url.password.isNotEmpty() || url.fragment != null) return emptySet()
+        // Verify the request as well as its response. Only one original
+        // provider file can ever be associated with this player invocation.
+        val canonical = SiteCookiePolicy.target(login,if (target.body == null) "GET" else "POST",target.url,target.body,true,file)
+        if (canonical?.playback != true || canonical.url != target.url) return emptySet()
+        return DrivePlayerReply.rows(provider,file,doc,url.encodedPath).mapNotNullTo(linkedSetOf()) {
+            it.url.takeIf { address -> Servers.allowDriveCookie(provider,address) }
+        }
+    }
 
     /** No provider headers, cookies, refresh tokens, user directories or error payloads. */
     fun clean(raw: WebResult, target: Target, cookie: String): WebResult {
@@ -82,14 +154,14 @@ internal object SiteCookiePolicy {
             if (depth > 9 || --remaining < 0) return null
             return when (value) {
                 is JSONObject -> JSONObject().also { out ->
-                    for (k in value.keys()) if (k in identity || target.playback && k in media)
+                    for (k in value.keys()) if (if (target.search) k in publicFields else k in identity || target.playback && k in media)
                         copy(value.opt(k),depth+1)?.let { out.put(k,it) }
                 }
                 is JSONArray -> JSONArray().also { out ->
                     for (i in 0 until minOf(96,value.length())) copy(value.opt(i),depth+1)?.let(out::put)
                 }
                 is Boolean, is Number -> value
-                is String -> value.takeIf { it.length <= (if (target.playback) 8192 else 120) &&
+                is String -> value.takeIf { it.length <= (if (target.playback) 8192 else if (target.search) 1024 else 120) &&
                     secrets.none(it::contains) && !it.contains("SESSDATA=",true) && !it.contains("BDUSS=",true) &&
                     !it.contains("__puus=",true) && !it.contains("__pus=",true) }
                 else -> null
@@ -104,15 +176,39 @@ internal object SiteCookiePolicy {
  * offer a write. The host subsequently verifies it with the actual provider. */
 internal class SiteCookieCall(private val accounts: SiteAccounts, private val store: Vault,
                               private val bindings: List<SiteAccounts.Binding>, private val interactive: Boolean,
-                              private val player: Boolean, private val episode: String) {
+                              private val player: Boolean, private val episode: String,
+                              private val media: SiteMediaCapture? = null,
+                              private val searchPage: Int = 0) {
+    @Volatile private var challenged: SiteAccounts.Binding? = null
+    @Volatile private var denied: Pair<SiteAccounts.Binding,BiliPermissionProblem>? = null
+
+    fun checkChallenge(reply: String? = null) {
+        fun active(binding: SiteAccounts.Binding) = accounts.live(binding) in setOf(SiteAccess.LINKED,SiteAccess.SHARED)
+        if (challenged?.let(::active) == true) throw BiliVerificationNeeded()
+        val failure = denied ?: return
+        if (active(failure.first) && SiteCookiePolicy.missingReply(reply)) throw failure.second
+    }
     private var request: Pair<SiteAccounts.Binding,String>? = null
     @Synchronized fun access(key: String, write: Boolean, value: String): String {
         val provider = SiteAccounts.alias(key) ?: return "-"
         val grant = bindings.firstOrNull { it.login == provider } ?: return "-"
+        if (grant.site.script) return "-"
         val state = accounts.live(grant)
-        if (write && interactive && request == null && value.length <= 4096 && !value.contains("lg_site=") &&
-            (value.isBlank() && state == SiteAccess.LINKED || SiteAccounts.valid(provider,value))) request = grant to value
-        return if (state == SiteAccess.LINKED) grant.marker else ""
+        val field = SiteAccounts.individualField(key)
+        val current = if (state == SiteAccess.SHARED) accounts.credential(grant) else ""
+        // Never let a partial cookie, an echoed credential, or a component's
+        // own Ali token replace the user's verified session.
+        if (write && field == null && interactive && request == null && value.length <= 4096 && !value.hasSiteMarker() &&
+            state in setOf(SiteAccess.LINKED,SiteAccess.SHARED,SiteAccess.RECEIVE)) {
+            if (value.isEmpty() && state != SiteAccess.RECEIVE) request = grant to ""
+            else SiteAccounts.candidate(provider,value,current)?.let { request = grant to it }
+        }
+        return when (state) {
+            SiteAccess.SHARED -> if (field == null) current else current.split(';').map(String::trim)
+                .singleOrNull { it.substringBefore('=') == field }?.substringAfter('=',"").orEmpty()
+            SiteAccess.LINKED -> if (field == null) grant.marker else ""
+            else -> ""
+        }
     }
 
     @Synchronized fun finish() {
@@ -121,20 +217,71 @@ internal class SiteCookieCall(private val accounts: SiteAccounts, private val st
     }
 
     suspend fun exchange(method: String, address: String, marker: String, body: ByteArray?): WebResult {
-        val b = bindings.single { it.marker == marker }
+        val reference = requireNotNull(SiteCookiePolicy.reference(marker))
+        val b = bindings.single { it.marker == reference }
         val file = if (player && b.login.provider != null) CloudEpisode.parse(episode,b.login.provider)?.fileId.orEmpty() else ""
-        val target = requireNotNull(SiteCookiePolicy.target(b.login,method,address,body,player,file))
-        val headers = synchronized(store) {
-            check(accounts.live(b) == SiteAccess.LINKED)
-            if (b.login == LoginSite.BILI) mapOf("Cookie" to ("SESSDATA="+store.string("bili.session")),
-                "User-Agent" to BiliClient.BROWSER_UA,"Referer" to "https://www.bilibili.com/")
-            else Servers.mappedHeaders(requireNotNull(CloudCredentials.preferred(store,requireNotNull(b.login.provider))))
+        return exchangeSelected(method,address,body,b,file)
+    }
+
+    // The Binder entry above always derives the file from the current
+    // episode. No remote parameter may supply a different file or binding.
+    internal suspend fun exchangeSelected(method: String, address: String, body: ByteArray?,
+                                          b: SiteAccounts.Binding, file: String): WebResult {
+        require(bindings.singleOrNull { it === b } != null)
+        if (b.site.script) require(!player && file.isEmpty() && accounts.live(b) == SiteAccess.LINKED)
+        try {
+            return authorized(method,address,body,b,file)
+        } catch (challenge: BiliVerificationNeeded) {
+            if (b.login == LoginSite.BILI) challenged = b
+            throw challenge
+        } catch (access: BiliPermissionProblem) {
+            if (b.login == LoginSite.BILI) denied = b to access
+            throw access
+        }
+    }
+
+    private suspend fun authorized(method: String, address: String, body: ByteArray?,
+                                   b: SiteAccounts.Binding, file: String): WebResult {
+        val query = if (!player && b.login == LoginSite.BILI && searchPage > 0)
+            BiliComponentQuery.parse(method,address,body,episode,searchPage) else null
+        val target: SiteCookiePolicy.Target
+        val headers: Map<String,String>
+        if (query != null) {
+            fun checkSearch() {
+                check(accounts.live(b) in setOf(SiteAccess.LINKED,SiteAccess.SHARED) &&
+                    accounts.allowsPublicSearch(b.site))
+            }
+            val session = synchronized(store) { checkSearch(); store.string("bili.session") }
+            val visitor = store.biliDirectory.componentVisitor(session)
+            synchronized(store) { checkSearch() }
+            target = SiteCookiePolicy.Target(query.address(visitor.key,System.currentTimeMillis()/1000),search=true)
+            headers = BiliClient.browserHeaders + mapOf("Cookie" to visitor.cookie,
+                "User-Agent" to visitor.userAgent.ifEmpty { BiliClient.BROWSER_UA })
+        } else {
+            target = requireNotNull(SiteCookiePolicy.target(b.login,method,address,body,player,file))
+            headers = synchronized(store) {
+                check(accounts.live(b) in setOf(SiteAccess.LINKED,SiteAccess.SHARED))
+                if (b.login == LoginSite.BILI) accounts.biliRequestHeaders(b)
+                else Servers.mappedHeaders(requireNotNull(CloudCredentials.preferred(store,requireNotNull(b.login.provider))))
+            }
         }
         currentCoroutineContext().ensureActive()
         val result = Net.exchange(target.url,method, if (target.body == null) headers
-            else headers + ("Content-Type" to "application/json"),target.body,1024*1024,publicOnly=true,follow=false)
+            else headers + ("Content-Type" to "application/json"),target.body,1024*1024,
+            publicOnly=true,follow=false,singleAttempt=true)
         currentCoroutineContext().ensureActive()
-        check(accounts.live(b) == SiteAccess.LINKED)
-        return SiteCookiePolicy.clean(result,target,headers.getValue("Cookie"))
+        check(accounts.live(b) in setOf(SiteAccess.LINKED,SiteAccess.SHARED))
+        if (b.login == LoginSite.BILI) {
+            // Preserve a normal 2xx provider envelope for the site's own
+            // logged-out branch. Reclassify only if that branch yields nothing.
+            SiteCookiePolicy.biliProblem(result)?.let { denied = b to it }
+        }
+        val cleaned = SiteCookiePolicy.clean(result,target,headers.getValue("Cookie"))
+        if (media != null && player && target.playback && accounts.live(b) == SiteAccess.LINKED)
+            media.record(b,episode,SiteCookiePolicy.mediaAddresses(b.login,target,file,result)
+                .intersect(SiteCookiePolicy.mediaAddresses(b.login,target,file,cleaned))) { address ->
+                    accounts.mediaTicket(b,address,result)
+                }
+        return cleaned
     }
 }

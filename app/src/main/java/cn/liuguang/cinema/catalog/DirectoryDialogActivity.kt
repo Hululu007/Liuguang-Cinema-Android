@@ -4,6 +4,7 @@ import android.app.Activity
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import android.content.Intent
+import android.content.SharedPreferences
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
@@ -25,6 +26,7 @@ import cn.liuguang.cinema.MainActivity
 import cn.liuguang.cinema.platform.insetDarkControls
 import cn.liuguang.cinema.data.DirectoryProtocol
 import cn.liuguang.cinema.data.LoginSite
+import cn.liuguang.cinema.data.Film
 import cn.liuguang.cinema.data.Site
 import java.lang.ref.WeakReference
 import java.util.concurrent.ConcurrentHashMap
@@ -35,9 +37,30 @@ import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 
 /** Deliberately absent from search, prefetch, linked sessions and automatic playback retries. */
-internal class DirectoryGesture : AbstractCoroutineContextElement(Key) {
-    companion object Key : CoroutineContext.Key<DirectoryGesture>
+internal class DirectoryGesture private constructor(val local: Boolean, val form: Boolean) :
+    AbstractCoroutineContextElement(Key) {
+    constructor() : this(true,false)
+    companion object Key : CoroutineContext.Key<DirectoryGesture> {
+        /** Remote commands can submit a reviewed form, never open a phone Activity. */
+        fun remote() = DirectoryGesture(false,false)
+        fun card() = DirectoryGesture(true,true)
+    }
 }
+
+// A menu card can be mixed in with playable content, including a component
+// whose class name has no known protocol. This affects presentation only.
+internal fun Site.nativeForm(film: Film): Boolean {
+    if (film.site != hash || fromPeer || script || !requiresDirectory || film.isCatalogFolder ||
+        film.localShelfTitle || film.lines.isNotEmpty()) return false
+    if (settingsDirectory || film.isCatalogAction) return true
+    val tag = film.vodTag.trim().lowercase(java.util.Locale.ROOT)
+    if (tag in setOf("menu","option","form","dialog","button","setting","settings","config","tool")) return true
+    if (tag.isNotEmpty() || film.year.isNotBlank() || film.director.isNotBlank() || film.folderDetailKey != null) return false
+    val label = film.name.filter(Char::isLetterOrDigit)
+    return label.length in 2..32 && (formLabel.matches(label) || formLabel.matches(name.filter(Char::isLetterOrDigit)))
+}
+
+private val formLabel = Regex("""(?i)(?:.{0,22}(?:设置|管理|配置|选项|控制台|工具箱|个人中心|用户中心)|(?:settings?|configuration|preferences|tools?|options?))""")
 
 internal fun Site.needsWindow(operation: String, line: String): Boolean {
     if (fromPeer || script || !requiresDirectory) return false
@@ -74,8 +97,10 @@ internal object DirectoryForeground {
 /** Native directory process. A real, non-exported Activity supplies a window token to
  * implementations that show their own Android dialogs while playerContent is waiting. */
 internal class DirectoryWindow private constructor(
-    val ticket: String, val owner: DirectoryContext, private val bridge: IReadPublic
+    val ticket: String, val owner: DirectoryContext, private val bridge: IReadPublic,
+    private val cookies: Boolean, private val edits: DirectoryOptions.Edits?
 ) : AutoCloseable {
+    private val networkScope = DirectoryTransport.current()
     private val ready = CountDownLatch(1)
     private val closed = AtomicBoolean()
     @Volatile var activity: DirectoryDialogActivity? = null
@@ -83,11 +108,35 @@ internal class DirectoryWindow private constructor(
     @Volatile var dialog = false
     @Volatile var presented = false
         private set
+    private var obscured = false
+    private var customContent = false
+    private var offeredQr = false
+    @Volatile private var retainUntil = 0L
+    fun qrObserved() { offeredQr = true }
     fun focusChanged(focused: Boolean) {
+        obscured = !focused
+        changed()
+    }
+
+    fun contentChanged(visible: Boolean) {
+        customContent = visible
+        changed()
+    }
+
+    private fun changed() {
         if (!active) return
-        dialog = !focused
-        if (!focused) presented = true
-        runCatching { bridge.windowState(ticket,dialog) }
+        // A component can replace the Activity's content instead of showing
+        // a Dialog. Focus can also return briefly between two posted menus.
+        val visible = obscured || customContent
+        if (dialog == visible) return
+        if (visible) {
+            presented = true
+            dialog = true
+        } else {
+            retainUntil = SystemClock.elapsedRealtime() + if (offeredQr) 2_000L else 950L
+            dialog = false
+        }
+        runCatching { bridge.windowState(ticket,visible) }
     }
     val active get() = !closed.get()
 
@@ -113,10 +162,10 @@ internal class DirectoryWindow private constructor(
         runCatching { bridge.leaveClient(ticket) }
     }
 
-    /** The underlying activity cannot regain window focus while another app
-     * is on top. The actual site dialog has detached, so release awaitDialog. */
-    fun dialogDetached() {
-        if (active && waitingForClient && dialog) focusChanged(true)
+    /** While another app is on top the underlying activity may never receive a
+     * focus event between the site's first and second dialogs. */
+    fun clientDialogAttached(attached: Boolean) {
+        if (active && waitingForClient && dialog != attached) focusChanged(!attached)
     }
 
     fun cancelled() {
@@ -124,7 +173,7 @@ internal class DirectoryWindow private constructor(
         windows.remove(ticket,this)
         ready.countDown()
         runCatching { bridge.cancelWindow(ticket) }
-        activity?.finish()
+        activity?.let { view -> view.runOnUiThread { if (!view.isFinishing) view.finish() } }
     }
 
     fun awaitDialog() {
@@ -132,9 +181,11 @@ internal class DirectoryWindow private constructor(
         // Give the posted work a chance to run, then retain the owner until dismissal.
         val start = SystemClock.elapsedRealtime()
         while (active && SystemClock.elapsedRealtime() - start < 180_000) {
-            if (!dialog && SystemClock.elapsedRealtime() - start >= 450) break
+            val now = SystemClock.elapsedRealtime()
+            if (!dialog && now - start >= 950 && now >= retainUntil) return
             Thread.sleep(50)
         }
+        if (active) cancelled()
     }
 
     override fun close() {
@@ -151,14 +202,64 @@ internal class DirectoryWindow private constructor(
         fun release(ticket: String) { windows[ticket]?.close() }
         fun leave() { thread.remove() }
 
+        @JvmStatic fun dispatchNetwork(owner: DirectoryContext, activity: Activity, task: Runnable) {
+            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.activity === activity }
+            DirectoryTransport.dispatch(window?.networkScope) {
+                val previous = com.github.catvod.Init.context()
+                val loader = Thread.currentThread().contextClassLoader
+                try {
+                    com.github.catvod.Init.init(owner)
+                    Thread.currentThread().contextClassLoader = owner.classLoader
+                    task.run()
+                } finally {
+                    com.github.catvod.Init.init(previous)
+                    Thread.currentThread().contextClassLoader = loader
+                }
+            }
+        }
+
+        // Dialog click listeners are called by Android after the posted
+        // runnable has returned. Bind work scheduled from that callback to
+        // its exact loaded archive and ticket, never to the next active site.
+        @JvmStatic fun bindCallback(callback: Runnable): Runnable? {
+            if (windows.isEmpty() || DirectoryTransport.current() != null ||
+                Looper.myLooper() != Looper.getMainLooper() || com.github.catvod.Init.context() != null) return null
+            val window = windows.values.singleOrNull {
+                it.active && (it.owner.classLoader as? JarFirstClassLoader)?.owns(callback.javaClass) == true
+            } ?: return null
+            val view = window.activity ?: return null
+            return Runnable {
+                if (window.active && windows[window.ticket] === window && window.networkScope?.active == true &&
+                    !view.isFinishing && !view.isDestroyed)
+                    dispatchNetwork(window.owner,view,callback)
+            }
+        }
+
         @JvmStatic fun currentActivity(): Activity? {
-            val value = if (Looper.myLooper() == Looper.getMainLooper()) windows.values.singleOrNull() else thread.get()
+            val current = DirectoryTransport.current()
+            val value = when {
+                current != null -> windows.values.singleOrNull { it.networkScope === current }
+                Looper.myLooper() == Looper.getMainLooper() -> windows.values.singleOrNull()
+                else -> thread.get()
+            }
             return value?.takeIf { it.active }?.activity?.takeUnless { it.isDestroyed || it.isFinishing }
         }
 
-        fun open(ticket: String, owner: DirectoryContext, bridge: IReadPublic): DirectoryWindow? {
+        @JvmStatic fun currentCookieBridge(owner: DirectoryContext): IReadPublic? {
+            if (Looper.myLooper() != Looper.getMainLooper()) return null
+            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.cookies } ?: return null
+            return window.bridge.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
+        }
+
+        @JvmStatic fun currentEdits(owner: DirectoryContext): DirectoryOptions.Edits? {
+            if (Looper.myLooper() != Looper.getMainLooper()) return null
+            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.edits != null } ?: return null
+            return window.edits?.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
+        }
+
+        fun open(ticket: String, owner: DirectoryContext, bridge: IReadPublic, cookies: Boolean, edits: DirectoryOptions.Edits?): DirectoryWindow? {
             if (ticket.isEmpty()) return null
-            val window = DirectoryWindow(ticket,owner,bridge)
+            val window = DirectoryWindow(ticket,owner,bridge,cookies,edits)
             if (windows.putIfAbsent(ticket,window) != null) return null
             try {
                 if (bridge.showWindow(ticket) && window.ready.await(3500,TimeUnit.MILLISECONDS) &&
@@ -178,6 +279,23 @@ internal class DirectoryWindow private constructor(
 class DirectoryDialogActivity : ComponentActivity() {
     private var request: DirectoryWindow? = null
     private var focused = false
+    private var body: ViewGroup? = null
+    private val layout = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+        val base = body ?: return@OnGlobalLayoutListener
+        val root = findViewById<ViewGroup>(android.R.id.content) ?: return@OnGlobalLayoutListener
+        // Only the host progress view existed before attaching the archive.
+        val visible = (0 until root.childCount).any { index ->
+            root.getChildAt(index).let { child -> child !== base && child.isShown }
+        } || (base.isShown && (1 until base.childCount).any { base.getChildAt(it).isShown })
+        request?.contentChanged(visible)
+    }
+
+    // Preferences opened from an Activity or its Dialog must reach the
+    // very same archive, never the application's unscoped preferences.
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences =
+        request?.owner?.getSharedPreferences(name,mode) ?: super.getSharedPreferences(name,mode)
+    override fun deleteSharedPreferences(name: String?): Boolean =
+        request?.owner?.deleteSharedPreferences(name) ?: super.deleteSharedPreferences(name)
     private var assistant: DirectoryQrAssist? = null
     private val timer = Handler(Looper.getMainLooper())
     private val expire = Runnable { request?.cancelled() }
@@ -222,6 +340,8 @@ class DirectoryDialogActivity : ComponentActivity() {
             setMargins(px(20),0,px(20),px(32))
         })
         setContentView(content)
+        body = content
+        window.decorView.viewTreeObserver.addOnGlobalLayoutListener(layout)
         window.insetDarkControls(content)
         onBackPressedDispatcher.addCallback(this) { entry.cancelled() }
         timer.postDelayed(expire,180_000)
@@ -249,7 +369,15 @@ class DirectoryDialogActivity : ComponentActivity() {
     override fun onDestroy() {
         timer.removeCallbacks(expire)
         if (Build.VERSION.SDK_INT >= 29) assistant?.stop()
-        request?.let { it.owner.detachWindow(this); it.cancelled() }
+        window.decorView.viewTreeObserver.takeIf { it.isAlive }?.removeOnGlobalLayoutListener(layout)
+        body = null
+        request?.let {
+            it.owner.detachWindow(this)
+            // Back, expiry, host cancellation and revocation have already
+            // cancelled the ticket. A component may finish its own editor
+            // after saving. Only a reviewed, staged delta can then commit.
+            if (isFinishing && it.presented) it.close() else it.cancelled()
+        }
         request = null
         super.onDestroy()
     }

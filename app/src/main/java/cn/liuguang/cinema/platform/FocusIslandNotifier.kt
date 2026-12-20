@@ -8,9 +8,11 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Paint
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Bundle
+import androidx.core.app.NotificationCompat
 import cn.liuguang.cinema.MainActivity
 import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.Playback
@@ -65,19 +67,19 @@ object NotificationChannels {
                 description = "应用与组件更新提示"
             })
             manager.createNotificationChannel(NotificationChannel(LIVE_ISLAND, "超级岛与实时状态", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "离线下载、电脑联动与授权返回实况胶囊（静默无震动）"
+                description = "电脑联动与通知演示的静默进度"
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
             })
             manager.createNotificationChannel(NotificationChannel(AUTH_PENDING, "正在授权", NotificationManager.IMPORTANCE_LOW).apply {
-                description = "等待客户端确认时显示进度，点按可返回"
+                description = "显示扫码、客户端确认、网络重试与账号验证进度"
                 setShowBadge(false)
                 setSound(null, null)
                 enableVibration(false)
             })
             manager.createNotificationChannel(NotificationChannel(AUTH, "授权完成提醒", NotificationManager.IMPORTANCE_HIGH).apply {
-                description = "网盘与 B 站授权成功、失败或过期时显示提醒，点按可返回流光影院"
+                description = "提示授权结果、二维码过期或需要再次扫码，点按可返回流光影院"
                 setShowBadge(true)
                 enableVibration(false)
             })
@@ -98,7 +100,9 @@ data class FocusPayload(
     val shareContent: String = "",
     val shareText: String = "",
     val indeterminate: Boolean = false,
-    val floatOnUpdate: Boolean = false
+    val floatOnUpdate: Boolean = false,
+    /** A currently active, time-sensitive operation explicitly started by the user. */
+    val activeTask: Boolean = false
 )
 
 object FocusIslandNotifier {
@@ -124,9 +128,30 @@ object FocusIslandNotifier {
 
     fun tone(payload: FocusPayload): Tone = when {
         payload.id == "auth_done" || payload.state in setOf("已完成", "演示结束") -> Tone.COMPLETE
+        payload.id == "auth_waiting" && !payload.state.contains("重试") -> Tone.CONNECTION
+        payload.id == "auth_result" && payload.state in setOf(SiteResult.NEXT_SCAN.label,SiteResult.CHECK.label) -> Tone.CONNECTION
         payload.state.contains("暂停") || payload.state in setOf("未连接", "需要授权", "配对未完成") -> Tone.NEUTRAL
         payload.id == "site_link" -> Tone.CONNECTION
         else -> Tone.ACTION
+    }
+
+    /** White silhouettes for system tinting. The island uses the same geometry
+     * on a small opaque badge so it stays legible against a light or dark cutout. */
+    fun icon(payload: FocusPayload): Int = when {
+        tone(payload) == Tone.COMPLETE -> R.drawable.notify_done
+        payload.id == "site_link" -> R.drawable.notify_link
+        payload.id == "downloads" && payload.state.contains("暂停") -> R.drawable.notify_pause
+        payload.id == "downloads" -> R.drawable.notify_download
+        payload.id == "auth_waiting" && payload.state in setOf(
+            AuthorizationPhase.WAITING.label,AuthorizationPhase.REPEAT.label) -> R.drawable.notify_scan
+        payload.id == "auth_waiting" && payload.state in setOf(
+            AuthorizationPhase.SCANNED.label,AuthorizationPhase.SITE.label,
+            AuthorizationPhase.SITE_CHANGED.label,AuthorizationPhase.DELAYED.label) -> R.drawable.notify_confirm
+        payload.id == "auth_waiting" && !payload.state.contains("重试") -> R.drawable.notify_verify
+        payload.id == "auth_result" && payload.state == SiteResult.NEXT_SCAN.label -> R.drawable.notify_scan
+        payload.id == "auth_result" && payload.state == SiteResult.CHECK.label -> R.drawable.notify_verify
+        payload.id.startsWith("auth_") -> R.drawable.notify_warning
+        else -> R.drawable.notification
     }
 
     fun isEnabled(store: Vault?): Boolean = store?.flag(PREF_KEY, true) ?: true
@@ -170,8 +195,12 @@ object FocusIslandNotifier {
         val channel = payload.channel.takeIf { it.matches(Regex("[a-zA-Z0-9._-]{1,64}")) }
             ?: NotificationChannels.LIVE_ISLAND
         val accent = tone(payload).hex
+        val compactTitle = if (id.startsWith("auth_") && state.isNotBlank()) state else title
+        val done = payload.channel == NotificationChannels.AUTH ||
+            state in setOf("已完成","演示结束")
         fun build(titleLimit: Int, contentLimit: Int, shareLimit: Int): JSONObject {
             val base = JSONObject()
+                .put("type",2)
                 .put("title", clipped(title, titleLimit))
                 .put("content", clipped(content, contentLimit))
                 .put("subTitle", state)
@@ -196,7 +225,7 @@ object FocusIslandNotifier {
                     .put("type", 1)
                     .put("picInfo", JSONObject().put("type", 1).put("pic", "miui.focus.pic_app"))
                     .put("textInfo", JSONObject()
-                        .put("title", clipped(title, titleLimit))
+                        .put("title", clipped(compactTitle, titleLimit))
                         .put("content", clipped(content, contentLimit))))
                 .put("textInfo", JSONObject()
                     .put("title", clipped(small, 16))
@@ -212,7 +241,7 @@ object FocusIslandNotifier {
                     .put("progressInfo", JSONObject().put("progress", progress.coerceAtLeast(0))
                         .put("show", progress >= 0).put("colorReach", accent)))
                 .put("action", "open")
-            val share = JSONObject()
+            val share = if (shareText.isBlank()) JSONObject().put("shareContent","") else JSONObject()
                 .put("pic", "miui.focus.pic_share")
                 .put("title", clipped(shareTitle, shareLimit))
                 .put("content", clipped(shareContent, shareLimit))
@@ -222,6 +251,12 @@ object FocusIslandNotifier {
                 .put("uri", "")
             val island = JSONObject()
                 .put("islandProperty", 1)
+                .put("highlightColor",accent)
+                .put("islandOrder",payload.floatOnUpdate)
+                .apply {
+                    if (done) put("islandTimeout",15)
+                    else if (id == "auth_waiting") put("islandTimeout",180)
+                }
                 .put("bigIslandArea", big)
                 .put("smallIslandArea", smallArea)
                 .put("shareData", share)
@@ -229,19 +264,36 @@ object FocusIslandNotifier {
                 .put("protocol", 1)
                 .put("business", id)
                 .put("updatable", true)
+                .put("reopen","reopen")
+                .put("filterWhenNoPermission",false)
+                .apply {
+                    if (done) put("timeout",2)
+                    else if (id == "auth_waiting") put("timeout",3)
+                }
                 .put("enableFloat", payload.floatOnUpdate)
                 .put("islandFirstFloat", payload.floatOnUpdate)
                 .put("ticker", clipped(if (content.isNotBlank()) "$title · $content" else title, 48))
+                .put("tickerPic","miui.focus.pic_app")
                 .put("aodTitle", clipped(title, 32))
                 .put("aodPic", "miui.focus.pic_app")
                 .put("baseInfo", base)
                 .put("progressInfo", progressInfo)
                 .put("param_island", island)
+            // Keep legacy summary fields without duplicating the full v2 tree.
+            // Duplicating each text field could truncate the actual status to
+            // just a few characters in the 3 KiB HyperOS envelope.
+            val legacyIsland = JSONObject()
+                .put("islandProperty",1)
+                .put("bigIslandArea",JSONObject().put("title",clipped(title,titleLimit))
+                    .put("progress",progress).put("state",state).put("icon","miui.focus.pic_app"))
+                .put("smallIslandArea",smallArea)
+                .put("shareData",share)
             return JSONObject()
                 .put("param_v2", v2)
-                .put("baseInfo", base)
+                .put("baseInfo", JSONObject().put("title",clipped(title,titleLimit))
+                    .put("content",clipped(content,contentLimit)).put("subTitle",state))
                 .put("progressInfo", progressInfo)
-                .put("param_island", island)
+                .put("param_island", legacyIsland)
         }
         val attempts = listOf(
             Triple(80, 120, 80), Triple(64, 80, 48), Triple(48, 48, 32),
@@ -286,51 +338,55 @@ object FocusIslandNotifier {
         }
     }
 
-    @Volatile private var cachedIcon: Bitmap? = null
+    private val badges by lazy { android.util.LruCache<String,Bitmap>(16) }
 
-    fun pics(context: Context): Bundle {
-        val icon = cachedIcon ?: runCatching {
+    fun pics(context: Context, payload: FocusPayload): Bundle {
+        val resource = icon(payload)
+        val accent = tone(payload).argb
+        val key = "$resource/$accent"
+        val icon = badges[key] ?: runCatching {
             val bitmap = Bitmap.createBitmap(96, 96, Bitmap.Config.ARGB_8888)
-            // The same monochrome brand contour as native media notifications and the settings
-            // preview; transparent surround rather than a second, cyan play-button identity.
-            val drawable = context.getDrawable(R.drawable.notification) ?: return@runCatching null
-            drawable.setBounds(4, 4, 92, 92)
-            drawable.draw(Canvas(bitmap))
+            val canvas = Canvas(bitmap)
+            val ink = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = accent }
+            canvas.drawCircle(48f,48f,46f,ink)
+            val drawable = (context.getDrawable(resource) ?: context.getDrawable(R.drawable.notification))
+                ?.mutate() ?: return@runCatching null
+            drawable.setTint(0xff101724.toInt())
+            drawable.setBounds(16,16,80,80)
+            drawable.draw(canvas)
             bitmap
-        }.getOrNull()?.also { cachedIcon = it }
+        }.getOrNull()?.also { badges.put(key,it) }
         val iconObj = runCatching {
-            if (icon != null) Icon.createWithBitmap(icon) else Icon.createWithResource(context, R.drawable.notification)
+            if (icon != null) Icon.createWithBitmap(icon) else Icon.createWithResource(context,resource)
         }.getOrNull()
         return Bundle().apply {
             if (iconObj != null) {
                 putParcelable("miui.focus.pic_app", iconObj)
-                putParcelable("miui.focus.pic_share", iconObj)
-            }
-            if (icon != null) {
-                putParcelable("small", icon)
-                putParcelable("big", icon)
-                putParcelable("icon", icon)
+                if (payload.shareText.isNotBlank()) putParcelable("miui.focus.pic_share", iconObj)
             }
         }
     }
 
-    /** Attaches HyperOS Super Island JSON + Android 16/17 Promoted Ongoing ProgressStyle & shortCriticalText. */
+    internal fun requestPromotion(payload: FocusPayload): Boolean =
+        payload.activeTask && (payload.indeterminate || percent(payload) in 0..99)
+
+    /** Attaches HyperOS status data and an Android Live Update request for active operations. */
     fun apply(context: Context, builder: Notification.Builder, payload: FocusPayload, useProgressStyle: Boolean = false) {
         runCatching {
-            NotificationChannels.ensure(context)
             val json = buildParamJson(payload, context.packageName)
             builder.addExtras(Bundle().apply {
                 putString(EXTRA_PARAM, json)
-                putBundle(EXTRA_PICS, pics(context))
+                putBundle(EXTRA_PICS, pics(context,payload))
             })
+        }
+        runCatching {
             val pct = percent(payload)
             val accent = tone(payload).argb
             // Accent only: do not colorize the background or replace the system's template.
-            builder.setColor(accent)
+            builder.setColor(accent).setColorized(false)
             if (Build.VERSION.SDK_INT >= 36) {
-                runCatching {
-                    builder.setShortCriticalText(pillText(payload))
-                }
+                val promote = requestPromotion(payload)
+                if (promote) runCatching { builder.setShortCriticalText(clipped(pillText(payload),7)) }
                 if (useProgressStyle && (pct >= 0 || payload.indeterminate)) {
                     runCatching {
                         val style = Notification.ProgressStyle()
@@ -341,44 +397,28 @@ object FocusIslandNotifier {
                             style.addProgressSegment(Notification.ProgressStyle.Segment(100).setColor(accent))
                         }
                         builder.setStyle(style)
-                    }
+                    }.onFailure { builder.setProgress(100,pct.coerceAtLeast(0),payload.indeterminate) }
                 }
-                runCatching {
-                    Notification.Builder::class.java
-                        .getMethod("setRequestPromotedOngoing", Boolean::class.javaPrimitiveType)
-                        .invoke(builder, true)
-                }
+                // The framework setter is only public from 36.1. Core 1.17
+                // exposes the documented request extra on Android 16 as well.
+                builder.addExtras(Bundle().apply {
+                    putBoolean(NotificationCompat.EXTRA_REQUEST_PROMOTED_ONGOING,promote)
+                })
             } else if (useProgressStyle && (pct >= 0 || payload.indeterminate)) {
                 builder.setProgress(100, pct.coerceAtLeast(0), payload.indeterminate || pct < 0)
             }
         }
     }
 
-    fun augment(context: Context, notification: Notification, payload: FocusPayload,
-                shareAction: PendingIntent? = null): Notification = runCatching {
-        val builder = Notification.Builder.recoverBuilder(context, notification)
-        if (shareAction != null && notification.actions?.none { it.title?.toString() == "分享" } != false) {
-            builder.addAction(Notification.Action.Builder(
-                Icon.createWithResource(context, R.drawable.notification), "分享", shareAction).build())
-        }
-        apply(context, builder, payload, useProgressStyle = false)
-        builder.build()
-    }.getOrDefault(notification)
-
     fun cancelPlaybackIsland(context: Context) {
         runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(PLAYBACK_ISLAND_ID) }
     }
 
-    /** Publishes or updates the live download Super Island capsule. Auto-clears when idle. */
-    fun updateDownloadIsland(context: Context, store: Vault?, title: String, done: Long, total: Long, active: Boolean, paused: Boolean) {
-        val manager = context.getSystemService(NotificationManager::class.java) ?: return
-        if (!active || !isEnabled(store)) {
-            manager.cancel(DOWNLOAD_ISLAND_ID)
-            return
-        }
+    /** Enhance Media3's own foreground notification. A second notify() used
+     * to duplicate the same task, controls and progress on system surfaces. */
+    internal fun downloadNotification(context: Context, store: Vault?, base: Notification,
+                                     payload: FocusPayload, paused: Boolean): Notification =
         runCatching {
-            NotificationChannels.ensure(context)
-            val payload = downloadPayload(title, done, total, paused)
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val open = PendingIntent.getActivity(context, 66,
                 Intent(context, MainActivity::class.java).setAction("widget_open")
@@ -387,21 +427,25 @@ object FocusIslandNotifier {
             val toggle = PendingIntent.getService(context, 67,
                 Intent(context, cn.liuguang.cinema.player.TransferService::class.java)
                     .setAction(if (paused) "island_resume" else "island_pause"), flags)
-            val builder = Notification.Builder(context, NotificationChannels.LIVE_ISLAND)
-                .setSmallIcon(R.drawable.notification)
-                .setContentTitle(payload.title)
+            val privateMode = store?.flag("private") != false
+            val builder = Notification.Builder.recoverBuilder(context,base)
+                .setSmallIcon(icon(payload))
+                .setColor(tone(payload).argb)
+                .setContentTitle(if (privateMode) "离线下载" else payload.title)
                 .setContentText(payload.content)
-                .setSubText(payload.state)
+                .setVisibility(Notification.VISIBILITY_PRIVATE)
+                .setShowWhen(false).setLocalOnly(true)
                 .setContentIntent(open)
                 .setOngoing(!paused && payload.state != "已完成")
                 .setOnlyAlertOnce(true)
                 .setCategory(Notification.CATEGORY_PROGRESS)
             if (payload.state != "已完成")
-                builder.addAction(Notification.Action.Builder(null, if (paused) "继续下载" else "暂停下载", toggle).build())
-            apply(context, builder, payload, useProgressStyle = true)
-            manager.notify(DOWNLOAD_ISLAND_ID, builder.build())
-        }
-    }
+                builder.addAction(Notification.Action.Builder(Icon.createWithResource(context,
+                    if (paused) android.R.drawable.ic_media_play else android.R.drawable.ic_media_pause),
+                    if (paused) "继续下载" else "暂停下载", toggle).build())
+            if (!privateMode && isEnabled(store)) apply(context,builder,payload,useProgressStyle=true)
+            builder.build()
+        }.getOrDefault(base)
 
     fun cancelDownloadIsland(context: Context) {
         runCatching { context.getSystemService(NotificationManager::class.java)?.cancel(DOWNLOAD_ISLAND_ID) }
@@ -418,13 +462,20 @@ object FocusIslandNotifier {
         showAuthResult(context,store,sitePayload(client,state))
 
     enum class SiteResult(val label: String) {
-        SUCCESS("站点确认完成"), FAILED("站点确认失败"), EXPIRED("站点二维码已过期"), CHECK("请查看站点结果")
+        SUCCESS("站点确认完成"), FAILED("站点确认失败"), EXPIRED("站点二维码已过期"),
+        NEXT_SCAN("站点需要再次扫码"), CHECK("请查看站点结果")
     }
 
     internal fun sitePayload(client: LoginSite,state: SiteResult): FocusPayload = FocusPayload(
         id = if (state == SiteResult.SUCCESS) "auth_done" else "auth_result",
         channel = NotificationChannels.AUTH, title = "${client.clientName} · ${state.label}",
-        content = "点按返回流光影院，查看站点提示",state = state.label,smallText = state.label,
+        content = if (state == SiteResult.NEXT_SCAN) "返回流光影院，核对新的二维码后继续扫码"
+            else "点按返回流光影院，查看站点提示",
+        state = state.label,smallText = when (state) {
+            SiteResult.NEXT_SCAN -> "再次扫码"
+            SiteResult.CHECK -> "查看结果"
+            else -> state.label
+        },
         floatOnUpdate = true
     )
 
@@ -443,6 +494,8 @@ object FocusIslandNotifier {
                 return
             }
             val success = payload.id == "auth_done"
+            val review = payload.state == SiteResult.CHECK.label
+            val rescan = payload.state == SiteResult.NEXT_SCAN.label
             val flags = PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             val open = PendingIntent.getActivity(context,69,
                 Intent(context,MainActivity::class.java)
@@ -450,23 +503,32 @@ object FocusIslandNotifier {
                 flags)
             fun post(enhanced: Boolean) {
                 val builder = Notification.Builder(context,NotificationChannels.AUTH)
-                    .setSmallIcon(R.drawable.notification)
+                    .setSmallIcon(icon(payload))
                     .setContentTitle(payload.title)
                     .setContentText(payload.content)
-                    .setSubText(payload.state)
+                    .setShowWhen(false).setLocalOnly(true)
                     .setContentIntent(open)
                     .setAutoCancel(true)
                     .setOnlyAlertOnce(false)
                     .setVisibility(Notification.VISIBILITY_PRIVATE)
                     .setTimeoutAfter(120_000)
                     .setColor(tone(payload).argb)
-                    .setCategory(if (success) Notification.CATEGORY_STATUS else Notification.CATEGORY_ERROR)
-                    .addAction(Notification.Action.Builder(null,if (success) "返回流光影院" else "返回重试",open).build())
+                    .setCategory(if (success || review || rescan) Notification.CATEGORY_STATUS else Notification.CATEGORY_ERROR)
+                    .addAction(Notification.Action.Builder(Icon.createWithResource(context,icon(payload)),when {
+                        success -> "返回流光影院"
+                        rescan -> "返回扫码"
+                        review -> "查看结果"
+                        else -> "返回重试"
+                    },open).build())
                 if (enhanced) apply(context,builder,payload,useProgressStyle=false)
                 manager.notify(AUTH_ISLAND_ID,builder.build())
             }
             if (!isEnabled(store) || runCatching { post(true) }.isFailure) post(false)
-            AuthorizationService.trace(context,if (success) "completed_notification" else "failed_notification")
+            AuthorizationService.trace(context,when {
+                success -> "completed_notification"
+                review || rescan -> "review_notification"
+                else -> "failed_notification"
+            })
         }.onFailure { AuthorizationService.trace(context,"notification_unavailable") }
     }
 
@@ -504,10 +566,10 @@ object FocusIslandNotifier {
                         if (!isActive || generation != previewGeneration) return@launch
                         val payload = previewPayload(pct).copy(floatOnUpdate = index == 0)
                         val builder = Notification.Builder(app, NotificationChannels.LIVE_ISLAND)
-                            .setSmallIcon(R.drawable.notification)
+                            .setSmallIcon(icon(payload))
                             .setContentTitle(payload.title)
                             .setContentText(payload.content)
-                            .setSubText(payload.state)
+                            .setShowWhen(false).setLocalOnly(true)
                             .setContentIntent(open)
                             .setOngoing(pct < 100)
                             .setOnlyAlertOnce(index > 0)
@@ -555,11 +617,31 @@ object FocusIslandNotifier {
         )
     }
 
-    fun authPendingPayload(clientName: String): FocusPayload {
+    fun authPendingPayload(clientName: String): FocusPayload = authPendingPayload(clientName,
+        AuthorizationTimeline.State(AuthorizationPhase.WAITING,null))
+
+    internal fun authPendingPayload(clientName: String, status: AuthorizationTimeline.State): FocusPayload {
         val client = CinemaShare.sanitizeText(clientName,24).ifBlank { "客户端" }
+        val phase = status.phase
+        // The QR deadline ends the scan prompt, not necessarily the verification.
+        // Do not infer success/failure or keep encouraging scans of the old code.
+        if (status.seconds == 0) return FocusPayload(
+            id="auth_waiting",channel=NotificationChannels.AUTH_PENDING,
+            title="$client · 等待授权结果",content="二维码时限已到，返回应用查看结果",
+            state="等待授权结果",smallText="等待结果")
+        val countdown = status.seconds?.let {
+            when {
+                it <= 0 -> "时限已到"
+                it < 60 -> "≤${it}秒"
+                it % 60 == 0 -> "≤${it/60}分"
+                else -> "≤${it/60}分${it%60}秒"
+            }
+        }
+        val text = listOfNotNull(countdown,phase.instruction).joinToString(" · ")
+        val chip = if (countdown == null || (status.seconds ?: 0) > 30) phase.chip else "${phase.chip} $countdown"
         return FocusPayload(id="auth_waiting", channel=NotificationChannels.AUTH_PENDING,
-            title="正在等待${client}确认",content="正在核对授权状态，点按返回流光影院",
-            state="等待确认",smallText="等待确认",indeterminate=true)
+            title="$client · ${phase.label}",content=text,
+            state=phase.label,smallText=chip,indeterminate=true,activeTask=true)
     }
 
     fun authFailurePayload(clientName: String, expired: Boolean): FocusPayload {
@@ -611,7 +693,7 @@ object FocusIslandNotifier {
         val share = CinemaShare.notificationShareText(title, episode)
         return FocusPayload(
             id = "playback",
-            channel = NotificationChannels.LIVE_ISLAND,
+            channel = NotificationChannels.MEDIA,
             title = title,
             content = content,
             state = state,
@@ -654,7 +736,8 @@ object FocusIslandNotifier {
             shareTitle = "流光影院",
             shareContent = "电脑与手机站点联动",
             shareText = "流光影院 · 电脑与手机站点联动",
-            indeterminate = !connected && state in setOf("正在连接", "切换线路")
+            indeterminate = !connected && state in setOf("正在连接", "切换线路"),
+            activeTask = !connected && state in setOf("正在连接", "切换线路")
         )
     }
 
@@ -670,7 +753,7 @@ object FocusIslandNotifier {
         }
         return FocusPayload(
             id = "downloads",
-            channel = NotificationChannels.LIVE_ISLAND,
+            channel = NotificationChannels.DOWNLOADS,
             title = safe,
             content = if (pct >= 0) "$state · $pct%" else state,
             state = state,
@@ -680,7 +763,8 @@ object FocusIslandNotifier {
             shareTitle = safe,
             shareContent = "流光影院离线下载",
             shareText = "《$safe》 · 流光影院离线下载",
-            indeterminate = pct < 0 && !paused
+            indeterminate = pct < 0 && !paused,
+            activeTask = !paused && state != "已完成"
         )
     }
 }

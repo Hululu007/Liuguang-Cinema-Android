@@ -68,19 +68,13 @@ internal fun LoginSite.destinationLinks(content: String): List<String> {
                     "token" to token, "client_id" to cid))
             }
         }
-        LoginSite.UC -> {
-            // Direct UC scan_confirm route skips the su.uc.cn shortlink download interstitial.
-            val token = parsed?.queryParameter("token").orEmpty()
-            val cid = parsed?.queryParameter("client_id").orEmpty().ifBlank { "381" }
-            if (parsed?.host == "su.uc.cn" && token.isNotBlank()) {
-                links.add(urlParams("https://broccoli.uc.cn/apps/ZY5qIZiK/routes/scan_confirm",
-                    "token" to token, "client_id" to cid, "uc_biz_str" to "S:custom|C:titlebar_fix"))
-            }
-        }
-        LoginSite.BAIDU -> {
-            links.add("bdnetdisk://n/action.BROWSER?url=$encoded")
-            links.add("baiduyun://webview?url=$encoded")
-        }
+        // UC exposes its album scanner on the home screen. Keep the login
+        // token in the current QR and launch only the verified launcher.
+        LoginSite.UC -> return emptyList()
+        // Both legacy wrappers resolve to the same WapLauncherActivity. A successful
+        // start may close immediately and cannot prove the QR challenge reached a scanner.
+        // Keep the challenge in this app and use an explicit album + signed launcher action.
+        LoginSite.BAIDU -> return emptyList()
     }
     links.add(content)
     return links.distinct().filterNot(::isDownloadLanding)
@@ -97,9 +91,10 @@ internal fun LoginSite.installedClient(context: Context): String? {
 internal fun LoginSite.launchVerifiedClient(context: Context): Boolean {
     val pm = context.packageManager
     val pkg = installedClient(context) ?: return false
-    val intent = pm.getLaunchIntentForPackage(pkg)?.apply {
-        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    } ?: return false
+    val component = pm.getLaunchIntentForPackage(pkg)?.component?.takeIf { it.packageName == pkg } ?: return false
+    // Address the signed launch alias, with no challenge in the intent and no
+    // browser, clipboard, file URI, scanner shortcut or repository-supplied data.
+    val intent = Intent.makeMainActivity(component).setPackage(pkg).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
     return runCatching { context.startActivity(intent); true }.getOrDefault(false)
 }
 

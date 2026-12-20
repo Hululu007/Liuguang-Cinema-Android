@@ -37,7 +37,8 @@ internal object DetailIdentity {
     /** Preserve a real card from a known metadata shelf only when its own
      * component confirms that it has no detail. Never fabricate a playable line. */
     fun metadata(site: Site,id: String,card: Film?): Film? = card?.takeIf {
-        site.recommendationShelf && !site.fromPeer && site.requiresDirectory &&
+        (site.recommendationShelf || it.localShelfTitle && site.scriptSource?.uz == true) &&
+            !site.fromPeer && site.requiresDirectory &&
             it.site == site.hash && id.isNotBlank() && it.id == id && it.name.isNotBlank() &&
             it.vodTag.isBlank() && it.lines.isEmpty() && !id.trimStart().startsWith("{")
     }?.copy(publicOnly=true,webPage="",lyrics="",sidecar="")

@@ -8,10 +8,14 @@
         const code=Number(k.slice(1).replace(/^x/i,'0x'));
         return code>=0&&code<=0x10ffff?String.fromCodePoint(code):'';
     });
-    function tree(source) {
+    // An internal symbol lets the UZ view expose mixed DOM child nodes
+    // without replacing the element array with an accessor on every node.
+    const elementChildren = Symbol();
+    function tree(source,mode) {
         if (source && typeof source==='object' && source.children) return source;
         const html=String(source || '');
-        const root={tag:'',children:[],html,start:0,end:html.length,open:0,close:html.length,attrs:{}};
+        const key=mode===elementChildren ? elementChildren : 'children';
+        const root={tag:'',[key]:[],html,start:0,end:html.length,open:0,close:html.length,attrs:{}};
         const stack=[root];
         const tags=/<!--[\s\S]*?-->|<(\/?)([\w:-]+)\b((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
         let n=0;
@@ -32,8 +36,8 @@
                 attrs[a[1].toLowerCase()]=unescapeText(a[2]??a[3]??a[4]??'');
             const parent=stack[stack.length-1];
             const open=match.index+match[0].length;
-            const node={tag,attrs,children:[],html,start:match.index,open,close:open,end:open,parent};
-            parent.children.push(node);
+            const node={tag,attrs,[key]:[],html,start:match.index,open,close:open,end:open,parent};
+            parent[key].push(node);
             if(++n>18000 || stack.length>160) throw {kind:'rule'};
             if(!empty.has(tag) && !match[3].trim().endsWith('/')) stack.push(node);
         }
@@ -42,7 +46,10 @@
     }
     const outer=n=>n?n.html.slice(n.start,n.end):'';
     const inner=n=>n?n.html.slice(n.open,n.close):'';
-    const text=n=>unescapeText(inner(n).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi,'').replace(/<[^>]*>/g,'')).replace(/\s+/g,' ').trim();
+    // UZ may query attributes containing literal > signs. Its text view
+    // must skip the whole quoted attribute. Preserve old selector callers.
+    const text=(n,quoted)=>unescapeText(inner(n).replace(/<(script|style)\b[\s\S]*?<\/\1>/gi,'')
+        .replace(quoted === true ? /<(?:[^<>"']|"[^"]*"|'[^']*')*>/g : /<[^>]*>/g,'')).replace(/\s+/g,' ').trim();
     function matches(n,sel) {
         const tag=sel.match(/^[\w_-]+/);
         if(tag && n.tag!==tag[0].toLowerCase()) return false;
@@ -144,5 +151,9 @@
     }
     globalThis.lgSelectors={pdfh,pdfa,pd,urljoin:join,joinUrl:join,load,htmlQuery:load,
         tree,inner,outer,text,select};
+    // Not included in the legacy script's enumerable host bindings.
+    Object.defineProperties(globalThis.lgSelectors,{
+        decodeText:{value:unescapeText},elementChildren:{value:elementChildren}
+    });
 })();
 ''

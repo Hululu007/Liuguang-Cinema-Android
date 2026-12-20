@@ -116,14 +116,21 @@ public final class OkHttp {
         applyHeaders(builder, headers);
         return result(builder.build());
     }
-    public static void cancel(String tag) { cancel(client(), tag); }
+    public static void cancel(String tag) {
+        if (tag != null && !cn.liuguang.cinema.catalog.DirectoryTransport.cancelManaged(null, tag)) cancel(client(), tag);
+    }
     public static void cancel(OkHttpClient client, String tag) {
         if (tag == null) return;
+        if (cn.liuguang.cinema.catalog.DirectoryTransport.cancelManaged(client, tag)) return;
         for (Call call : client.dispatcher().queuedCalls()) if (tag.equals(call.request().tag())) call.cancel();
         for (Call call : client.dispatcher().runningCalls()) if (tag.equals(call.request().tag())) call.cancel();
     }
-    public static void cancelAll() { cancelAll(client()); }
-    public static void cancelAll(OkHttpClient client) { client.dispatcher().cancelAll(); }
+    public static void cancelAll() {
+        if (!cn.liuguang.cinema.catalog.DirectoryTransport.cancelManaged(null, null)) cancelAll(client());
+    }
+    public static void cancelAll(OkHttpClient client) {
+        if (!cn.liuguang.cinema.catalog.DirectoryTransport.cancelManaged(client, null)) client.dispatcher().cancelAll();
+    }
     public static OkResult get(String url, Map<String,String> params, Map<String,String> headers) throws IOException {
         String address = appendQuery(url, params);
         Request.Builder builder = new Request.Builder().url(address);

@@ -11,6 +11,7 @@ import cn.liuguang.cinema.data.Net
 import cn.liuguang.cinema.data.SniffRule
 import cn.liuguang.cinema.data.UserProblem
 import cn.liuguang.cinema.data.absolute
+import cn.liuguang.cinema.data.hasSiteMarker
 import cn.liuguang.cinema.data.web
 import java.net.URI
 import java.util.concurrent.atomic.AtomicBoolean
@@ -23,6 +24,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import org.json.JSONArray
 import kotlin.coroutines.resume
 import kotlin.coroutines.AbstractCoroutineContextElement
@@ -54,6 +57,9 @@ object WebSniffer {
     private val urlPattern = Regex("""https?://[^\s"'<>\\]+""")
 
     fun isMediaUrl(url: String): Boolean = candidate(url.trim(),emptyList(),publicOnly=false,element=false)
+
+    internal fun publicElement(url: String,rules: List<SniffRule>): Boolean =
+        candidate(url,rules,publicOnly=true,element=true)
 
     private fun hostMatches(host: String, pattern: String): Boolean {
         val target = host.lowercase().trimEnd('.')
@@ -123,7 +129,7 @@ object WebSniffer {
     // Return arrays directly. WebView already JSON-encodes the result. Avoid
     // hand unescaping a JSON string (which corrupts quotes and query separators).
     private const val FIND_MEDIA = """(function(){
-        var sources=[], resources=[], budget=196608;
+        var sources=[], resources=[], frames=[], budget=196608;
         function add(out, s) {
             if (typeof s==='string' && s.length && s.length<=16384 && budget>=s.length) {
                 budget-=s.length; out.push(s);
@@ -134,8 +140,55 @@ object WebSniffer {
             var e=nodes[i]; add(sources,e.currentSrc); add(sources,e.src);
             add(sources,e.getAttribute('data-src'));
         }
+        // Only inspect already loaded, visible same-origin players. Never
+        // navigate a frame, read a form, recurse or access a foreign window.
+        function visible(e) {
+            if(!e || !e.getClientRects().length) return false;
+            var rect=e.getBoundingClientRect();
+            var viewport=e.ownerDocument.defaultView;
+            if(rect.width<2 || rect.height<2 || rect.right<=0 || rect.bottom<=0 ||
+                (viewport.innerWidth>0 && rect.left>=viewport.innerWidth) ||
+                (viewport.innerHeight>0 && rect.top>=viewport.innerHeight)) return false;
+            for(var d=0;e && d<16;e=e.parentElement,d++) {
+                var css=e.ownerDocument.defaultView.getComputedStyle(e);
+                if(e.hidden || e.getAttribute('aria-hidden')==='true' || css.display==='none' ||
+                    css.visibility!=='visible' || Number(css.opacity)===0) return false;
+            }
+            return !e;
+        }
+        function own(raw,base) {
+            if(!raw || raw.length>16384) return '';
+            var url=new URL(raw,base);
+            if(!/^https?:$/.test(url.protocol) || url.origin!==location.origin || url.username || url.password ||
+                /(?:^|[./_-])(?:log[-_]?in|sign[-_]?in|auth|authorize|oauth2?|account|passport|password|captcha|verify|verification|challenge|qrcode|checkout|payment)(?:[./_-]|$)/i.test(decodeURIComponent(url.pathname)) ||
+                /(?:[?&])(?:access_token|token|auth|ticket|session|password|cookie|lg_site|client_id|redirect_uri)=/i.test(decodeURIComponent(url.search))) return '';
+            return url.href;
+        }
+        var children=document.querySelectorAll('iframe'),left=96-nodes.length;
+        try { if(!own(location.href,document.baseURI)) left=0; } catch(_) { left=0; }
+        for(var k=0;k<Math.min(children.length,4) && left>0 && budget>0;k++) try {
+            var f=children[k];
+            if(f.hasAttribute('sandbox') || f.hasAttribute('srcdoc') || !visible(f)) continue;
+            var declared=own(f.getAttribute('src'),document.baseURI);
+            if(!declared) continue;
+            var child=f.contentDocument;
+            if(!child) continue;
+            var address=own(child.location.href,document.baseURI);
+            if(!address || child.querySelector('form,input[type=password],input[autocomplete=one-time-code]')) continue;
+            var media=child.querySelectorAll('video,audio,source'), found=[];
+            for(var j=0;j<media.length && left>0 && budget>0;j++,left--) {
+                var m=media[j];
+                if(!visible(m.tagName==='SOURCE'?m.parentElement:m)) continue;
+                var values=[m.currentSrc,m.src,m.getAttribute('data-src')];
+                for(var v=0;v<values.length;v++) try { add(found,own(values[v],child.baseURI)); } catch(_) {}
+            }
+            if(found.length && declared.length+address.length<=budget) {
+                frames.push([declared,address,found]);
+                budget-=declared.length+address.length;
+            }
+        } catch(_) {}
         try { performance.getEntriesByType('resource').slice(-150).forEach(function(e){add(resources,e.name)}) } catch (_) {}
-        return [sources,resources,nodes.length,document.getElementsByTagName('iframe').length];
+        return [sources,resources,nodes.length,children.length,frames];
     })()"""
     private const val PAGE_TEXT = """document.documentElement?document.documentElement.innerHTML.slice(0,524288):''"""
 
@@ -154,11 +207,46 @@ object WebSniffer {
 
     private fun domMedia(groups: JSONArray,base: String,rules: List<SniffRule>,publicOnly: Boolean): String? {
         for (group in 0..1) {
+            if (group == 1) groups.optJSONArray(4)?.let { frames ->
+                frameMedia(frames,base,rules,publicOnly)?.let { return it }
+            }
             val values = groups.optJSONArray(group) ?: continue
             for (i in 0 until minOf(values.length(),if (group==0) 288 else 150)) {
                 val value = values.opt(i) as? String ?: continue
                 val target = resolve(base,value)
                 if (candidate(target,rules,publicOnly,group==0)) return target
+            }
+        }
+        return null
+    }
+
+    private val sensitiveFramePath = Regex(
+        """(?i)(?:^|[./_-])(?:log[-_]?in|sign[-_]?in|auth|authorize|oauth2?|account|passport|password|captcha|verify|verification|challenge|qrcode|checkout|payment)(?:[./_-]|$)""")
+    private val sensitiveFrameParams = setOf("access_token","token","auth","ticket","session","password","cookie",
+        "lg_site","client_id","redirect_uri")
+
+    internal fun permittedFrame(origin: HttpUrl,url: String,rules: List<SniffRule>,publicOnly: Boolean): Boolean {
+        if (url.length !in 8..16384 || !url.web() || url.hasSiteMarker() ||
+            publicOnly && !Net.isPublicEndpoint(url) || excluded(url,rules)) return false
+        val address = url.toHttpUrlOrNull() ?: return false
+        return origin.scheme == address.scheme && origin.host == address.host && origin.port == address.port &&
+            address.pathSegments.none(sensitiveFramePath::containsMatchIn) &&
+            address.queryParameterNames.none { it.lowercase() in sensitiveFrameParams }
+    }
+
+    private fun frameMedia(frames: JSONArray,base: String,rules: List<SniffRule>,publicOnly: Boolean): String? {
+        val origin = base.toHttpUrlOrNull() ?: return null
+        fun permitted(url: String) = permittedFrame(origin,url,rules,publicOnly)
+        if (!permitted(base)) return null
+        var budget = 288
+        for (index in 0 until minOf(frames.length(),4)) {
+            val frame = frames.optJSONArray(index) ?: continue
+            if (frame.length() != 3 || !permitted(frame.optString(0)) || !permitted(frame.optString(1))) continue
+            val sources = frame.optJSONArray(2) ?: continue
+            for (i in 0 until minOf(sources.length(),budget)) {
+                budget--
+                val url = sources.opt(i) as? String ?: continue
+                if (permitted(url) && candidate(url,rules,publicOnly,true)) return url
             }
         }
         return null

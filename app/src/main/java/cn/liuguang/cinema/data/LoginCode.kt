@@ -108,7 +108,9 @@ internal sealed interface LoginStep {
     data object Waiting : LoginStep
     data object Scanned : LoginStep
     class Drive(val account: Account) : LoginStep
-    class Bili(val profile: BiliClient.Profile, val session: String) : LoginStep
+    class Bili(val profile: BiliClient.Profile, val session: String, internal val syncProof: String = "",
+               internal val visitor: BiliDirectory.Credentials? = null) : LoginStep
+    class BiliChallenge(val candidate: PendingBiliLogin) : LoginStep
 }
 internal class LoginExpired : UserProblem("二维码已失效，请刷新")
 internal fun codeExpired(): Nothing = throw LoginExpired()

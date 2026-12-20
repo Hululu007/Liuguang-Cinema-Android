@@ -27,7 +27,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import cn.liuguang.cinema.*
-import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.LocalFiles
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.FocusPayload
@@ -179,20 +178,24 @@ fun SystemAdapt(model: CinemaModel) {
                         style = typography.bodySmall, color = palette.onSurfaceVariant)
                     var scene by remember { mutableIntStateOf(0) }
                     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp),verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                        listOf("下载", "联动", "授权").forEachIndexed { index, label ->
+                        listOf("下载", "联动", "扫码", "授权", "过期").forEachIndexed { index, label ->
                             Tag(label,scene == index) { scene = index }
                         }
                     }
                     val sample = when (scene) {
                         0 -> FocusIslandNotifier.downloadPayload("示例影片", 42, 100)
                         1 -> FocusIslandNotifier.linkPayload(true, "已连接 示例电脑 · 局域网")
-                        else -> FocusIslandNotifier.authCompletePayload("示例客户端")
+                        2 -> FocusIslandNotifier.authPendingPayload("示例客户端")
+                        3 -> FocusIslandNotifier.authCompletePayload("示例客户端")
+                        else -> FocusIslandNotifier.authFailurePayload("示例客户端",expired=true)
                     }
                     IslandStyleSample(sample)
                     Text(when (scene) {
                         0 -> "真实进度与暂停、继续来自下载任务。"
                         1 -> "显示真实连接状态，不编造百分比。"
-                        else -> "授权完成只提供返回入口，不展示账号与凭据。"
+                        2 -> "扫码后会更新为等待确认或核验中。二维码、账号和凭据不会出现在通知中。"
+                        3 -> "授权完成后可点按返回影院。"
+                        else -> "若二维码过期，返回后请先刷新二维码。"
                     }, style = typography.bodySmall, color = palette.onSurfaceVariant)
                     Text("视频、音频和投屏使用系统原生媒体通知与超级岛，不接入自定义播放岛。",
                         style = typography.bodySmall,color = palette.onSurfaceVariant)
@@ -221,6 +224,13 @@ fun SystemAdapt(model: CinemaModel) {
                         guide.explain(PermissionUse.Focus, settings = true) {
                             NotificationChannels.ensure(context)
                             if (!SystemIntegration.openNotificationSettings(context, NotificationChannels.LIVE_ISLAND))
+                                SystemIntegration.openNotificationSettings(context)
+                        }
+                    }
+                    AdaptNotificationAction("扫码与授权进度") {
+                        guide.explain(PermissionUse.Focus, settings = true) {
+                            NotificationChannels.ensure(context)
+                            if (!SystemIntegration.openNotificationSettings(context, NotificationChannels.AUTH_PENDING))
                                 SystemIntegration.openNotificationSettings(context)
                         }
                     }
@@ -360,7 +370,9 @@ private fun IslandStyleSample(payload: FocusPayload) {
         .padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.Top,
             horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-            Icon(painterResource(R.drawable.notification), null, Modifier.size(32.dp), tint = palette.onSurface)
+            Icon(painterResource(FocusIslandNotifier.icon(payload)), null, Modifier.size(40.dp)
+                .clip(androidx.compose.foundation.shape.CircleShape).background(accent.copy(alpha=.14f))
+                .padding(8.dp), tint = accent)
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 Text(payload.title, style = typography.titleMedium, fontWeight = FontWeight.SemiBold, color = palette.onSurface)
                 Text(payload.content, style = typography.bodySmall, color = palette.onSurfaceVariant)

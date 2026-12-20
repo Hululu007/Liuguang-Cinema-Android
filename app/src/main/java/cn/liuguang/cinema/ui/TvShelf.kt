@@ -25,11 +25,11 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
-import kotlinx.coroutines.delay
 import android.view.KeyEvent as NativeKey
 import kotlin.math.roundToInt
 
-/** A TV shelf owns one moving border, even while the list is scrolling underneath it. */
+/** A TV shelf owns one moving border. TelevisionHome owns forward paging:
+ * restoring this border near the end must never request another page. */
 @Composable internal fun TvShelf(model: CinemaModel, films: List<Film>, selected: Int, row: LazyListState,
                                 request: FocusRequester, modifier: Modifier, choose:(Int)->Unit, open:(Film,Boolean)->Unit) {
     val layout = LocalLayout.current
@@ -54,7 +54,7 @@ import kotlin.math.roundToInt
             label = "遥控器选框"
         )
         TvCellRow(glow) {
-            LazyRow(state = row, modifier = Modifier.padding(horizontal = edge - glow).fillMaxSize(),
+            LazyRow(state = row, modifier = Modifier.padding(horizontal = edge - glow).fillMaxSize().testTag("tv-shelf-row"),
                 contentPadding = PaddingValues(horizontal = glow, vertical = glow),
                 horizontalArrangement = Arrangement.spacedBy(gap)) {
                 itemsIndexed(films, key = { _, movie -> movie.identity }) { index, movie ->
@@ -117,13 +117,6 @@ import kotlin.math.roundToInt
                 .border(6.dp, day.lightTrack.copy(.42f), frameRadius)
                 .border(3.5.dp, ink.copy(.72f), controlRadius)
                 .border(2.5.dp, pearl, controlRadius))
-        }
-        LaunchedEffect(selected,reading,films.size,model.page.more,model.page.loading) {
-            if(reading && selected >= films.size-3 && model.page.more && !model.page.loading &&
-                model.page.problem.isEmpty() && films === model.page.current.films) {
-                delay(185)
-                model.load(more=true)
-            }
         }
     }
 }

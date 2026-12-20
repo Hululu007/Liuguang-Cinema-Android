@@ -9,7 +9,7 @@ import kotlinx.coroutines.ensureActive
 
 /** One digest covers the entry file and every executable rule it may evaluate. No downloader is
  * available to the module loader. Referenced packages have to be supported by the fixed bridge. */
-internal data class ScriptBundle(val entry:String,val rules:String?) {
+internal data class ScriptBundle(val entry:String,val rules:String?,val uzHome:String = "",val uzBinding:String = "") {
     companion object {
         const val LIMIT = 1024*1024
         private const val MAGIC = 0x4c475331
@@ -20,7 +20,8 @@ internal data class ScriptBundle(val entry:String,val rules:String?) {
                 val spec = DirectoryPackage.parse(value)
                 val bytes = if (i==0 && local!=null) local else Net.repositoryFile(site,spec.address,LIMIT).bytes
                 currentCoroutineContext().ensureActive()
-                checked(spec,bytes)
+                val text = checked(spec,bytes)
+                source.uzVideo?.let { UzVideoSource.prepare(it,text) }
                 bytes
             }
             if (files.size==1) return files.single()
@@ -45,6 +46,10 @@ internal data class ScriptBundle(val entry:String,val rules:String?) {
 
         fun restore(source:ScriptSource, data:ByteArray):ScriptBundle {
             val entry=DirectoryPackage.parse(source.entry)
+            source.uzVideo?.let { descriptor ->
+                val (code,home,binding) = UzVideoSource.prepare(descriptor,checked(entry,data))
+                return ScriptBundle(code,null,home,binding)
+            }
             if (source.rules==null) return ScriptBundle(checked(entry,data),null)
             val buffer=ByteBuffer.wrap(data)
             fun invalid():Nothing = throw UserProblem("脚本文件不完整，请重新核对")

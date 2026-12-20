@@ -55,13 +55,23 @@ import org.json.JSONArray
     }
 }
 
-@Composable internal fun MoreHits(model: CinemaModel) {
-    Box(Modifier.fillMaxWidth(), contentAlignment = Alignment.Center) {
-        TextButton({
-            val current = model.search
-            if (!current.loading && current.next.isNotEmpty() && current.keyword == model.query.trim())
-                model.searchFor(current.keyword,append = true)
-        }) { Text(if (model.search.next.values.any { it == 1 }) "继续搜索其他站点" else "加载更多结果") }
+@Composable internal fun BoxScope.SearchNavigation(model: CinemaModel, feed: FeedScroll, state: SearchState,
+                                                  input: Boolean, overlay: Boolean) {
+    FeedNavigation(feed, next = state.next.takeIf { !input && it.isNotEmpty() },
+        loading = state.loading, enabled = !overlay && model.screen == Screen.Search && !model.picker) {
+        if (model.screen == Screen.Search && model.search === state && !model.picker && !input)
+            model.searchFor(state.keyword,append = true)
+    }
+}
+
+/** A command or folder in a search response belongs to its own site, even
+ * when it happens to share a title and a raw id with a video. */
+@Composable internal fun SearchTool(model: CinemaModel, film: Film, target: CatalogTarget,
+                                   origin: String, modifier: Modifier = Modifier) {
+    Column(Modifier.fillMaxWidth().testTag("search-tool"),verticalArrangement=Arrangement.spacedBy(5.dp)) {
+        Text(listOf(target.label,origin).filter(String::isNotBlank).joinToString(" · "),
+            style=typography.labelLarge,color=palette.onSurfaceVariant,maxLines=2,overflow=TextOverflow.Ellipsis)
+        CatalogPoster(model,film,modifier,CatalogLayout.List)
     }
 }
 
@@ -69,9 +79,17 @@ import org.json.JSONArray
     val film = group.film
     var picking by remember(film.identity) { mutableStateOf(false) }
     val many = group.choices.size > 1
-    val origin = model.catalog.find(film.site)?.name.orEmpty()
+    val site = model.catalog.find(film.site)
+    val target = film.target(site)
+    val origin = site?.name.orEmpty()
+    if (!many && target.tool) {
+        SearchTool(model,film,target,origin)
+        return
+    }
     FilmSummary(model,film,Modifier.focusRing(radius,Optic.Card).clip(radius)
-        .filmAction { model.open(film) },site = origin) {
+        .filmAction(if (target.tool) "选择来源" else "打开详情") {
+            if (target.tool) picking=true else model.open(film)
+        },site = origin) {
         if (many) {
             Row(Modifier.focusRing(glassPill).clip(glassPill).heightIn(min = 48.dp)
                 .clickable(role = Role.Button,onClickLabel = "查看其他片源") { picking = true }, verticalAlignment = Alignment.CenterVertically) {
@@ -81,7 +99,9 @@ import org.json.JSONArray
                     Icon(Icons.Outlined.ExpandMore,null,Modifier.size(18.dp))
                 }
             }
-        } else Tool(Icons.Outlined.PlayCircleOutline,"播放" + film.name) { model.open(film,playNow = true) }
+        } else if (target==CatalogTarget.Video) Tool(Icons.Outlined.PlayCircleOutline,"播放" + film.name) {
+            model.open(film,playNow = true)
+        }
     }
     if (picking) SearchChoices(model,group) { picking=false }
 }
@@ -109,7 +129,7 @@ import org.json.JSONArray
     val recent = remember(revision) { if (store.flag("private")) emptyList() else store.array("searches").strings() }
     val repositories by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
-    val scopes = remember(repositories,generation) { model.catalog.sites().filter { it.offersSearch && (model.catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it)) }.distinctBy { it.hash } }
+    val scopes = remember(repositories,generation) { model.catalog.sites().filter { it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it)) }.distinctBy { it.hash } }
     var edited by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     val custom = model.searchScope == CUSTOM_SCOPE
@@ -122,7 +142,7 @@ import org.json.JSONArray
         if (value.isBlank()) return
         edited=false
         finishTyping()
-        model.searchFor(value,scope)
+        model.searchFor(value,scope,submitted=true)
     }
     fun selectScope(target: String) {
         if (target == model.searchScope) return
@@ -166,7 +186,7 @@ import org.json.JSONArray
     val scopeFocus = remember { FocusRequester() }
     val scopeIndex = scopes.indexOfFirst { it.hash==model.searchScope }+1
     val scopeList = rememberLazyListState(scopeIndex)
-    NextPage(grid,!input && !state.loading && state.next.isNotEmpty(),fillFirstScreen = false) { model.searchFor(state.keyword,append = true) }
+    val feed = rememberFeed(grid)
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)) {
         Row(Modifier.fillMaxWidth().padding(start = if (layout.rail) 12.dp else 2.dp,
@@ -208,60 +228,63 @@ import org.json.JSONArray
         }
         Row(Modifier.fillMaxSize().then(if(split) Modifier.padding(start=margin,top=9.dp) else Modifier)) {
             if (split) SearchScopeRail(scopes,scopeIndex,side,scopeList,scopeFocus,{},::selectScope)
-            LazyVerticalGrid(GridCells.Fixed(columns),Modifier.weight(1f).fillMaxHeight().testTag("search-list"),
-                state=grid,contentPadding = PaddingValues(horizontal=margin,vertical=if(split) 8.dp else margin),
-                horizontalArrangement = Arrangement.spacedBy(11.dp),verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                if (input) {
-                    if (term.isEmpty() && recent.isNotEmpty()) full("recent") { SearchHistory(model,recent,recentFocus) { submit(it) } }
-                    if (scopes.isEmpty()) full("scope") {
-                        Hint(if (repositories.isEmpty()) "导入片源后即可搜索。" else "还没有已授权的可搜索站点。","管理片源") { model.go(Screen.Sources) }
-                    }
-                    // Keep the first key stable while a public list arrives. Otherwise
-                    // the grid anchors the catalog and puts the new row above the fold.
-                    if (popular || suggest) full("discover") {
-                        if (discovery != null && discovery.titles.isNotEmpty())
-                            DiscoveryShelf(discovery.titles,term.isEmpty()) { submit(it) }
-                        else discovery?.retry?.let { retry ->
-                            Hint("暂时没有读到豆瓣热门片单，仍可搜索已选站点。","重试",retry)
+            Box(Modifier.weight(1f).fillMaxHeight()) {
+                LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("search-list").then(feed.input),
+                    state=grid,contentPadding = PaddingValues(start=margin,end=margin,top=if(split) 8.dp else margin,
+                        bottom=feed.bottomInset(if(split) 8.dp else margin)),
+                    horizontalArrangement = Arrangement.spacedBy(11.dp),verticalArrangement = Arrangement.spacedBy(14.dp)) {
+                    if (input) {
+                        if (term.isEmpty() && recent.isNotEmpty()) full("recent") { SearchHistory(model,recent,recentFocus) { submit(it) } }
+                        if (scopes.isEmpty()) full("scope") {
+                            Hint(if (repositories.isEmpty()) "导入片源后即可搜索。" else "还没有已授权的可搜索站点。","管理片源") { model.go(Screen.Sources) }
                         }
-                    }
-                    if (suggestions.isNotEmpty()) {
-                        full("suggestions") {
-                            Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
-                                Text(if (term.isBlank()) "当前片单" else "片单内匹配",Modifier.weight(1f),style = typography.titleMedium,fontWeight = FontWeight.Bold)
-                                Text(model.selected?.name.orEmpty(),Modifier.widthIn(max = 150.dp),color = palette.onSurfaceVariant,
-                                    style = typography.bodySmall,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                        // Keep the first key stable while a public list arrives. Otherwise
+                        // the grid anchors the catalog and puts the new row above the fold.
+                        if (popular || suggest) full("discover") {
+                            if (discovery != null && discovery.titles.isNotEmpty())
+                                DiscoveryShelf(discovery.titles,term.isEmpty()) { submit(it) }
+                            else discovery?.retry?.let { retry ->
+                                Hint("暂时没有读到豆瓣热门片单，仍可搜索已选站点。","重试",retry)
                             }
                         }
-                        items(suggestions,key = { it.identity }) {
-                            CatalogPoster(model,it,Modifier,CatalogLayout.Poster)
-                        }
-                    } else if (term.isNotBlank() && scopes.isNotEmpty()) full("submit") {
-                        Entry("搜索「$term」",if (custom) "已选 ${model.searchSubset.size} 站" else model.catalog.find(model.searchScope)?.name ?: "全部站点",Icons.Outlined.Search) { submit() }
-                    }
-                } else {
-                    full("state") {
-                        SearchSummary(model,state,items.size,filter) { filter=it }
-                    }
-                    if (filter.applied && state.results.isNotEmpty() && items.isEmpty() && !state.loading) full("filter") {
-                        Hint("当前筛选没有匹配的作品","重置筛选") { filter=SearchFilter() }
-                    }
-                    if (state.problem.isNotBlank()) full("error") {
-                        val context = androidx.compose.ui.platform.LocalContext.current
-                        when {
-                            state.problem == BiliDirectory.verification -> Hint(state.problem,"到 B 站验证") {
-                                model.startBiliVerification(state.keyword) { model.searchFor(state.keyword, model.searchScope) }
+                        if (suggestions.isNotEmpty()) {
+                            full("suggestions") {
+                                Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
+                                    Text(if (term.isBlank()) "当前片单" else "片单内匹配",Modifier.weight(1f),style = typography.titleMedium,fontWeight = FontWeight.Bold)
+                                    Text(model.selected?.name.orEmpty(),Modifier.widthIn(max = 150.dp),color = palette.onSurfaceVariant,
+                                        style = typography.bodySmall,maxLines = 1,overflow = TextOverflow.Ellipsis)
+                                }
                             }
-                            state.next.values.any { it == 1 } -> Text(state.problem,style=typography.bodyMedium)
-                            else -> Hint(state.problem,"重试") { submit() }
+                            items(suggestions,key = { it.identity }) {
+                                CatalogPoster(model,it,Modifier,CatalogLayout.Poster)
+                            }
+                        } else if (term.isNotBlank() && scopes.isNotEmpty()) full("submit") {
+                            Entry("搜索「$term」",if (custom) "已选 ${model.searchSubset.size} 站" else model.catalog.find(model.searchScope)?.name ?: "全部站点",Icons.Outlined.Search) { submit() }
                         }
+                    } else {
+                        full("state") {
+                            SearchSummary(model,state,items.size,filter) { filter=it }
+                        }
+                        if (filter.applied && state.results.isNotEmpty() && items.isEmpty() && !state.loading) full("filter") {
+                            Hint("当前筛选没有匹配的作品","重置筛选") { filter=SearchFilter() }
+                        }
+                        if (state.problem.isNotBlank()) full("error") {
+                            when {
+                                state.problem == BiliDirectory.verification -> Hint(state.problem,"到 B 站验证") {
+                                    model.verifySearchSite(state)
+                                }
+                                state.next.values.any { it == 1 } -> Text("本批没有匹配的影片，上滑继续搜索其他站点",style=typography.bodyMedium)
+                                else -> Hint(state.problem,"重试") { submit() }
+                            }
+                        }
+                        // Only a playable group can use the direct-play cards.
+                        val single = !state.loading && items.size==1 && space>=210.dp && layout.height>=380.dp &&
+                            items.first().choices.all { it.target(model.catalog.find(it.site))==CatalogTarget.Video }
+                        if (single) full(items.first().film.identity) { SingleSearchHit(model,items.first()) }
+                        else items(items,key = { it.film.identity }) { SearchHit(model,it) }
                     }
-                    val single = !state.loading && items.size==1 &&
-                        space>=210.dp && layout.height>=380.dp
-                    if (single) full(items.first().film.identity) { SingleSearchHit(model,items.first()) }
-                    else items(items,key = { it.film.identity }) { SearchHit(model,it) }
-                    if (!state.loading && state.next.isNotEmpty()) full("more") { MoreHits(model) }
                 }
+                SearchNavigation(model,feed,state,input,picking)
             }
         }
     }

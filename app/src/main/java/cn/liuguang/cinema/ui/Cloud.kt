@@ -1,10 +1,5 @@
 package cn.liuguang.cinema.ui
 
-import android.annotation.SuppressLint
-import android.webkit.CookieManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebView
-import android.webkit.WebViewClient
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.EnterTransition
@@ -37,7 +32,6 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.PlaybackService
@@ -167,12 +161,13 @@ private fun CloudFileCard(
     val choices = Provider.entries.filter { it.server == server }
     val scope = rememberCoroutineScope()
     val revision by model.store.revision.collectAsState()
-    var accounts by remember { mutableStateOf(Account.read(model.store).filter { it.type.server == server }) }
     val tool = model.toolProvider?.takeIf { it.server == server }
+    var accounts by remember(screen,tool) { mutableStateOf(Account.read(model.store).filter { it.type.server == server }) }
+    val shortcut = tool?.let { CloudCredentials.preferred(model.store,it,accounts) }
     var selected by rememberSaveable {
-        mutableStateOf(accounts.firstOrNull { tool == null || it.type == tool }?.id.orEmpty())
+        mutableStateOf((if (tool == null) accounts.firstOrNull() else shortcut)?.id.orEmpty())
     }
-    val account = accounts.find { it.id == selected && (tool == null || it.type == tool) }
+    val account = if (tool == null) accounts.find { it.id == selected } else shortcut
     var adding by remember { mutableStateOf<Provider?>(null) }
     val anchor = remember(screen) { MenuNavigation { screen } }
     var origin by remember { mutableStateOf<MenuOrigin?>(null) }
@@ -208,26 +203,7 @@ private fun CloudFileCard(
         result = Folder(emptyList())
         refresh++
     }
-    fun update(items: List<Account>) {
-        var current = emptyList<Account>()
-        synchronized(model.store) {
-            val saved = Account.read(model.store)
-            var merged = saved
-            for (item in items) merged = Account.upsert(merged, item)
-            current = merged.filter { row ->
-                row.type.server == server && items.any { item -> item.id == row.id || item.sameIdentityAs(row) }
-            }
-            val others = merged.filter { it.type.server != server }
-            accounts = current
-            Account.save(model.store, others + current)
-        }
-        model.catalog.accountChanged()
-        val first = items.firstOrNull()
-        selected = first?.let { item ->
-            current.firstOrNull { it.id == item.id || it.sameIdentityAs(item) }?.id
-        } ?: current.firstOrNull()?.id.orEmpty()
-        navigate(emptyList(),emptyList())
-    }
+    // Reload from the vault after sign-out, including changes made while the dialog was open.
     fun reloadAccounts() {
         val saved = Account.read(model.store).filter { it.type.server == server }
         accounts = saved
@@ -239,7 +215,7 @@ private fun CloudFileCard(
         model.toolProvider = null
         // A repository shortcut must not silently load a different account on
         // the way to an unconfigured service or reuse another provider's path.
-        val known = accounts.firstOrNull { it.type == tool }
+        val known = shortcut
         selected = known?.id.orEmpty()
         navigate(emptyList(),emptyList())
         if (known == null) {
@@ -314,16 +290,25 @@ private fun CloudFileCard(
         }
     }
     BackHandler(model.screen == screen && (web != null || term.isNotBlank() || searchOpen || pathIds.isNotEmpty())) { up() }
+    val cursors = remember(account,pathIds,term) { FeedCursor() }
     LaunchedEffect(account, refresh, marker) {
         error = ""
         if (account == null) { busy = false; return@LaunchedEffect }
+        val requested = marker
+        val generation = refresh
+        fun current() = account.id == selected && generation == refresh && requested == marker
         busy = true
         try {
-            val folder = Servers.folder(account,pathIds.lastOrNull().orEmpty(),term,marker,model.store)
+            val folder = Servers.folder(account,pathIds.lastOrNull().orEmpty(),term,requested,model.store)
             ensureActive()
-            result = if (marker.isEmpty()) folder else folder.copy(items = (result.items + folder.items).distinctBy { it.id })
-        } catch (ex: Exception) { if (ex is CancellationException) throw ex else error = ex.forUser() }
-        finally { busy = false }
+            if (!current()) return@LaunchedEffect
+            val merged = if (requested.isEmpty()) folder.items else (result.items + folder.items).distinctBy { it.id }
+            result = folder.copy(items = merged,next = cursors.advance(requested,folder.next))
+        } catch (ex: Exception) {
+            if (ex is CancellationException) throw ex
+            if (current()) error = ex.forUser()
+        }
+        finally { if (isActive) busy = false }
     }
     val auth = adding?.takeUnless { it.server }
     val loginPage = auth ?: web?.type
@@ -571,15 +556,18 @@ private fun CloudFileCard(
 
                 // Main Content List with Pull-To-Refresh
                 val position = key(account.id, pathIds, term, filterKind, sortKind) { rememberLazyListState() }
+                val feed = rememberFeed(position)
+                val cursor = result.next.takeIf { it.isNotBlank() && it != marker && error.isBlank() }
                 PullToRefreshBox(
-                    isRefreshing = busy && result.items.isNotEmpty(),
+                    isRefreshing = busy && marker.isEmpty() && result.items.isNotEmpty(),
                     onRefresh = { marker = ""; refresh++ },
                     modifier = Modifier.weight(1f).fillMaxWidth()
                 ) {
                     LazyColumn(
-                        Modifier.fillMaxSize(),
+                        Modifier.fillMaxSize().then(feed.input),
                         state = position,
-                        contentPadding = PaddingValues(start = layout.edge, end = layout.edge, top = 6.dp, bottom = 28.dp),
+                        contentPadding = PaddingValues(start = layout.edge, end = layout.edge, top = 6.dp,
+                            bottom = feed.bottomInset(28.dp)),
                         verticalArrangement = Arrangement.spacedBy(9.dp)
                     ) {
                         if (busy && result.items.isEmpty()) {
@@ -591,7 +579,7 @@ private fun CloudFileCard(
                                 }
                             }
                         }
-                        if (error.isNotBlank()) {
+                        if (error.isNotBlank() && marker.isEmpty()) {
                             item("error") { Hint(error, "重试") { refresh++ } }
                         }
                         if (displayed.isEmpty() && !busy && error.isEmpty()) {
@@ -600,12 +588,12 @@ private fun CloudFileCard(
                                     Column(Modifier.fillMaxWidth().padding(20.dp), horizontalAlignment = Alignment.CenterHorizontally,
                                         verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                         Icon(Icons.Outlined.FolderOpen, null, Modifier.size(34.dp), tint = palette.onSurfaceVariant.copy(.65f))
-                                        Text(
-                                            if (filterKind != 0 && result.items.isNotEmpty()) "当前筛选条件下没有匹配文件"
-                                            else if (term.isNotBlank()) "没有找到与「$term」相关的文件"
-                                            else "当前目录为空",
-                                            style = typography.titleSmall, color = palette.onSurface
-                                        )
+                                        if (cursor != null) FeedContinuation("本页没有匹配文件",feed)
+                                        else Text(when {
+                                            filterKind != 0 && result.items.isNotEmpty() -> "当前筛选条件下没有匹配文件"
+                                            term.isNotBlank() -> "没有找到与「$term」相关的文件"
+                                            else -> "当前目录为空"
+                                        },style = typography.titleSmall, color = palette.onSurface)
                                         if (filterKind != 0 && result.items.isNotEmpty()) {
                                             TextButton({ filterKind = 0 }) { Text("显示全部文件") }
                                         } else if (term.isNotBlank()) {
@@ -643,12 +631,14 @@ private fun CloudFileCard(
                                 }
                             }
                         }
-                        if (result.next.isNotBlank()) {
-                            item("more") {
-                                Action(if (busy) "正在加载…" else "加载下一页", Icons.Outlined.ExpandMore,
-                                    enabled = !busy, modifier = Modifier.fillMaxWidth()) { marker = result.next }
-                            }
-                        }
+                        if (marker.isNotEmpty() && error.isNotBlank()) item("append-error") { Hint(error,"重试") { refresh++ } }
+                        if (busy && marker.isNotEmpty()) item("more") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    }
+                    FeedNavigation(feed,cursor,busy,model.screen == screen && loginPage == null && !choose &&
+                        removing == null && !manual && !accel && adding == null && model.viewingShare == null,
+                        tvBack = !searchOpen) {
+                        if (!busy && cursor != null && result.next == cursor && model.screen == screen && account.id == selected)
+                            marker = cursor
                     }
                 }
             }
@@ -772,60 +762,40 @@ private fun CloudFileCard(
     }
     removing?.let { a ->
         Confirm("从本机移除账号？","将停止来自 ${a.name} 的媒体播放并删除已保存的会话。历史和收藏单独管理。","移除",{ removing = null }) {
-            if (PlaybackService.instance.value?.current?.film?.site == a.source) PlaybackService.instance.value?.end()
-            update(accounts.filterNot { it.id == a.id })
+            if (LocalAuthorization.removeAccount(model.store,a)) {
+                if (PlaybackService.instance.value?.current?.film?.site == a.source) PlaybackService.instance.value?.end()
+                model.catalog.accountChanged()
+            } else model.alert("账号已变化，请重新选择")
+            reloadAccounts()
             removing = null
         }
     }
 }
 
 /** The WebView is only a first-party sign-in surface. No JS bridge, file access or third-party navigation. */
-@SuppressLint("SetJavaScriptEnabled")
-@Composable private fun CloudLogin(account: Account, error: String, busy: Boolean, close: () -> Unit, connect: (Account) -> Unit) {
+@Composable internal fun CloudLogin(account: Account, error: String, busy: Boolean, close: () -> Unit, connect: (Account) -> Unit) {
     val provider = account.type
-    var origin by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
-    val manager = remember { CookieManager.getInstance() }
-    var ready by remember { mutableStateOf(false) }
-    DisposableEffect(Unit) {
-        manager.removeAllCookies { ready = true }
-        onDispose { manager.removeAllCookies(null); manager.flush(); android.webkit.WebStorage.getInstance().deleteAllData() }
-    }
+    val browser = remember(provider) { VerificationBrowser(provider.web,provider::loginHost,desktopMode=true) }
     Column(Modifier.fillMaxSize()) {
         BackHandler { close() }
-        Head("网页登录", close)
-        Text(origin.ifBlank { "正在打开官网" },Modifier.padding(horizontal = 16.dp), style = typography.bodySmall)
-        if (ready) AndroidView(factory = { ctx ->
-            WebView(ctx).apply {
-                settings.userAgentString = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                settings.useWideViewPort = true
-                settings.loadWithOverviewMode = true
-                settings.builtInZoomControls = true
-                settings.displayZoomControls = false
-                settings.javaScriptEnabled = true
-                settings.domStorageEnabled = true
-                settings.allowFileAccess = false
-                settings.allowContentAccess = false
-                settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                manager.setAcceptThirdPartyCookies(this,false)
-                webViewClient = object : WebViewClient() {
-                    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                        return !provider.loginHost(request.url)
-                    }
-                    override fun onPageFinished(view: WebView,url: String) { origin = url.label() }
-                }
-                loadUrl(provider.web)
+        Head("网页登录", close) {
+            TextButton({ browser.refresh(true) },enabled=!busy) {
+                Text(if (browser.desktop) "手机版" else "电脑版")
             }
-        }, modifier = Modifier.weight(1f).fillMaxWidth(), onRelease = { it.stopLoading(); it.clearCache(true); it.destroy() })
+            Tool(Icons.Outlined.Refresh,"刷新页面") { if (!busy) browser.refresh() }
+        }
+        Text(browser.origin.ifBlank { "正在打开官网" },Modifier.padding(horizontal = 16.dp), style = typography.bodySmall)
+        browser.Content(Modifier.weight(1f).fillMaxWidth())
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         if (error.isNotBlank() || status.isNotBlank()) Text(error.ifBlank { status },color = palette.error)
-        Action("连接此账号",Icons.Outlined.CheckCircle,true,!busy && ready,Modifier.fillMaxWidth().padding(14.dp)) {
+        Action("连接此账号",Icons.Outlined.CheckCircle,true,!busy && browser.ready,Modifier.fillMaxWidth().padding(14.dp)) {
             val target = when (provider) {
                 Provider.QUARK -> "https://drive-pc.quark.cn/1/clouddrive/file/sort"
                 Provider.UC -> "https://pc-api.uc.cn/1/clouddrive/file/sort"
                 else -> provider.web
             }
-            val session = manager.getCookie(target).orEmpty()
+            val session = browser.cookies(target)
             if (session.isBlank()) status = "请先在官网完成登录"
             else { status = ""; connect(account.copy(secret = session)) }
         }

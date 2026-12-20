@@ -8,10 +8,10 @@ import kotlinx.coroutines.*
  * between a paired caller and the local UI.
  */
 internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_000_000L }) {
-    data class Key(val site: String,val generation: Long,val request: CatalogRequest,val account: Long = 0, val card: Film? = null)
+    data class Key(val site: String,val generation: Long,val request: CatalogRequest,val account: Long = 0, val card: Film? = null, val shared: Boolean = false)
     private data class Hit(val page: CatalogPage,val until: Long,val weight: Int)
     private data class Measured(val page: CatalogPage, val cost: Int)
-    private class Flight(val reload: Boolean, val work: Deferred<Measured>,var users: Int = 0)
+    private class Flight(val reload: Boolean, val work: Deferred<Measured>,var users: Int = 0, var changed: Boolean = false)
     private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = HashMap<Key,Flight>()
     private val ready = LinkedHashMap<Key,Hit>(32,.75f,true)
@@ -25,12 +25,33 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
         weight = 0
     }
 
+    /** A setting may have committed even if its receipt never made it back.
+     * Detach both audiences and reject late reads from that component only. */
+    @Synchronized fun settingsChanged(sites: Set<String>) {
+        val stored = ready.entries.iterator()
+        while (stored.hasNext()) {
+            val row = stored.next()
+            if (row.key.site in sites) {
+                weight -= row.value.weight
+                stored.remove()
+            }
+        }
+        val active = running.entries.iterator()
+        while (active.hasNext()) {
+            val row = active.next()
+            if (row.key.site in sites) {
+                row.value.changed = true
+                active.remove()
+            }
+        }
+    }
+
     /** Take only references to fresh catalog pages. This view neither extends their
      * lifetime nor changes LRU order. Never expose a detail, search, or pending fetch. */
     @Synchronized fun visiblePages(generation: Long, accounts: Map<String,Long>): List<List<Film>> {
         val stamp = now()
         return ready.entries.mapNotNull { (key,hit) ->
-            if (key.request.op != "home" && key.request.op != "category" ||
+            if (key.shared || key.request.op != "home" && key.request.op != "category" ||
                 key.generation != generation || accounts[key.site] != key.account ||
                 stamp >= hit.until || hit.page.films.isEmpty()) null else hit.page.films
         }.asReversed()
@@ -79,8 +100,9 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
             val (result,cost) = flight.work.await()
             currentCoroutineContext().ensureActive()
             val ttl = if (key.request.op in setOf("home", "category", "detail")) 120_000L else 35_000L
-            if (cost > 0) synchronized(this) {
-                if (running[key] === flight && !ready.containsKey(key)) {
+            synchronized(this) {
+                if (flight.changed) throw UserProblem("站点设置已更新，请刷新页面")
+                if (cost > 0 && running[key] === flight && !ready.containsKey(key)) {
                     ready[key] = Hit(result,now()+ttl,cost)
                     weight += cost
                     while (weight > 4_000_000 || ready.size > 64) {

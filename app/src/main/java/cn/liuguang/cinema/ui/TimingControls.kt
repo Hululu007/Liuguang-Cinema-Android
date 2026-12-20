@@ -1,8 +1,6 @@
 package cn.liuguang.cinema.ui
 
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
@@ -117,7 +115,7 @@ internal val EpisodeTiming.summary: String get() {
         Entry("跳过片头和片尾",current.summary,Icons.Outlined.Timelapse) { open=true }
     }
     if (open) CinemaSheet("全局片头片尾",{ open=false }) {
-        Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()),
+        FeedColumn(Modifier.fillMaxWidth(),tvBack=false,
             verticalArrangement=Arrangement.spacedBy(10.dp)) {
             TimingEditor(current,0,null) {
                 it.saveGlobal(model.store)

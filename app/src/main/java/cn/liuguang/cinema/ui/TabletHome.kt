@@ -45,7 +45,7 @@ import cn.liuguang.cinema.data.*
             split -> films.take(if (films.size >= 10) 3 else 1).takeWhile { !it.target(site).tool }
             else -> films.take(1).takeWhile { !it.target(site).tool }
         }
-        NextCatalog(model,state,films.size - featured.size)
+        val feed = rememberFeed(state)
         val left = (maxWidth*.36f).coerceIn(284.dp,410.dp)
         val stackButtons = !hasSpace && maxWidth < 450.dp * scale || split && maxWidth < 855.dp * scale
         val roomy = maxWidth > 450.dp * scale.coerceAtLeast(1f)
@@ -81,9 +81,10 @@ import cn.liuguang.cinema.data.*
                     Box(Modifier.weight(1.38f).fillMaxHeight()) {
                         welcome(Modifier.fillMaxWidth().fillMaxHeight().heightIn(max=550.dp))
                     }
-                    Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                    FeedColumn(Modifier.weight(1f),enabled=model.screen == Screen.Home && !model.picker,
                         verticalArrangement = Arrangement.spacedBy(16.dp)) { shortcuts() }
-                } else Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = bottom),
+                } else FeedColumn(Modifier.weight(1f),inside=Modifier.padding(bottom = bottom),
+                    enabled=model.screen == Screen.Home && !model.picker,
                     verticalArrangement = Arrangement.spacedBy(16.dp)) {
                     welcome(Modifier.fillMaxWidth().heightIn(min=if(roomy) 300.dp else 226.dp))
                     shortcuts()
@@ -96,7 +97,8 @@ import cn.liuguang.cinema.data.*
                         TabletFilters(model,filters,Modifier.width(left).fillMaxHeight().padding(bottom=bottom))
                     } else {
                         val h = (left * 1.13f).coerceIn(320.dp,470.dp).coerceAtMost(stageLimit)
-                        LazyColumn(Modifier.width(left).fillMaxHeight().testTag("tablet-shelf"),
+                        FeedList(Modifier.width(left).fillMaxHeight(),viewport=Modifier.testTag("tablet-shelf"),
+                            enabled=model.screen == Screen.Home && !model.picker,
                             verticalArrangement = Arrangement.spacedBy(14.dp),contentPadding = PaddingValues(bottom=bottom)) {
                             if(featured.isNotEmpty()) item("spotlight") {
                                 Spotlight(model,featured,Modifier.fillMaxWidth().height(h).clip(largeRadius).testTag("vod-featured"))
@@ -127,16 +129,17 @@ import cn.liuguang.cinema.data.*
                         else -> layout.columns(maxWidth)
                     }
                     val compressed = maxWidth < 461.dp
-                    LazyVerticalGrid(GridCells.Fixed(cols),state=state,modifier=Modifier.fillMaxSize().testTag("vod-list"),
-                        contentPadding = PaddingValues(bottom = bottom),
+                    LazyVerticalGrid(GridCells.Fixed(cols),state=state,modifier=Modifier.fillMaxSize().testTag("vod-list").then(feed.input),
+                        contentPadding = PaddingValues(bottom = feed.bottomInset(bottom,bottom)),
                         verticalArrangement = Arrangement.spacedBy(17.dp),horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
                         if (!split && featured.isNotEmpty()) full("featured") { FilmBanner(model,featured.first(),compact=compressed) }
                         if (!split && history.isNotEmpty() && landing) full("history") { ResumeRail(model,history) }
-                        if (page.problem.isNotBlank() || films.isEmpty()) full("status") { CatalogProblem(model) }
+                        if (!page.more && page.problem.isNotBlank() || films.isEmpty()) full("status") { CatalogProblem(model) }
                         items(films.drop(featured.size),key = { it.identity }) { film -> CatalogPoster(model,film,layout=view) }
-                        recoveredPage(model, page)
+                        if (page.more && page.problem.isNotBlank() && films.isNotEmpty()) full("append-error") { CatalogProblem(model) }
                         if (page.loading && page.more) full("loading") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
                     }
+                    NextCatalog(model,state,feed,films.size - featured.size)
                 }
             }
         }
@@ -148,7 +151,8 @@ import cn.liuguang.cinema.data.*
     var choices by remember(page.filters) { mutableStateOf(page.filters) }
     Column(modifier.testTag("tablet-filters").glass(largeRadius,Optic.Card).padding(14.dp)) {
         Section("筛选",action = "重置") { choices = emptyMap() }
-        LazyColumn(Modifier.weight(1f),verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FeedList(Modifier.weight(1f),enabled=model.screen == Screen.Home && !model.picker,
+            verticalArrangement = Arrangement.spacedBy(12.dp)) {
             items(filters) { group ->
                 Column {
                     Text(group.label,style=typography.titleMedium,color=palette.onSurfaceVariant)

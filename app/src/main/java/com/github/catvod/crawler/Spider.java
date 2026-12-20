@@ -1,6 +1,7 @@
 package com.github.catvod.crawler;
 
 import android.content.Context;
+import cn.liuguang.cinema.catalog.DirectoryTransport;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -23,25 +24,9 @@ public abstract class Spider implements AutoCloseable {
     public android.app.Activity getActivity() {
         return cn.liuguang.cinema.catalog.DirectoryWindow.currentActivity();
     }
-    private static volatile OkHttpClient transport;
-    private static final ThreadLocal<OkHttpClient> LOCAL = new ThreadLocal<>();
-
-    public static void installDirectoryTransport(OkHttpClient value) {
-        if (value == null) { LOCAL.remove(); return; }
-        LOCAL.set(value);
-        transport = value;
-    }
-    public static OkHttpClient client() {
-        OkHttpClient local = LOCAL.get();
-        if (local != null) return local;
-        if (transport == null) throw new IllegalStateException("No active directory request");
-        return transport;
-    }
-    public static Dns safeDns() {
-        OkHttpClient current = LOCAL.get();
-        if (current == null) current = transport;
-        return current == null ? Dns.SYSTEM : current.dns();
-    }
+    public static void installDirectoryTransport(OkHttpClient value) { DirectoryTransport.install(value); }
+    public static OkHttpClient client() { return DirectoryTransport.client(); }
+    public static Dns safeDns() { return client().dns(); }
     public void init(Context context) throws Exception {}
     public void init(Context context, String extend) throws Exception { init(context); }
     public String homeContent(boolean filters) throws Exception { return ""; }

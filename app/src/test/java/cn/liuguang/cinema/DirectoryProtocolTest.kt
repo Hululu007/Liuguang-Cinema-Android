@@ -1,6 +1,8 @@
 package cn.liuguang.cinema
 
 import cn.liuguang.cinema.catalog.needsWindow
+import cn.liuguang.cinema.catalog.nativeForm
+import cn.liuguang.cinema.catalog.DirectoryGesture
 import cn.liuguang.cinema.catalog.settingsDirectory
 import cn.liuguang.cinema.data.*
 import org.junit.Assert.*
@@ -8,6 +10,23 @@ import org.junit.Test
 
 class DirectoryProtocolTest {
     private fun directory(id: String) = Site("repo",id,"任意名称",3,"csp_$id",jar="https://example.org/sub.jar")
+
+    @Test fun mixedNativeFormsDoNotGrantOwnershipOrTreatRegularVideosAsTools() {
+        val site = directory("Unlisted2027")
+        val card = Film(site.hash,"a","线程设置")
+        assertTrue(site.nativeForm(card))
+        assertTrue(site.nativeForm(card.copy(name="附加功能",vodTag="dialog")))
+        assertFalse(site.nativeForm(card.copy(vodTag="folder")))
+        assertFalse(site.nativeForm(card.copy(vodTag="video")))
+        assertFalse(site.nativeForm(card.copy(year="2024")))
+        assertFalse(site.nativeForm(card.copy(site="foreign")))
+        assertFalse(site.nativeForm(card.copy(lines=listOf(Line("A",listOf(Episode("1","a")))))))
+        assertFalse(site.copy(fromPeer=true).nativeForm(card))
+        assertFalse(site.settingsDirectory)
+        assertTrue(DirectoryGesture.card().local)
+        assertFalse(DirectoryGesture.remote().local)
+        assertFalse(DirectoryGesture.remote().form)
+    }
 
     @Test fun commonAdaptersDoNotDependOnRepositoryOrDisplayName() {
         for (suffix in listOf("","GuArD","CAT","Amns")) {

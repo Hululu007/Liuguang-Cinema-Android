@@ -42,14 +42,14 @@ internal object BiliSessionCheck {
     suspend fun verify(session: String): BiliClient.Profile {
         if (session.length !in 1..4096 || session.any { it.isISOControl() || it == ';' || it.isWhitespace() })
             throw UserProblem("SESSDATA 格式不正确")
-        val response = Net.read("https://api.bilibili.com/x/web-interface/nav",
+        val response = BiliApi.read("https://api.bilibili.com/x/web-interface/nav",
             mapOf(
                 "Referer" to "https://www.bilibili.com/",
                 "Origin" to "https://www.bilibili.com",
                 "User-Agent" to BiliClient.BROWSER_UA,
                 "Cookie" to "SESSDATA=$session"
             ),
-            publicOnly = true, timeoutSeconds = 12)
+            timeoutSeconds = 12)
         val doc = JSONObject(response.text())
         val data = BiliClient.data(doc)
         if (!data.optBoolean("isLogin") || data.optLong("mid") <= 0) throw UserProblem("SESSDATA 无效或已过期")
@@ -71,7 +71,7 @@ internal object BiliPreferences {
     Image(image,label,modifier.size(224.dp))
 }
 
-@Composable fun Bili(model: CinemaModel) {
+@Composable internal fun BiliAccount(model: CinemaModel, back: () -> Unit) {
     val store = model.store
     val context = LocalContext.current
     val layout = LocalLayout.current
@@ -81,10 +81,10 @@ internal object BiliPreferences {
     var favOrder by rememberSaveable { mutableIntStateOf(BiliPreferences.order(store)) }
     var followOrder by rememberSaveable { mutableIntStateOf(BiliPreferences.follow(store)) }
     val order = if (tab == 0) favOrder else followOrder
-    var folder by rememberSaveable { mutableLongStateOf(0L) }
+    var folder by remember { mutableLongStateOf(0L) }
     var folders by remember { mutableStateOf<List<BiliClient.Folder>>(emptyList()) }
-    var term by rememberSaveable { mutableStateOf("") }
-    var input by rememberSaveable { mutableStateOf("") }
+    var term by remember { mutableStateOf("") }
+    var input by remember { mutableStateOf("") }
     var page by remember { mutableIntStateOf(1) }
     var items by remember { mutableStateOf<List<Film>>(emptyList()) }
     var more by remember { mutableStateOf(false) }
@@ -96,13 +96,7 @@ internal object BiliPreferences {
     val session = profile
     fun reset() { page = 1; refresh++; items = emptyList(); more = false; error = "" }
     if (session == null) {
-        AuthorizationPage(model,LoginSite.BILI,{ model.back() }) { result ->
-            if (result is LoginStep.Bili) {
-                profile = result.profile
-                reset()
-                model.alert("已登录哔哩哔哩")
-            }
-        }
+        LaunchedEffect(Unit) { back() }
         return
     }
     LaunchedEffect(session.id) {
@@ -147,7 +141,7 @@ internal object BiliPreferences {
     val biliAccent = Color(0xfffb7299)
     val glassLight = LocalGlass.current.light
     Column(Modifier.fillMaxSize()) {
-        Head("哔哩哔哩", { model.back() }) {
+        Head("收藏和追番", back) {
             Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
             Tool(Icons.Outlined.Refresh,"刷新") {
                 BiliClient.clearCache()
@@ -214,7 +208,7 @@ internal object BiliPreferences {
                                 }
                             }
                         }
-                        Text("UID ${session.id}" + if (session.vip) " · 大会员高清与高音质已启用" else " · 站内 B 站源自动复用本机凭证",
+                        Text(if (session.vip) "按账号权限播放高清内容" else "内置视频使用当前账号，仓库另行授权",
                             style = typography.bodySmall,
                             color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
                     }
@@ -294,8 +288,19 @@ internal object BiliPreferences {
             }
 
             if (loading) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp), color = biliAccent, trackColor = Color.Transparent)
-            if (error.isNotBlank()) Hint(error,"重试") { refresh++; if (tab == 0) folderRefresh++ }
-            else if (items.isEmpty() && !loading) Hint("当前分组还没有内容，可切换收藏夹或刷新。")
+            if (error.isNotBlank()) {
+                val needsVerification = error == BiliDirectory.verification
+                Hint(error,if (needsVerification) "前往验证" else "重试") {
+                    fun retry() { refresh++; if (tab == 0) folderRefresh++ }
+                    if (needsVerification) {
+                        val original = tab
+                        model.startBiliVerification("",valid={
+                            tab == original && BiliClient.profile(store)?.id == session.id
+                        }) { retry() }
+                    } else retry()
+                }
+            }
+            else if (items.isEmpty() && !loading && !more) Hint("当前分组还没有内容，可切换收藏夹或刷新。")
             val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
             JoinedPages(tab,tabLabels.indices.toList(),Modifier.weight(1f),
                 onSwipe = { tab = it; term = ""; input = ""; reset() }) { activeTab ->
@@ -304,35 +309,46 @@ internal object BiliPreferences {
                 val more = pageContent(active,more)
                 val query = pageContent(active,Triple(folder,order,term))
                 val grid = key(activeTab,query) { rememberLazyGridState() }
-                LazyVerticalGrid(
-                    GridCells.Adaptive(if (activeTab == 0) layout.minPoster * 1.35f else layout.minPoster),
-                    Modifier.fillMaxSize(),
-                    state = grid,
-                    verticalArrangement = Arrangement.spacedBy(layout.gap),
-                    horizontalArrangement = Arrangement.spacedBy(layout.gap),
-                    contentPadding = PaddingValues(top = 4.dp, bottom = navPad + 20.dp)
-                ) {
-                    items(items, key = { it.id }) { film -> Poster(film, wide = activeTab == 0) { model.open(film) } }
-                    if (more) item(span = { GridItemSpan(maxLineSpan) }) {
-                        Action("加载下一页", Icons.Outlined.ExpandMore, enabled = !loading && error.isEmpty(), modifier = Modifier.fillMaxWidth()) { page++ }
+                val feed = rememberFeed(grid)
+                Box(Modifier.fillMaxSize()) {
+                    LazyVerticalGrid(
+                        GridCells.Adaptive(if (activeTab == 0) layout.minPoster * 1.35f else layout.minPoster),
+                        Modifier.fillMaxSize().then(feed.input),
+                        state = grid,
+                        verticalArrangement = Arrangement.spacedBy(layout.gap),
+                        horizontalArrangement = Arrangement.spacedBy(layout.gap),
+                        contentPadding = PaddingValues(top = 4.dp, bottom = feed.bottomInset(navPad+20.dp,navPad+12.dp))
+                    ) {
+                        if (more && items.isEmpty() && !loading && error.isEmpty()) item(span={ GridItemSpan(maxLineSpan) }) {
+                            FeedContinuation("本页没有匹配的内容",feed)
+                        }
+                        items(items, key = { it.id }) { film -> Poster(film, wide = activeTab == 0) { model.open(film) } }
                     }
+                    FeedNavigation(feed,next=if (active && more && error.isEmpty()) page + 1 else null,
+                        loading=loading,enabled=active && model.showing(Screen.Bili) && !loggingOut && !sort,
+                        bottom=navPad+12.dp) { page++ }
                 }
             }
         }
     }
-    if (sort) Form("哔哩哔哩播放偏好", { sort = false }) {
+    if (sort) BiliPlaybackOptions(model) { sort = false }
+    if (loggingOut) Confirm("退出哔哩哔哩？","将移除此设备的登录会话、云端列表和写入授权。已保存的播放历史与本地收藏单独管理。","退出",{ loggingOut = false }) {
+        store.signOutBili(); profile = null
+        model.catalog.accountChanged(LoginSite.BILI)
+        folders = emptyList(); folder = 0; input = ""; term = ""; reset(); loggingOut = false
+        back()
+    }
+}
+
+@Composable internal fun BiliPlaybackOptions(model: CinemaModel,dismiss: () -> Unit) {
+    Form("哔哩哔哩播放偏好", dismiss) {
         SavedChoice(model,"bili.quality","首选画质",
             listOf("自动最高","8K 超高清","杜比视界","HDR 真彩","4K 超高清","1080P 60帧","1080P 高码率","1080P 高清","720P 高清","480P 清晰","360P 流畅"),
             listOf("auto","127","126","125","120","116","112","80","64","32","16"),"auto")
         SavedChoice(model,"bili.audio","首选音质",
             listOf("自动最高","Hi-Res无损","杜比全景声","192K","132K","64K"),
             listOf("auto","hires","dolby","192","132","64"),"auto")
-        Text("默认自动选择当前账号可用的最高画质与最高音质；大会员高画质与 Hi-Res/杜比全景声由服务器按账号权限返回。")
+        Text("自动选择当前可用的最高画质与音质。大会员画质、Hi-Res 和杜比全景声取决于账号权限与视频提供的档位。")
         SavedToggle(model, "danmaku","载入弹幕","使用视频对应的公开弹幕",true)
-    }
-    if (loggingOut) Confirm("退出哔哩哔哩？","将移除此设备的登录会话和个人列表。已保存的播放历史与本地收藏单独管理。","退出",{ loggingOut = false }) {
-        store.put("bili.session",null); store.put("bili.profile",null); profile = null
-        model.catalog.accountChanged(LoginSite.BILI)
-        folders = emptyList(); folder = 0; input = ""; term = ""; reset(); loggingOut = false
     }
 }

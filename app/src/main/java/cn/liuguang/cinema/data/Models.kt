@@ -75,9 +75,16 @@ data class Site(
     internal val repositoryBase: String = "",
     val playerType: Int = 0,
     val click: String = "",
-    val timeout: Int = 0
+    val timeout: Int = 0,
+    internal val declaredJarAddress: String = ""
 ) {
     val hash by lazy { digest(source) }
+    internal val linkJar by lazy { linkedBinary(jar,declaredJarAddress) }
+    internal val linkHash by lazy {
+        val origin = linkAddress(source)
+        val endpoint = linkAddress(api)
+        if (origin == source && endpoint == api && linkJar == jar) hash else digest(origin,endpoint,linkJar)
+    }
     internal val scriptSource by lazy { ScriptSource.resolve(this) }
     val script get() = scriptSource != null
     internal val directoryId by lazy {
@@ -132,7 +139,7 @@ data class Site(
     }
 
     /** Lengths are UTF-8 byte counts. Object keys are ordinal, arrays retain their declared order. */
-    fun digest(repository: String): String {
+    fun digest(repository: String, endpoint: String = api, binary: String = jar): String {
         val out = StringBuilder("LGC1")
         fun field(text: String) { out.append(text.toByteArray().size).append(':').append(text) }
         fun append(x: Any?) {
@@ -149,7 +156,7 @@ data class Site(
                 else -> out.append('-')
             }
         }
-        listOf(repository, key.trim(), type.toString(), api.trim(), jar.trim(), playUrl.trim()).forEach(::field)
+        listOf(repository, key.trim(), type.toString(), endpoint.trim(), binary.trim(), playUrl.trim()).forEach(::field)
         append(ext)
         append(header)
         return out.toString().sha256()
@@ -231,22 +238,50 @@ data class CatalogPage(
     val categories: List<Category> = emptyList(),
     val films: List<Film> = emptyList(),
     val page: Int = 1, val pages: Int = 1,
-    val filters: JSONObject? = null
+    val filters: JSONObject? = null,
+    // Only a flag for the visible phone page. No provider message or UI
+    // command can enter history, linked results or another component.
+    internal val extensionNotice: Boolean = false
 ) {
     fun filtersFor(category: String) = filters?.objects(category)?.map { row ->
         Filter(row.text("key"), row.text("name"), row.objects("value").map { Choice(it.text("n"), it.text("v")) })
     }.orEmpty()
-    fun wire(detail: Boolean, site: Site? = null, search: Boolean = false): JSONObject {
+    fun wire(detail: Boolean, site: Site? = null, search: Boolean = false,
+             episodeAddress: ((Film, Int, Int) -> String)? = null,
+             interactionAddress: ((Film) -> String?)? = null,
+             browseRow: ((Film) -> JSONObject?)? = null): JSONObject {
         // Search may carry complete episode lists. Keep room for the directory itself,
         // and fall back to fetching details when an entry is partial or too large.
         var remaining = 256 * 1024
         val allowLookup = site != null && EpisodeAddress.needsLookup(site, "episode")
-        val rows = films.filterNot { it.isCatalogAction || it.localShelfTitle }.map { film ->
-            val row = film.wire(false)
+        var issued = 0
+        val rows = films.mapNotNull { film ->
+            if (film.isCatalogAction && interactionAddress == null) return@mapNotNull null
+            // Project a read-only card before the legacy folder-as-menu adapter.
+            // Episode handles are always issued against the original phone film.
+            val projected = browseRow?.invoke(film)
+            if (projected != null && projected.length() == 0) return@mapNotNull null
+            if (projected?.has("vod_tag") == true) return@mapNotNull projected
+            if (film.localShelfTitle) return@mapNotNull null
+            val action = interactionAddress?.invoke(film)
+            if (film.isCatalogAction && action == null) return@mapNotNull null
+            // Descriptions and cover URLs can contain the actual command or a private QR code.
+            if (action != null) return@mapNotNull JSONObject().put("vod_name",film.name.take(256))
+                .put("vod_id",action).put("vod_tag","action")
+            val row = projected ?: film.wire(false)
             val inline = search && remaining > 0 && film.lines.size in 1..64 &&
                 film.lines.any { it.episodes.size >= 2 } && film.lines.sumOf { it.episodes.size } <= 512
             if (detail || inline) {
-                val fields = film.linkedEpisodes(allowLookup, complete = !detail)
+                val count = film.lines.take(64).sumOf { it.episodes.size.coerceAtMost(5000) }
+                if (episodeAddress != null) {
+                    // Never evict an earlier episode of the very frame still being constructed.
+                    if (count > cn.liuguang.cinema.link.LinkedPlayback.LIMIT - issued) {
+                        if (detail) throw UserProblem("large")
+                        return@mapNotNull row
+                    }
+                    issued += count
+                }
+                val fields = film.linkedEpisodes(allowLookup, complete = !detail, episodeAddress)
                 if (fields != null) {
                     val bytes = if (detail) 0 else fields.toString().toByteArray().size
                     if (bytes <= remaining) {
@@ -265,18 +300,20 @@ data class CatalogPage(
 }
 
 private val directoryId = Regex("[A-Za-z0-9_~-][A-Za-z0-9_~.=-]{0,511}")
-private fun Film.linkedEpisodes(allowLookup: Boolean, complete: Boolean): JSONObject? {
+private fun Film.linkedEpisodes(allowLookup: Boolean, complete: Boolean,
+                                episodeAddress: ((Film, Int, Int) -> String)? = null): JSONObject? {
     val groups = ArrayList<String>()
     val names = ArrayList<String>()
-    for (line in lines.take(64)) {
+    for ((lineIndex,line) in lines.take(64).withIndex()) {
         if (line.name.length !in 1..256 || line.name.any { it.isISOControl() || it == '$' }) {
             if (complete) return null
             continue
         }
         val episodes = ArrayList<String>()
-        for (part in line.episodes.take(5000)) {
+        for ((episodeIndex,part) in line.episodes.take(5000).withIndex()) {
             val id = part.url
             val address = when {
+                episodeAddress != null -> episodeAddress(this,lineIndex,episodeIndex).takeIf { it.isNotEmpty() }
                 allowLookup && directoryId.matches(id) -> "lgc-id:" + id
                 id.length <= 16384 && '#' !in id && '$' !in id && '|' !in id &&
                     id.mediaUrl() && Net.isPublicWeb(id) -> id
@@ -422,12 +459,18 @@ data class Resume(val line: String = "", val episode: String = "", val position:
 
 data class LiveSource(
     val name: String, val url: String, val epg: String = "", val inline: String = "", val fromPeer: Boolean = false,
-    val header: Any? = null, val playerType: Int = 0, val ua: String = "", val api: String = "", val ext: Any? = null
+    val header: Any? = null, val playerType: Int = 0, val ua: String = "", val api: String = "", val ext: Any? = null,
+    val baseUrl: String = url, internal val wrappedList: Boolean = false
 ) {
-    val key by lazy(LazyThreadSafetyMode.PUBLICATION) { (name + url + inline).sha256() }
+    val publicOnly get() = fromPeer || wrappedList
+    val key by lazy(LazyThreadSafetyMode.PUBLICATION) {
+        (name + url + inline + if (inline.isNotEmpty() && baseUrl != url) "\u0000" + baseUrl else "").sha256()
+    }
 }
-data class Channel(val group: String, val name: String, val urls: List<String>, val logo: String = "", val tvgId: String = "", val replay: String = "", val fromPeer: Boolean = false) {
+data class Channel(val group: String, val name: String, val urls: List<String>, val logo: String = "", val tvgId: String = "", val replay: String = "", val fromPeer: Boolean = false,
+                   val lineNames: Map<String,String> = emptyMap(), val userAgent: String = "") {
     val key by lazy(LazyThreadSafetyMode.PUBLICATION) { (group + "\u0000" + name).sha256() }
+    fun lineName(index: Int) = lineNames[urls[index]] ?: "线路 ${index+1}"
 }
 data class Programme(val channel: String, val title: String, val start: Long, val end: Long)
 /** A guide is a snapshot for the current broadcast. Keep it out of the history and avoid hashing thousands of rows on each recomposition. */
@@ -461,7 +504,13 @@ data class Playback(
     /** Nonzero only when start came from a saved clock, never an explicit seek. */
     internal val savedDuration: Long = 0L,
     /** Transient personal drive origin for a verified catalog episode. */
-    internal val cloudSource: String = ""
+    internal val cloudSource: String = "",
+    /** In-process only. Bound to one official response and the selected local episode. */
+    internal val siteMedia: SiteMediaAccess? = null,
+    /** Only a verified file opened from Servers.play can authorize WebDAV range reads. */
+    internal val davRoot: String = "",
+    /** In-process authorization for one user-selected personal drive file. */
+    internal val driveMedia: DriveMediaAccess? = null
 ) {
     val stations get() = broadcast?.stations.orEmpty()
     val broadcastSource get() = broadcast?.source.orEmpty()
@@ -473,8 +522,8 @@ data class Playback(
     fun selectEpisode(line: Int, index: Int, start: Long = 0L) =
         copy(line = line, index = index, start = start, savedDuration = 0L, subtitle = "", driveSubtitles = emptyList(), biliAccess = null, danmaku = "", stream = "", resolvedIndex = -1,
             live = live && liveTiers.isEmpty(), liveTiers = emptyList(),
-            headers = if (liveTiers.isEmpty() && biliAccess == null && cloudSource.isEmpty()) headers else emptyMap(),
-            cloudSource = "",
+            headers = if (liveTiers.isEmpty() && biliAccess == null && siteMedia == null && driveMedia == null && cloudSource.isEmpty() && davRoot.isEmpty()) headers else emptyMap(),
+            cloudSource = "", siteMedia = null, davRoot = "", driveMedia = null,
             cacheId = "", cachedTracks = emptyList(), streams = emptyList(), audioStream = "", audioStreams = emptyList(), streamHeaders = emptyMap(), manifest = null,
             unavailableLines = emptySet())
     val currentLine get() = film.lines[line]

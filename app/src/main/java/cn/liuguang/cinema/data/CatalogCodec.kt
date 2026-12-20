@@ -7,8 +7,6 @@ import org.xml.sax.Attributes
 import org.xml.sax.helpers.DefaultHandler
 import javax.xml.parsers.SAXParserFactory
 import java.io.ByteArrayInputStream
-import java.util.Base64
-import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 
 object CatalogCodec {
     fun clean(raw: String): String = RepositoryInput.clean(raw)
@@ -27,11 +25,10 @@ object CatalogCodec {
         val primary = (component as? String)?.trim().orEmpty().ifEmpty {
             named["default"] ?: named.values.firstOrNull().orEmpty()
         }
-        fun jar(row: JSONObject): String {
+        fun declaredJar(row: JSONObject): String {
             val hint = row.text("jar").ifEmpty { row.text("spider") }
             val value = if (hint.isEmpty()) primary else named[hint] ?: hint
-            val path = value.substringBefore(';')
-            return if (value.isBlank()) "" else resolve(path.trim()) + value.drop(path.length)
+            return value
         }
         fun extension(value: Any?, address: Boolean): Any? = when (value) {
             is String -> {
@@ -55,16 +52,24 @@ object CatalogCodec {
             val type = row.optInt("type", if (raw.startsWith("csp_")) 3 else 0)
             val api = if (type in listOf(0, 1, 4) || raw.startsWith(".") || raw.startsWith("/")) resolve(raw) else raw
             val name = row.text("name")
+            val rawJar = declaredJar(row)
+            val path = rawJar.substringBefore(';')
+            val jar = if (rawJar.isBlank()) "" else resolve(path.trim()) + rawJar.drop(path.length)
+            val idn = if (!jar.contains("xn--",true) || base.isBlank()) "" else runCatching {
+                java.net.URI(base).resolve(path.trim()).takeIf { uri ->
+                    uri.rawAuthority.orEmpty().any { it.code > 127 }
+                }?.toString().orEmpty()
+            }.getOrDefault("")
             val key = row.text("key").ifEmpty { "repo-" + (api + "\n" + name).sha256().take(12) }
             val timeout = row.text("timeout").toIntOrNull()?.coerceIn(0, 120) ?: 0
             Site(origin, key, name.ifEmpty { key }, type, api,
-                jar(row), extension(row.opt("ext"), true),
+                jar, extension(row.opt("ext"), true),
                 row.opt("header"), row.text("playUrl"), row.enabled("searchable"), row.enabled("filterable"), row.enabled("changeable"),
                 fromPeer,row.optJSONArray("categories")?.strings().orEmpty().take(256),
                 if (!fromPeer && origin.web() && address!=origin) base else "",
                 row.text("playerType").toIntOrNull()?.coerceIn(0, 16) ?: 0,
                 row.text("click").take(512),
-                timeout)
+                timeout,idn)
         }
         val source = if (origin.web()) origin else "local:" + sites.map { it.digest("file") }.sorted().joinToString("").sha256()
         val liveRows = JSONArray()
@@ -80,39 +85,30 @@ object CatalogCodec {
         collectLives(doc.opt("lives"),0)
         val lives = (0 until minOf(512, liveRows.length())).mapNotNull { i ->
             val row = liveRows.optJSONObject(i) ?: (liveRows.opt(i) as? String)?.let { JSONObject().put("url",it) } ?: return@mapNotNull null
-            val channels = row.objects("channels")
+            val channels = row.optJSONArray("channels")
             // Legacy TVBox lists sometimes wrap one playlist URL as proxy://do=live. Only
             // extract an explicit public HTTP(S) address. No request goes to a local proxy.
-            val legacy = channels.singleOrNull()?.optJSONArray("urls")?.optString(0).orEmpty()
-            val address = row.text("url").ifEmpty { legacy.takeIf { it.startsWith("proxy://do=live") }.orEmpty() }
-            val url = if (address.startsWith("proxy://do=live")) {
-                val payload = address.substringAfter("ext=","").substringBefore('&')
-                val value = if (payload.web()) payload else runCatching {
-                    val b64 = java.net.URLDecoder.decode(payload.replace("+","%2B"),"UTF-8")
-                    if (b64.web()) b64 else {
-                        val normalized = b64.replace('-','+').replace('_','/').let { raw ->
-                            if (raw.length % 4 == 0) raw else raw.padEnd((raw.length + 3) / 4 * 4, '=')
-                        }
-                        String(Base64.getDecoder().decode(normalized), Charsets.UTF_8)
-                    }
-                }.getOrDefault("")
-                value.takeIf { it.toHttpUrlOrNull()?.let(Net::publicTarget) == true }.orEmpty()
-            } else resolve(address).takeIf(String::web).orEmpty()
+            val legacy = channels?.takeIf { it.length() == 1 }?.optJSONObject(0)?.optJSONArray("urls")
+                ?.takeIf { it.length() == 1 }?.optString(0).orEmpty()
+            val address = row.text("url").ifEmpty { legacy.takeIf { it.startsWith("proxy://",true) }.orEmpty() }
+            val wrapped = address.startsWith("proxy://",true)
+            val url = if (wrapped) LivePlaylist.legacyAddress(address) else
+                resolve(address).takeIf { it.web() && !it.hasSiteMarker() }.orEmpty()
             val inline = row.text("inline").ifBlank {
-                if (legacy.startsWith("proxy://")) "" else channels.joinToString("\n") {
-                    val values = when (val rawUrls = it.opt("urls")) {
-                        is JSONArray -> rawUrls.strings()
-                        is String -> rawUrls.split('#').map(String::trim).filter(String::isNotBlank)
-                        else -> listOf(it.text("url"))
-                    }
-                    it.text("name") + "," + values.joinToString("#") { entry -> resolve(entry) }
+                when {
+                    legacy.startsWith("proxy://",true) -> ""
+                    channels != null && channels.length() > 0 -> LivePlaylist.inline(channels)
+                    row.has("groups") || row.has("list") || row.has("urls") || row.has("play_url") ||
+                        row.has("playurl") || row.has("channels") && row.opt("channels") is JSONObject -> row.toString()
+                    else -> ""
                 }
             }
             if (url.isBlank() && inline.isBlank()) null else LiveSource(row.text("name", "直播"),url,
                 resolve(row.text("epg").ifEmpty { doc.text("epg") }),inline,fromPeer,
                 row.opt("header") ?: row.opt("headers"),
                 row.text("playerType").toIntOrNull()?.coerceIn(0, 16) ?: 0,
-                row.text("ua").take(512), row.text("api").take(1024), extension(row.opt("ext"), true))
+                row.text("ua"), row.text("api").take(1024), extension(row.opt("ext"), true),
+                if (inline.isNotBlank()) base.ifEmpty { url } else url,wrapped)
         }
         fun list(value: Any?, limit: Int = 64, length: Int = 512): List<String> = when (value) {
             is JSONArray -> (0 until minOf(limit, value.length())).mapNotNull { i ->
@@ -175,14 +171,16 @@ object CatalogCodec {
     internal fun directory(raw: String, site: Site, request: CatalogRequest, linked: Boolean = false): CatalogPage {
         val local = !site.fromPeer && !linked
         val page = parsePage(raw,site.hash,request.page,"",if (request.op == "detail") request.value else "",
-            keepTitles = site.recommendationShelf && local && (request.op == "home" || request.op == "category"))
+            keepTitles = site.recommendationShelf && local && (request.op == "home" || request.op == "category"),
+            localUz = local && site.scriptSource?.uz == true,
+            category = if (request.op == "category") request.value else "")
         return DirectoryIcon.extract(page,local)
     }
 
     // An ID-less row in a native recommendation shelf is a title, not an
     // episode. Use a local key for selection and favorites. Never send it to
     // a spider, a parser, or a paired device as the provider's identifier.
-    private fun shelfTitle(row: JSONObject, hash: String): Film? {
+    private fun shelfTitle(row: JSONObject, hash: String, explicit: Boolean = false): Film? {
         if (listOf("vod_id","id","action","actionId","cate","vod_tag","vod_play_url",
                 "vod_play_list","vod_play_from","url","link","qrcode","qr").any { row.text(it).isNotBlank() }) return null
         val title = row.text("vod_name").plain()
@@ -194,7 +192,7 @@ object CatalogCodec {
             .takeIf(Net::isPublicEndpoint).orEmpty()
         val picture = image("vod_pic").ifEmpty { image("pic") }
         val wide = image("vod_pic_slide")
-        if (picture.isEmpty() && wide.isEmpty() && row.text("vod_year").isBlank() &&
+        if (!explicit && picture.isEmpty() && wide.isEmpty() && row.text("vod_year").isBlank() &&
             row.text("vod_content").isBlank() && row.text("vod_director").isBlank()) return null
         val key = listOf(title,row.text("vod_year"),row.text("vod_area"),row.text("vod_director"))
             .joinToString("\u0000").sha256()
@@ -202,31 +200,35 @@ object CatalogCodec {
             publicOnly=true,webPage="",lyrics="",sidecar="",lines=emptyList())
     }
 
-    fun parse(raw: String, hash: String, page: Int = 1, base: String = "", fallbackId: String = ""): CatalogPage =
-        parsePage(raw,hash,page,base,fallbackId,false)
+    fun parse(raw: String, hash: String, page: Int = 1, base: String = "", fallbackId: String = "",
+              category: String = ""): CatalogPage =
+        parsePage(raw,hash,page,base,fallbackId,false,category=category)
 
-    private fun parsePage(raw: String,hash: String,page: Int,base: String,fallbackId: String,keepTitles: Boolean): CatalogPage {
+    private fun parsePage(raw: String,hash: String,page: Int,base: String,fallbackId: String,keepTitles: Boolean,
+                          localUz: Boolean = false,category: String = ""): CatalogPage {
         val text=unwrap(raw)
         val doc=when {
             text.startsWith("<") -> parseXml(text)
             text.startsWith("[") -> JSONObject().put("list", JSONArray(RepositoryInput.normalizeJson(text)))
-            else -> JSONObject(RepositoryInput.normalizeJson(text))
+            else -> CatalogContainers.expand(JSONObject(RepositoryInput.normalizeJson(text)))
         }
         // Keep enclosing metadata while unwrapping the same data/result envelopes used
         // by CMS responses. Every envelope's failure status remains authoritative.
         val envelopes = mutableListOf(doc)
         var data = doc
-        for (i in 0 until 4) {
+        for (i in 0 until CatalogContainers.DEPTH) {
             verifyStatus(data)
-            if (data.rows("list","data","result","videos","vod_list","search_list") != null) break
+            if (CatalogContainers.rows(data) != null) break
             val inner = data.optJSONObject("data") ?: data.optJSONObject("result") ?: break
             data = inner
             envelopes += inner
         }
         verifyStatus(data)
         val detail=data.optJSONObject("vod") ?: data
-        val rows=data.rows("list","data","result","videos","vod_list","search_list")
-        val classes=envelopes.asReversed().firstNotNullOfOrNull { it.rows("class","classes","type_list") }
+        val rows=CatalogContainers.rows(data)
+        val classes=envelopes.asReversed().firstNotNullOfOrNull { layer ->
+            CatalogContainers.categories.firstNotNullOfOrNull { layer.optJSONArray(it) }
+        }
         if(rows==null && (detail.has("vod_id") || detail!==data || detail.has("id") &&
                 (data.has("vod_play_list") || data.has("vod_play_url") || fallbackId.isNotBlank()) ||
                 fallbackId.isNotBlank() && (detail.has("vod_play_list") || detail.has("vod_play_url")))) {
@@ -251,7 +253,18 @@ object CatalogCodec {
         val detailFallback = if (fallbackId.isNotBlank() && rawRows.size == 1) fallbackId else ""
         val outer = if (fallbackId.isNotBlank() && rawRows.size == 1)
             envelopes.asReversed().firstNotNullOfOrNull { it.optJSONArray("vod_play_list") } else null
-        val items=rowObjects.mapNotNull { film(it,hash,base,outer,detailFallback) ?: if (keepTitles) shelfTitle(it,hash) else null }
+        val items=rowObjects.mapNotNull { row ->
+            if (localUz && row.opt("uzGoSearch") == true) {
+                val title = shelfTitle(row,hash,explicit=true) ?: return@mapNotNull null
+                return@mapNotNull if (detailFallback.isEmpty()) title
+                    else title.copy(id=detailFallback,vodTag=UzVideoRows.TITLE)
+            }
+            val item = film(row,hash,base,outer,detailFallback)
+                ?: return@mapNotNull if (keepTitles) shelfTitle(row,hash) else null
+            if (localUz && item.id.startsWith(LOCAL_SHELF)) return@mapNotNull null
+            val shares = if (localUz && detailFallback.isNotBlank()) row.optJSONArray("uzPanUrls") else null
+            if (shares == null) item else UzVideoRows.withShares(item,shares)
+        }
             .distinctBy { if (it.isCatalogFolder) "folder\u0000"+it.id else if (it.isCatalogAction) "action\u0000"+it.id else it.id }
         if(rows!=null && rows.length()>0 && items.isEmpty() && categories.isEmpty())
             throw UserProblem("片单中没有可识别的作品，请检查接口类型")
@@ -263,7 +276,9 @@ object CatalogCodec {
             ?: if(limit!=null && total!=null) (total-1)/limit+1
             else if(items.size>=20 && current<Int.MAX_VALUE) current+1 else current
         return CatalogPage(categories,items,current,pages.coerceAtLeast(current),
-            envelopes.asReversed().firstNotNullOfOrNull { it.optJSONObject("filters") })
+            envelopes.asReversed().firstNotNullOfOrNull { it.categoryFilters(category) },
+            extensionNotice = localUz && fallbackId.isEmpty() && doc.opt("uzNotice") == true &&
+                (categories.isNotEmpty() || items.isNotEmpty()))
     }
 
     fun film(row: JSONObject, hash: String, base: String = "", outer:JSONArray?=null, fallbackId: String = ""): Film? {

@@ -20,17 +20,36 @@ import cn.liuguang.cinema.catalog.*
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
 
-private data class CheckRow(val state: String = "",val hash: String = "",val selected: Boolean = false,val loading: Boolean = false)
+/** A selection to fetch is never a selection to grant. The digest is tied
+ * to the existing per-repository component group, not just its display name. */
+internal data class DirectoryReviewRow(val state: String = "",val hash: String = "",
+                                       val selected: Boolean = false,val loading: Boolean = false,
+                                       val queued: Boolean = false) {
+    val grant get() = hash.isNotBlank() && selected && !loading && !queued
+    fun toggle(group: DirectoryGroup): DirectoryReviewRow = when {
+        loading -> this
+        hash.isNotBlank() -> copy(selected=!selected,queued=false)
+        group.first.scriptSource?.uz == true && group.online -> copy(queued=!queued,selected=false)
+        else -> this
+    }
+    companion object {
+        fun initial(group: DirectoryGroup) = group.online && group.first.scriptSource?.uz != true
+        fun reviewed(group: DirectoryGroup,digest: String,local: Boolean) =
+            DirectoryReviewRow(if (local) "本地文件" else "已核对文件",digest,selected=group.first.scriptSource?.uz != true)
+    }
+}
 @Composable internal fun DirectoryReview(model: CinemaModel, request: DirectoryRequest) = key(request) {
     val context = LocalContext.current
     val groups = request.groups
-    val rows = remember { mutableStateMapOf<String,CheckRow>() }
+    val rows = remember { mutableStateMapOf<String,DirectoryReviewRow>() }
     val jobs = remember { mutableMapOf<String,Job>() }
     val scope = rememberCoroutineScope()
     var active by androidx.compose.runtime.saveable.rememberSaveable { mutableStateOf<String?>(null) }
     var committing by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
-    val chosen = groups.filter { rows[it.id]?.selected == true }
+    val chosen = groups.filter { rows[it.id]?.grant == true }
+    val queued = groups.filter { rows[it.id]?.queued == true }
+    val hasUz = remember { groups.any { it.first.scriptSource?.uz == true } }
     val ready = groups.count { !rows[it.id]?.hash.isNullOrBlank() }
     val working = rows.values.any { it.loading }
     val total = chosen.sumOf { it.count }
@@ -38,7 +57,7 @@ private data class CheckRow(val state: String = "",val hash: String = "",val sel
 
     fun prepare(group: DirectoryGroup, local: android.net.Uri? = null) {
         if (rows[group.id]?.loading == true || committing) return
-        rows[group.id] = CheckRow(loading=true)
+        rows[group.id] = DirectoryReviewRow(loading=true)
         jobs[group.id] = scope.launch {
             try {
                 val file = if (local == null) null else withContext(Dispatchers.IO) {
@@ -47,10 +66,10 @@ private data class CheckRow(val state: String = "",val hash: String = "",val sel
                 }
                 val digest = model.catalog.review(group.first,file,request)
                 ensureActive()
-                rows[group.id] = CheckRow(if (local == null) "已核对文件" else "本地文件",digest,selected=true)
+                rows[group.id] = DirectoryReviewRow.reviewed(group,digest,local!=null)
             } catch (e: CancellationException) { throw e }
             catch (e: Exception) {
-                if (isActive) rows[group.id] = CheckRow(e.forUser())
+                if (isActive) rows[group.id] = DirectoryReviewRow(e.forUser())
             }
         }
     }
@@ -62,7 +81,7 @@ private data class CheckRow(val state: String = "",val hash: String = "",val sel
     LaunchedEffect(request) {
         // Only explicit imports or a user-initiated review reach this sheet. Avoid an unbounded
         // fan-out when an unusual catalog declares a different binary for every site.
-        groups.filter { it.online }.take(20).forEach { prepare(it) }
+        groups.filter { DirectoryReviewRow.initial(it) }.take(20).forEach { prepare(it) }
     }
     fun close() {
         if (committing) return
@@ -75,8 +94,17 @@ private data class CheckRow(val state: String = "",val hash: String = "",val sel
             if (direct > 0) append("$direct 个站点可直接使用。")
             append("$pending 个站点共用 ${groups.size} 个目录组件。一次确认，同版本无需再选。")
         },style=typography.bodyMedium)
+        if (hasUz) Text("UZ 视频脚本按需获取。可先勾选多项，获取后核对摘要，再选择要启用的脚本。",
+            style=typography.bodySmall,color=palette.onSurfaceVariant)
+        if (queued.isNotEmpty()) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+            TextButton({
+                queued.forEach { group -> rows[group.id]?.let { rows[group.id]=it.copy(queued=false) } }
+            },enabled=!committing) { Text("清空待获取") }
+            Spacer(Modifier.weight(1f))
+            Button({ queued.forEach { prepare(it) } },enabled=!committing) { Text("获取所选 ${queued.size} 项") }
+        }
         if (working) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false),verticalArrangement=Arrangement.spacedBy(8.dp),
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),tvBack=false,verticalArrangement=Arrangement.spacedBy(8.dp),
             contentPadding=PaddingValues(vertical=3.dp)) {
             if (ready > 1) item {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -84,22 +112,31 @@ private data class CheckRow(val state: String = "",val hash: String = "",val sel
                     TextButton({
                         val all = chosen.size == ready
                         groups.forEach { g -> rows[g.id]?.takeIf { it.hash.isNotBlank() }?.let { rows[g.id] = it.copy(selected=!all) } }
-                    },enabled=!committing) { Text(if (chosen.size == ready) "取消全选" else "全选") }
+                    },enabled=!committing) { Text(if (chosen.size == ready) "取消全选" else if (hasUz) "全选已核对项" else "全选") }
                 }
             }
             items(groups,key={ it.id }) { group ->
-                val row = rows[group.id] ?: CheckRow()
+                val row = rows[group.id] ?: DirectoryReviewRow()
                 val verified = row.hash.isNotEmpty()
-                var expanded by remember { mutableStateOf(groups.size == 1) }
+                val uz = group.first.scriptSource?.uz == true
+                val canQueue = uz && group.online && !row.loading && !verified
+                var expanded by remember { mutableStateOf(groups.size == 1 || uz) }
                 Column(Modifier.fillMaxWidth().glass(radius,Optic.Card).padding(12.dp)) {
-                    Row(Modifier.fillMaxWidth().focusRing(radius).clickable(enabled=verified && !committing,role=Role.Checkbox) {
-                        rows[group.id] = row.copy(selected=!row.selected)
+                    Row(Modifier.fillMaxWidth().focusRing(radius).clickable(enabled=(verified || canQueue) && !committing,role=Role.Checkbox) {
+                        rows[group.id] = row.toggle(group)
                     }.heightIn(min=48.dp),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(10.dp)) {
                         if (verified) Checkbox(row.selected,null)
+                        else if (canQueue) Checkbox(row.queued,null)
                         else if (row.loading) CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp)
                         else Icon(Icons.Outlined.Info,null,tint=palette.secondary)
                         Column(Modifier.weight(1f)) {
                             Text(group.title,style=typography.titleMedium,maxLines=2,overflow=TextOverflow.Ellipsis)
+                            if (uz && !row.loading) Text(when {
+                                verified && row.grant -> "已选启用"
+                                verified -> "待确认启用"
+                                row.queued -> "已选获取"
+                                else -> "尚未获取"
+                            },style=typography.labelMedium,color=palette.secondary)
                             Text("${group.typeName} · ${group.address.label()} · ${group.count} 站",style=typography.bodySmall,
                                 maxLines=2,overflow=TextOverflow.Ellipsis,color=palette.onSurfaceVariant)
                         }

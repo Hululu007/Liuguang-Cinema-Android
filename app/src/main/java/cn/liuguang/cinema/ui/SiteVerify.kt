@@ -1,227 +1,173 @@
 package cn.liuguang.cinema.ui
 
-import android.annotation.SuppressLint
-import android.webkit.CookieManager
-import android.webkit.WebResourceRequest
-import android.webkit.WebSettings
-import android.webkit.WebStorage
-import android.webkit.WebView
-import android.webkit.WebViewClient
-import androidx.activity.compose.BackHandler
-import androidx.compose.foundation.background
+import android.net.Uri
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.SecureFlagPolicy
 import cn.liuguang.cinema.BiliVerificationRequest
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.data.forUser
-import cn.liuguang.cinema.data.label
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.first
 
-/**
- * Isolated in-app official verification surface for Bilibili anti-bot challenges.
- * Keeps navigation strictly within Bilibili and official CAPTCHA hosts, captures
- * the verified session cookies in memory, wipes WebView storage on exit, and
- * automatically resumes the blocked request.
- */
-@SuppressLint("SetJavaScriptEnabled")
+/** The login remains in the vault. Only cookies applicable to the official API
+ * leave this surface, never the captcha vendor's origin or a third-party page. */
 @Composable
-internal fun BiliVerificationSheet(model: CinemaModel, request: BiliVerificationRequest) = key(request) {
+internal fun BiliVerificationSheet(model: CinemaModel, request: BiliVerificationRequest) {
+    val accounts by model.store.siteAccountRevision.collectAsState()
+    val catalog by model.catalog.generation.collectAsState()
+    val valid = accounts == request.revision && catalog == request.generation && model.verificationCurrent(request)
+    if (!valid) {
+        LaunchedEffect(Unit) {
+            model.dismissBiliVerification(request)
+            model.alert("原操作或账号已变化，请重新发起验证")
+        }
+        return
+    }
+    LaunchedEffect(request) {
+        val changes = request.changes ?: return@LaunchedEffect
+        changes.first { !model.verificationCurrent(request) }
+        if (model.biliVerification === request) {
+            model.dismissBiliVerification(request)
+            model.alert("联动请求已失效，请在电脑重新发起")
+        }
+    }
+    val browser = remember(request) { VerificationBrowser(request.url,::biliTop,::biliFrame) }
+    key(request) { VerificationDialog("B 站官方验证",browser,"https://api.bilibili.com/",
+        dismiss={ model.dismissBiliVerification(request) },
+        verify={ cookie,agent,current -> model.completeBiliVerification(request,cookie,agent,current) },
+        resume={
+            if (model.verificationCurrent(request)) {
+                model.dismissBiliVerification(request)
+                request.onVerified()
+            }
+        }) }
+}
+
+@Composable
+internal fun VerificationDialog(title: String, browser: VerificationBrowser, cookieTarget: String,
+                                dismiss: () -> Unit, verify: suspend (String,String,() -> Boolean) -> Boolean,
+                                resume: () -> Unit) {
     val scope = rememberCoroutineScope()
-    val manager = remember { CookieManager.getInstance() }
-    var ready by remember { mutableStateOf(false) }
-    var checking by remember { mutableStateOf(false) }
-    var done by remember { mutableStateOf(false) }
-    var pageOrigin by remember { mutableStateOf("正在加载 B 站官方验证页面…") }
-    var status by remember { mutableStateOf("请在下方页面中完成安全验证，通过后将自动返回并继续加载。") }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var userAgent by remember { mutableStateOf("") }
-    var pageSettled by remember { mutableIntStateOf(0) }
-
-    fun collectCookies(): String {
-        val merged = linkedMapOf<String, String>()
-        val targets = listOf(
-            "https://www.bilibili.com/",
-            "https://api.bilibili.com/",
-            "https://search.bilibili.com/",
-            "https://space.bilibili.com/",
-            request.url
-        )
-        for (target in targets) {
-            val raw = manager.getCookie(target).orEmpty()
-            for (part in raw.split(';')) {
-                val trimmed = part.trim()
-                val eq = trimmed.indexOf('=')
-                if (eq > 0) merged[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
-            }
-        }
-        return merged.entries.joinToString("; ") { "${it.key}=${it.value}" }
+    var check by remember { mutableStateOf<Job?>(null) }
+    var status by remember { mutableStateOf("") }
+    var finished by remember { mutableStateOf(false) }
+    var lastAuto by remember { mutableStateOf("") }
+    val revision = browser.revision
+    val ready = browser.ready
+    val checking = check != null
+    fun cancel() {
+        check?.cancel()
+        check = null
     }
-
-    fun tryComplete(manual: Boolean) {
-        if (checking || done) return
-        val cookie = collectCookies()
+    fun close() { finished = true; cancel(); dismiss() }
+    fun reload(switch: Boolean = false) {
+        cancel()
+        status = ""
+        lastAuto = ""
+        browser.refresh(switch)
+    }
+    fun submit(manual: Boolean) {
+        if (check != null || finished || !browser.ready || browser.revision != revision) return
+        val cookie = browser.cookies(cookieTarget)
         if (cookie.isBlank()) {
-            if (manual) status = "尚未检测到 B 站验证会话，请等待页面加载完成并完成验证后再试。"
+            if (manual) status = "尚未收到验证信息。请完成网页上的步骤，或切换页面模式重试。"
             return
         }
-        if (!manual && !cookie.contains("buvid3=", true) &&
-            !cookie.contains("bili_ticket=", true) && !cookie.contains("SESSDATA=", true)) {
-            return
+        if (!manual) {
+            if (cookie == lastAuto) return
+            lastAuto = cookie
         }
-        checking = true
-        if (manual) status = "正在复核验证状态…"
-        scope.launch {
+        status = if (manual) "正在向原服务核对…" else ""
+        val task = scope.launch(start=CoroutineStart.LAZY) {
+            val own = currentCoroutineContext().job
+            fun current() = own.isActive && !finished && browser.revision == revision && check === own
             try {
-                val ok = withContext(Dispatchers.IO) {
-                    model.completeBiliVerification(cookie, userAgent, request.query)
-                }
+                val result = withTimeoutOrNull(16_000) { verify(cookie,browser.userAgent,::current) }
                 ensureActive()
-                if (ok) {
-                    done = true
-                    status = "验证已通过，正在返回并重新加载…"
-                    val callback = request.onVerified
-                    model.dismissBiliVerification()
-                    callback()
-                } else if (manual) {
-                    status = "B 站仍提示需要验证，请在页面中完成滑块或安全校验后再点一次「我已完成验证」。"
+                if (!current()) return@launch
+                when {
+                    result == true -> { finished = true; resume() }
+                    result == null -> status = "验证超时，原页面已保留。请检查网络后重试。"
+                    manual -> status = "服务尚未确认，请完成网页上的验证后重试。也可以取消并返回原页面。"
                 }
-            } catch (ex: CancellationException) {
-                throw ex
-            } catch (ex: Exception) {
-                if (manual) status = ex.forUser()
-            } finally {
-                if (isActive && !done) checking = false
-            }
+            } catch (cancel: CancellationException) { throw cancel }
+            catch (e: Exception) { if (current() && manual) status = e.forUser() }
+            finally { if (check === own) check = null }
         }
+        check = task
+        task.start()
     }
 
-    DisposableEffect(Unit) {
-        manager.removeAllCookies { ready = true }
-        onDispose {
-            runCatching {
-                manager.removeAllCookies(null)
-                manager.flush()
-                WebStorage.getInstance().deleteAllData()
-            }
+    LaunchedEffect(ready,browser.settled,revision) {
+        if (!ready) return@LaunchedEffect
+        // A slider or an image challenge can complete without navigation.
+        // Never poll the provider with the same cookie repeatedly.
+        repeat(5) {
+            delay(if (it==0) 1_400L else 3_000L)
+            if (!finished) submit(false)
         }
     }
+    LaunchedEffect(revision) { if (browser.revision == revision) cancel() }
+    DisposableEffect(Unit) { onDispose { cancel() } }
 
-    LaunchedEffect(pageSettled, ready) {
-        if (!ready || pageSettled == 0 || done) return@LaunchedEffect
-        delay(900)
-        repeat(6) {
-            if (!isActive || done) return@LaunchedEffect
-            tryComplete(manual = false)
-            delay(1800)
-        }
-    }
-
-    Surface(Modifier.fillMaxSize().background(palette.background), color = palette.background) {
-        Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
-            BackHandler(enabled = !checking) { model.dismissBiliVerification() }
-            Head("B 站官方安全验证", { if (!checking) model.dismissBiliVerification() }) {
-                Tool(Icons.Outlined.Refresh, "刷新页面") {
-                    webViewRef?.reload()
-                }
-            }
-            Text(
-                pageOrigin,
-                Modifier.padding(horizontal = 16.dp, vertical = 2.dp),
-                style = typography.labelMedium,
-                color = palette.onSurfaceVariant
-            )
-            Text(
-                status,
-                Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
-                style = typography.bodySmall,
-                color = palette.onSurfaceVariant
-            )
-            if (checking || !ready) LinearProgressIndicator(Modifier.fillMaxWidth())
-            if (ready) {
-                AndroidView(
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            webViewRef = this
-                            val desktopUa =
-                                "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Mobile Safari/537.36"
-                            settings.userAgentString = desktopUa
-                            userAgent = desktopUa
-                            settings.javaScriptEnabled = true
-                            settings.domStorageEnabled = true
-                            settings.useWideViewPort = true
-                            settings.loadWithOverviewMode = true
-                            settings.builtInZoomControls = true
-                            settings.displayZoomControls = false
-                            settings.allowFileAccess = false
-                            settings.allowContentAccess = false
-                            settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                            manager.setAcceptCookie(true)
-                            manager.setAcceptThirdPartyCookies(this, true)
-                            webViewClient = object : WebViewClient() {
-                                override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
-                                    val uri = req.url ?: return true
-                                    val scheme = uri.scheme?.lowercase().orEmpty()
-                                    if (scheme != "https" && scheme != "http") return true
-                                    return !isAllowedBiliVerifyHost(uri.host.orEmpty())
-                                }
-
-                                override fun onPageFinished(view: WebView, url: String) {
-                                    pageOrigin = "当前页面 · ${url.label()}"
-                                    pageSettled++
-                                }
-                            }
-                            loadUrl(request.url)
-                        }
-                    },
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    onRelease = {
-                        webViewRef = null
-                        it.stopLoading()
-                        it.clearCache(true)
-                        it.destroy()
+    Dialog(onDismissRequest=::close,properties=DialogProperties(usePlatformDefaultWidth=false,
+        dismissOnClickOutside=false,securePolicy=SecureFlagPolicy.SecureOn)) {
+        val layout = LocalLayout.current
+        val compact = layout.height < 430.dp
+        Surface(Modifier.padding(if (compact) 4.dp else 10.dp).widthIn(max=840.dp).fillMaxWidth()
+            .heightIn(max=850.dp).fillMaxHeight(),shape=largeRadius,color=palette.surface) {
+            Column(Modifier.imePadding().padding(horizontal=12.dp,vertical=6.dp)) {
+                Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text(title,style=typography.titleMedium,maxLines=1,overflow=TextOverflow.Ellipsis)
+                        Text(browser.origin.ifBlank { "正在打开官方网站…" },style=typography.labelMedium,
+                            maxLines=1,overflow=TextOverflow.Ellipsis,color=palette.onSurfaceVariant)
                     }
-                )
-            } else {
-                Spacer(Modifier.weight(1f))
-            }
-            Row(
-                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                TextButton(
-                    onClick = { model.dismissBiliVerification() },
-                    enabled = !checking
-                ) { Text("取消") }
-                Action(
-                    if (checking) "正在核对验证…" else "我已完成验证",
-                    Icons.Outlined.VerifiedUser,
-                    primary = true,
-                    enabled = ready && !checking && !done,
-                    modifier = Modifier.weight(1f)
-                ) { tryComplete(manual = true) }
+                    TextButton({ reload(true) }) { Text(if (browser.desktop) "手机版" else "电脑版") }
+                    Tool(Icons.Outlined.Refresh,"刷新页面") { reload() }
+                }
+                browser.Content(Modifier.weight(1f).fillMaxWidth())
+                if (status.isNotBlank() || !compact) Text(
+                    status.ifBlank { "请在网页上完成验证，通过后将继续原操作。" },
+                    Modifier.padding(top=6.dp),style=typography.bodySmall,maxLines=if(compact) 1 else 3,
+                    overflow=TextOverflow.Ellipsis,color=palette.onSurfaceVariant)
+                Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(12.dp),
+                    verticalAlignment=Alignment.CenterVertically) {
+                    TextButton(onClick=::close) { Text("取消") }
+                    Button({ submit(true) },Modifier.weight(1f),enabled=ready && !checking && !finished) {
+                        if (checking) CircularProgressIndicator(Modifier.size(17.dp),strokeWidth=2.dp)
+                        Text("我已完成验证",maxLines=1,overflow=TextOverflow.Ellipsis)
+                    }
+                }
             }
         }
     }
 }
 
-internal fun isAllowedBiliVerifyHost(host: String): Boolean {
-    val clean = host.lowercase().trimEnd('.')
-    if (clean.isEmpty()) return false
-    val allowed = listOf(
-        "bilibili.com",
-        "hdslb.com",
-        "bilivideo.com",
-        "biliapi.net",
-        "b23.tv",
-        "geetest.com",
-        "gtimg.com",
-        "gtimg.cn"
-    )
-    return allowed.any { domain -> clean == domain || clean.endsWith(".$domain") }
+private val biliPages = setOf("bilibili.com","biliapi.net")
+private val biliResources = biliPages + setOf("hdslb.com","bilivideo.com","bilivideo.cn","biliimg.com",
+    "geetest.com","geevisit.com","geetest.network","gtimg.com","gtimg.cn","captcha.qq.com")
+private fun String.belongsTo(domains: Set<String>): Boolean {
+    val clean = lowercase().trimEnd('.')
+    return clean.isNotBlank() && clean.none { it <= ' ' || it in "\\/@:%" } &&
+        domains.any { clean == it || clean.endsWith(".$it") }
 }
+internal fun isAllowedBiliVerifyHost(host: String) = host.belongsTo(biliResources)
+internal fun secureVerificationUrl(uri: Uri): Boolean =
+    uri.scheme == "https" && uri.userInfo == null && (uri.port == -1 || uri.port == 443) &&
+        uri.encodedAuthority?.let { authority ->
+            val host = uri.host ?: return@let false
+            host.isNotBlank() && (authority.equals(host,true) || authority.equals("$host:443",true))
+        } == true
+internal fun biliTop(uri: Uri) = secureVerificationUrl(uri) && uri.host.orEmpty().belongsTo(biliPages)
+internal fun biliFrame(uri: Uri) = secureVerificationUrl(uri) && isAllowedBiliVerifyHost(uri.host.orEmpty())

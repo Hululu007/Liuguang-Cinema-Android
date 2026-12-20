@@ -12,6 +12,7 @@ import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -29,13 +30,38 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.Screen
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+/** After dismissing the touch keyboard, a focused editor can still ask the
+ * list to scroll it back into view over the result the user is revealing.
+ * Only release that editor after an actual show/hide cycle. */
+@Composable private fun Modifier.releaseFilterAfterIme(enabled: Boolean): Modifier {
+    if (!enabled) return this
+    val ime = WindowInsets.ime
+    val density = LocalDensity.current
+    val focus = LocalFocusManager.current
+    var editing by remember { mutableStateOf(false) }
+    LaunchedEffect(editing,ime,density) {
+        if (!editing) return@LaunchedEffect
+        snapshotFlow { ime.getBottom(density) }.first { it > 0 }
+        snapshotFlow { ime.getBottom(density) }.first { it == 0 }
+        if (editing) focus.clearFocus()
+    }
+    return onFocusChanged { editing=it.isFocused }
+}
 
 /** One visible section at a time. A search spans the whole page. Keep the
  * section strip outside the list so a long group never hides the way back. */
@@ -59,6 +85,7 @@ import kotlinx.coroutines.launch
     val searchLists = order.map { rememberLazyListState() }
     val topics = remember(page) { order.associateWith { FocusRequester() } }
     val searchBox = remember(page) { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
     val visible = model.screen == page
     LaunchedEffect(visible,layout.tv) {
         if (visible && layout.tv) {
@@ -89,6 +116,16 @@ import kotlinx.coroutines.launch
     BackHandler(model.screen == page && (searching || filtering)) { leaveSearch() }
     Column(Modifier.fillMaxSize()) {
         Head(page.title, { if (filtering || searching) leaveSearch() else back() }) {
+            // A floating control over the list intercepts taps on trailing switches
+            // and on the last chip of a horizontal picker in compact windows.
+            val current = if (searching) searchLists[order.indexOf(selected)] else activeList
+            if (!layout.tv && visible && current.canScrollBackward) {
+                FeedTopButton {
+                    scope.launch {
+                        if (layout.reduce) current.scrollToItem(0) else current.animateScrollToItem(0)
+                    }
+                }
+            }
             if (!layout.small || !searching) actions()
             if (filtering || searching) Tool(Icons.Outlined.Close,"结束搜索") { leaveSearch() }
             else if (!always) Tool(Icons.Outlined.Search,"查找选项") {
@@ -108,8 +145,10 @@ import kotlinx.coroutines.launch
             val width = (maxWidth - rail).coerceAtMost(820.dp)
             Row(Modifier.fillMaxSize(),horizontalArrangement=Arrangement.Center) {
                 if (split) {
-                    Column(Modifier.width(rail).fillMaxHeight().verticalScroll(rememberScrollState())
-                        .padding(start=layout.edge,end=6.dp,top=layout.gap,bottom=24.dp),
+                    FeedColumn(Modifier.width(rail).fillMaxHeight(),
+                        viewport=Modifier.testTag("settings-topics"),
+                        inside=Modifier.padding(start=layout.edge,end=6.dp,top=layout.gap,bottom=24.dp),
+                        enabled=model.screen == page,tvBack=!searching && !filtering,
                         verticalArrangement=Arrangement.spacedBy(6.dp)) {
                         groups.forEachIndexed { index,group ->
                             TopicButton(page,group,selected==group.id && !filtering,true,
@@ -144,17 +183,43 @@ import kotlinx.coroutines.launch
                                 groups.filter { it.matches(term,layout.tv) }.map { it.id }.toSet()
                             val related = if (page == Screen.Settings && filtering)
                                 SettingsDirectory.related(page,term,layout.tv) else emptyList()
-                            LazyColumn(Modifier.fillMaxSize().testTag("settings-list").imePadding()
+                            val firstHit = remember(page,key) { FocusRequester() }
+                            val relatedOnly = layout.tv && matches.isEmpty() && related.isNotEmpty()
+                            FeedList(Modifier.fillMaxSize().imePadding(),viewport=Modifier.testTag("settings-list")
                                 .then(if (layout.tv && split) Modifier.focusProperties {
                                     onExit = {
                                         if (requestedFocusDirection == androidx.compose.ui.focus.FocusDirection.Left)
                                             topics.getValue(selected).requestFocus()
                                     }
-                                }.focusGroup() else Modifier),state=list,
+                                }.focusGroup() else Modifier),state=list,enabled=key == selected && model.screen == page,
+                                tvBack=!searching && !filtering,topInHeader=true,
                                 verticalArrangement=Arrangement.spacedBy(layout.gap),
                                 contentPadding=PaddingValues(start=layout.edge,end=layout.edge,top=layout.gap,bottom=32.dp)) {
                                 if (always || searching) item("filter") {
-                                    Field("搜索设置",query,Modifier.testTag("settings-filter").focusRequester(searchBox),limit=50) { query=it }
+                                    val field = Modifier.testTag("settings-filter").focusRequester(searchBox)
+                                        .releaseFilterAfterIme(!layout.tv && visible && key==selected)
+                                    // A single-line editor may consume Down at the end of a query.
+                                    // On TV reveal the first cross-page hit before transferring focus.
+                                    val navigation = if (!relatedOnly) field else field.focusProperties {
+                                        down = firstHit
+                                    }.onPreviewKeyEvent { event ->
+                                        if (event.key != Key.DirectionDown || event.type != KeyEventType.KeyDown)
+                                            return@onPreviewKeyEvent false
+                                        keyboard?.hide()
+                                        if (list.layoutInfo.visibleItemsInfo.any { it.key == "related" }) {
+                                            firstHit.requestFocus()
+                                        } else {
+                                            scope.launch {
+                                                list.scrollToItem(1)
+                                                withFrameNanos { }
+                                                if (model.screen == page && selected == key && query.trim() == term &&
+                                                    list.layoutInfo.visibleItemsInfo.any { it.key == "related" })
+                                                    firstHit.requestFocus()
+                                            }
+                                        }
+                                        true
+                                    }
+                                    Field("搜索设置",query,navigation,limit=50) { query=it }
                                 }
                                 if (matches.isEmpty() && related.isEmpty()) item("empty") {
                                     Hint("本页没有匹配的设置，可在「我的」查找其他功能。")
@@ -163,10 +228,14 @@ import kotlinx.coroutines.launch
                                     if (related.isNotEmpty()) section("related") {
                                         Section("相关设置")
                                         Panel {
-                                            related.forEach { (target,topic) ->
-                                                Entry(topic.title,target.title + " · " + topic.hint,Icons.Outlined.Tune) {
-                                                    focus.clearFocus()
-                                                    model.openSetting(target,topic.id)
+                                            related.forEachIndexed { index,(target,topic) ->
+                                                val anchor = if (relatedOnly && index == 0)
+                                                    Modifier.focusRequester(firstHit) else Modifier
+                                                Box(anchor) {
+                                                    Entry(topic.title,target.title + " · " + topic.hint,Icons.Outlined.Tune) {
+                                                        focus.clearFocus()
+                                                        model.openSetting(target,topic.id)
+                                                    }
                                                 }
                                             }
                                         }

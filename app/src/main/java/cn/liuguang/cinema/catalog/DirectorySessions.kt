@@ -34,12 +34,26 @@ internal class DirectorySessions(private val context: Context) {
         active.forEach { it.close() }
     }
 
-    fun invalidate(key: String) = synchronized(live) {
-        live.remove(key)?.close()
+    fun invalidate(key: String, token: String?) = synchronized(live) {
+        // A failed call releases its lease before the caller sees the error.
+        // Another lane may already have opened a new connection for this key.
+        if (token != null && live[token]?.key == key) live.remove(token)?.close()
+    }
+
+    /** The archive may have copied preferences into static fields during init().
+     * Retire that generation after a real write. Live streams finish on their
+     * original connection and still participate in revocation and the slot cap. */
+    fun optionsChanged(group: String, keep: String?) = synchronized(live) {
+        val readers = live.values.filter { it.optionGroup == group && it.token != keep }
+        for (reader in readers) {
+            reader.retired = true
+            if (reader.active.isEmpty()) live.remove(reader.token)?.close()
+        }
     }
 
     suspend fun <T> use(key: String, stamp: Long, ephemeral: Boolean, native: Boolean = false,
-                        interactive: Boolean = false, api: String = "", call: suspend (IDirectory,String) -> T): T {
+                        interactive: Boolean = false, api: String = "", optionGroup: String? = null,
+                        call: suspend (IDirectory,String) -> T): T {
         // Only reviewed, non-private native components may run different spider APIs
         // at once. A slow catalog must not hold a playback slot while waiting its turn.
         val share = native && !ephemeral && api.isNotEmpty()
@@ -47,25 +61,29 @@ internal class DirectorySessions(private val context: Context) {
         val lock = locks[(lane.hashCode() and Int.MAX_VALUE) % locks.size]
         return lock.withLock {
             if (share && !interactive) byComponent[(key.hashCode() and Int.MAX_VALUE)%byComponent.size].withPermit {
-                connected(key,stamp,ephemeral,native,interactive,call)
-            } else connected(key,stamp,ephemeral,native,interactive,call)
+                connected(key,stamp,ephemeral,native,interactive,optionGroup,call)
+            } else connected(key,stamp,ephemeral,native,interactive,optionGroup,call)
         }
     }
 
     private suspend fun <T> connected(key: String,stamp: Long,ephemeral: Boolean,native: Boolean,
-                                      interactive: Boolean,call: suspend (IDirectory,String) -> T): T =
+                                      interactive: Boolean,optionGroup: String?,call: suspend (IDirectory,String) -> T): T =
         slots.withPermit {
             coroutineScope {
                 val job = currentCoroutineContext().job
                 val connection = synchronized(live) {
                     if (stamp != revision) throw UserProblem("片源或授权已变化，请重新选择")
-                    val current = live[key]?.takeIf { it.alive } ?: run {
-                        live.remove(key)?.close()
-                        if (live.size == limit) {
+                    // Index by token so a draining generation can coexist with its successor.
+                    val previous = live.values.firstOrNull { !it.retired && it.key == key }
+                    val current = previous?.takeIf { it.alive }?.let { live[it.token] } ?: run {
+                        if (previous != null) live.remove(previous.token)?.close()
+                        if (live.size >= limit) {
+                            // A live body can retain a lease after returning its query permit.
                             val idle = live.entries.firstOrNull { it.value.active.isEmpty() }
-                            if (idle != null) live.remove(idle.key)?.close()
+                                ?: throw UserProblem("正在使用的目录过多，请关闭其他播放后重试")
+                            live.remove(idle.key)?.close()
                         }
-                        Connection(native).also { it.open(); live[key] = it }
+                        Connection(native,key,optionGroup).also { it.open(); live[it.token] = it }
                     }
                     current.expiry?.cancel()
                     current.expiry = null
@@ -89,24 +107,25 @@ internal class DirectorySessions(private val context: Context) {
                             // The producer no longer occupies the API mutex.
                             // Keep its connection alive until the HTTP reader
                             // leaves, and cancel it on a session change.
-                            if (live[key] === connection && connection.alive) {
+                            if (live[connection.token] === connection && connection.alive) {
                                 connection.active.add(media.lease)
                                 media.lease.invokeOnCompletion {
-                                    release(key,connection,media.lease,!ephemeral)
+                                    release(connection,media.lease,!ephemeral)
                                 }
                             } else media.lease.cancel()
                         }
-                        release(key,connection,job,reusable)
+                        release(connection,job,reusable)
                     }
                 }
             }
         }
 
-    private fun release(key: String, connection: Connection, job: Job, reusable: Boolean) {
+    private fun release(connection: Connection, job: Job, reusable: Boolean) {
         synchronized(live) {
+            val key = connection.token
             connection.active.remove(job)
             if (live[key] !== connection || connection.active.isNotEmpty()) return
-            if (!reusable || !connection.alive) live.remove(key)?.close()
+            if (!reusable || connection.retired || !connection.alive) live.remove(key)?.close()
             else connection.expiry = cleanup.launch {
                 delay(300_000)
                 synchronized(live) {
@@ -117,9 +136,11 @@ internal class DirectorySessions(private val context: Context) {
         }
     }
 
-    private inner class Connection(private val native: Boolean) : ServiceConnection {
+    private inner class Connection(private val native: Boolean, val key: String, val optionGroup: String?) : ServiceConnection {
+        var retired = false
         val token = "catalog" + UUID.randomUUID().toString().replace("-", "")
         val remote = CompletableDeferred<IDirectory>()
+        @Volatile private var service: IDirectory? = null
         @Volatile var alive = true
         val active = mutableSetOf<Job>()
         var expiry: Job? = null
@@ -142,10 +163,15 @@ internal class DirectorySessions(private val context: Context) {
             alive = false
             expiry?.cancel()
             active.toList().forEach { it.cancel(CancellationException("Directory closed")) }
+            runCatching { service?.closeSession(token) }
+            service = null
             runCatching { context.unbindService(this) }
         }
         override fun onServiceConnected(name: ComponentName, binder: IBinder) {
-            if (alive) remote.complete(IDirectory.Stub.asInterface(binder))
+            if (!alive) return
+            val bound = IDirectory.Stub.asInterface(binder)
+            service = bound
+            if (alive) remote.complete(bound) else service = null
         }
         private fun stopped(reason: String) {
             alive = false

@@ -115,7 +115,7 @@ internal fun Long.broadcastDay(now: Long): String {
                 Tool(Icons.AutoMirrored.Outlined.AltRoute,"切换线路") { lines=true }
                 DropdownMenu(lines,{ lines=false }) {
                     channel.urls.indices.forEach { line ->
-                        DropdownMenuItem(text={ Text("线路 ${line+1}") },onClick={ lines=false; tune(line) })
+                        DropdownMenuItem(text={ Text(channel.lineName(line)) },onClick={ lines=false; tune(line) })
                     }
                 }
             }
@@ -134,7 +134,8 @@ internal fun Long.broadcastDay(now: Long): String {
                     Text(" 回到现在")
                 }
             }
-            LazyColumn(state = state,contentPadding = PaddingValues(bottom = if(layout.rail) 16.dp else phoneDockClearance)) {
+            FeedList(state=state,enabled=model.screen == Screen.Live,bottom=phoneDockClearance,tvBack=false,
+                contentPadding = PaddingValues(bottom = if(layout.rail) 16.dp else phoneDockClearance)) {
                 itemsIndexed(rows) { index, slot ->
                     if (index > 0 && currentDay != slot.start.broadcastDay(now) && rows[index-1].start.broadcastDay(now) != slot.start.broadcastDay(now)) {
                         Text(slot.start.broadcastDay(now),Modifier.padding(start = 12.dp,top = 16.dp,bottom = 6.dp),

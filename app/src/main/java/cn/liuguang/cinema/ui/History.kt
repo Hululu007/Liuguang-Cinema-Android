@@ -30,11 +30,11 @@ internal fun dateGroup(updated: Long, today: LocalDate, zone: ZoneId): String {
 }
 
 @Composable internal fun HistoryRow(model: CinemaModel, film: Film, resume: Resume, selecting: Boolean,
-    checked: Boolean, toggle: () -> Unit, remove: () -> Unit) {
+    checked: Boolean, toggle: () -> Unit, remove: () -> Unit, remoteOnly: Boolean = false, allowBatch: Boolean = true) {
     val info = when {
         film.site == "local" -> "本地文件"
         film.site == "direct" -> "媒体链接"
-        film.site == "bili" -> "哔哩哔哩"
+        film.site == "bili" -> if (remoteOnly) "B 站云端" else "哔哩哔哩"
         film.site == "download" -> "离线下载"
         film.site.startsWith("server:") -> "媒体服务器"
         else -> model.catalog.find(film.site)?.name ?: "片源已移除"
@@ -52,7 +52,8 @@ internal fun dateGroup(updated: Long, today: LocalDate, zone: ZoneId): String {
         .then(if (checked) Modifier.glass(radius,Optic.Control,palette.secondary.copy(.1f)) else Modifier)
         .semantics { if (selecting) selected = checked }
         .combinedClickable(role = Role.Button,onClickLabel = if (selecting) "选择" else "继续观看",
-            onLongClickLabel = "批量管理",onLongClick = toggle,onClick = { open() }).padding(vertical = 3.dp),
+            onLongClickLabel = if (remoteOnly || !allowBatch) null else "批量管理",
+            onLongClick = if (remoteOnly || !allowBatch) null else toggle,onClick = { open() }).padding(vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(11.dp)) {
         Box(Modifier.width(if (narrow) 100.dp else 126.dp).aspectRatio(1.52f).clip(radius)) {
             Artwork(film,true,Modifier.fillMaxSize(),edge = true)
@@ -70,14 +71,15 @@ internal fun dateGroup(updated: Long, today: LocalDate, zone: ZoneId): String {
             Text(caption,style = typography.labelMedium,color = if (resume.finished) palette.onSurfaceVariant else palette.secondary,
                 fontFamily = LocalFonts.current.family("time"),maxLines = 1,overflow = TextOverflow.Ellipsis)
         }
-        if (selecting) Checkbox(checked,{ toggle() })
+        if (remoteOnly) Tool(Icons.Outlined.Info,"查看详情") { model.open(film) }
+        else if (selecting) Checkbox(checked,{ toggle() })
         else {
             var menu by remember { mutableStateOf(false) }
             Box {
                 Tool(Icons.Outlined.MoreVert,"观看记录选项") { menu = true }
                 DropdownMenu(menu,{ menu = false }) {
-                    if (model.catalog.find(film.site) != null) DropdownMenuItem({ Text("查看详情") },{ menu = false; model.open(film) })
-                    DropdownMenuItem({ Text("批量管理") },{ menu = false; toggle() })
+                    if (film.site == "bili" || model.catalog.find(film.site) != null) DropdownMenuItem({ Text("查看详情") },{ menu = false; model.open(film) })
+                    if (allowBatch) DropdownMenuItem({ Text("批量管理") },{ menu = false; toggle() })
                     DropdownMenuItem({ Text("移除记录") },{ menu = false; remove() })
                 }
             }

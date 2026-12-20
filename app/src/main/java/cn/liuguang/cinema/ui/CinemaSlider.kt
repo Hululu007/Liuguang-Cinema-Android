@@ -15,6 +15,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.input.pointer.*
 import androidx.compose.ui.node.ModifierNodeElement
 import androidx.compose.ui.node.PointerInputModifierNode
@@ -117,6 +120,18 @@ private class RailEventNode(var contact: RailContact,var cancel: State<()->Unit>
     val alpha = if (enabled) 1f else .45f
     val fraction = railFraction(value,range)
     val zero = if (range.start < 0f && range.endInclusive > 0f) railFraction(0f,range) else 0f
+    val manager = LocalFocusManager.current
+    val remote = if (media || !LocalLayout.current.tv) Modifier else Modifier.onPreviewKeyEvent {
+        val direction = when (it.key) {
+            Key.DirectionUp -> FocusDirection.Up
+            Key.DirectionDown -> FocusDirection.Down
+            else -> return@onPreviewKeyEvent false
+        }
+        // UP and DOWN navigate between settings. Material otherwise changes
+        // the current slider, trapping remotes in subtitle and comment panels.
+        if (it.type == KeyEventType.KeyDown) manager.moveFocus(direction)
+        true
+    }
     Slider(value = if (value.isFinite()) value.coerceIn(range) else range.start,
         onValueChange = { next ->
             if (next.isFinite()) {
@@ -124,7 +139,7 @@ private class RailEventNode(var contact: RailContact,var cancel: State<()->Unit>
                 change(next.coerceIn(range))
             }
         },
-        modifier = modifier.heightIn(min=48.dp).focusRing(glassPill,stationary=true)
+        modifier = modifier.then(remote).heightIn(min=48.dp).focusRing(glassPill,stationary=true)
             .then(RailEvents(contact,cancel))
             .interactiveFrames(direct && LocalInteractiveFrames.current)
             .semantics {

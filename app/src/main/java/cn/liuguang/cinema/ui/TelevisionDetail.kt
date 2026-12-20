@@ -69,14 +69,15 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
             } else back.requestFocus()
         }
     }
-    val remote = Modifier.onPreviewKeyEvent { event ->
-        if(sheet!=null || ep==null || !restoring || event.type!=KeyEventType.KeyDown) false
+    val remote = Modifier.tvRelease(film.identity,enabled=restoring && ep!=null) {
+        sheet=if(size>1) TvSheet.Episodes else TvSheet.Synopsis
+    }.onPreviewKeyEvent { event ->
+        if(sheet!=null || ep==null || !restoring) false
         else when(event.nativeKeyEvent.keyCode) {
             NativeKey.KEYCODE_MEDIA_PLAY,NativeKey.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                if(event.nativeKeyEvent.repeatCount==0) start()
+                if(event.type==KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount==0) start()
                 true
             }
-            NativeKey.KEYCODE_MENU -> { if(size>1) sheet=TvSheet.Episodes else sheet=TvSheet.Synopsis; true }
             else -> false
         }
     }
@@ -113,7 +114,7 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                         verticalArrangement=Arrangement.spacedBy(12.dp),horizontalArrangement=Arrangement.spacedBy(14.dp)) {
                         when {
                             state.loading -> CircularProgressIndicator(Modifier.size(46.dp),color=pearl)
-                            state.error.isNotEmpty() -> TvCommand("重试",Icons.Outlined.Refresh,primary=true) { model.open(film) }
+                            state.error.isNotEmpty() -> TvCommand(if(state.error == cn.liuguang.cinema.data.BiliDirectory.verification) "前往验证" else "重试",Icons.Outlined.Refresh,primary=true) { model.retryDetail(film) }
                             ep!=null -> {
                                 val label = when {
                                     model.store.flag("resume",true) && saved.position>0 && !saved.finished -> "续看  "+formatTime(saved.position)

@@ -30,12 +30,22 @@ class Vault(context: Context) {
                              val cleanup:List<String> = emptyList())
     private val requests = Channel<Write>(Channel.UNLIMITED)
     val syncChanges = MutableStateFlow(0L)
+    internal val historyChanges = MutableStateFlow(0L)
     val syncedPreferences = MutableStateFlow(0L)
     private val memory = mutableMapOf<String, String>()
     val errors = MutableStateFlow("")
     val revision = MutableStateFlow(0L)
+    internal val syncRevision = MutableStateFlow(0L)
+    // Stopping the transport need not discard an already accepted local seek.
+    // A grant change, unpair or private session does invalidate pending work.
+    @Volatile internal var historyGrantRevision = 0L
+        private set
     internal val roomRevision = MutableStateFlow(0L)
     internal val libraryRevision = MutableStateFlow(0L)
+    internal val biliLibrary = BiliMediaLibrary(this,io)
+    // One in-memory authority per vault. Temporary QA profiles, signed-in
+    // profiles and private guests must not borrow each other's proof.
+    internal val biliDirectory by lazy { BiliDirectory() }
     internal val episodeOrders = EpisodeOrders(this)
     private val positions = VaultIndex(this,{ string("progress","{}") },::ProgressIndex)
     private val watched = VaultIndex(this,{ string("history","[]") },::SavedFilms)
@@ -51,6 +61,9 @@ class Vault(context: Context) {
     // restarting logins. No credential or identifier is placed in a StateFlow.
     val driveRevision = MutableStateFlow(0L)
     val biliRevision = MutableStateFlow(0L)
+    // Covers every input to a directory account bridge, including a brief switch
+    // to private mode. A call started before a revoke must never become live again.
+    internal val siteAccountRevision = MutableStateFlow(0L)
     internal fun loginRevision(site: LoginSite) =
         if (site == LoginSite.BILI) biliRevision.value else driveRevision.value
     private val key: SecretKey by lazy {
@@ -73,7 +86,11 @@ class Vault(context: Context) {
                 try {
                     save(name, value)
                     // Never discard a v1 field before the complete v2 record is durable.
-                    if (cleanup.isNotEmpty() && read(name)==value) cleanup.forEach { file(it).delete() }
+                    if (cleanup.isNotEmpty()) {
+                        val committed = read(name) == value
+                        if (name == BiliVaultRecord.KEY) check(committed)
+                        if (committed) cleanup.forEach { file(it).delete() }
+                    }
                     failed -= name
                 }
                 catch (_: Exception) {
@@ -86,6 +103,7 @@ class Vault(context: Context) {
     suspend fun flush(name: String = "") {
         val result = CompletableDeferred<Unit>()
         val durable=ChoiceRecord.key(name).let { id -> when {
+            id in BiliVaultRecord.fields -> BiliVaultRecord.KEY
             id in preferences -> ChoiceRecord.PREFIX+id
             id in workChoices -> ChoiceRecord.PREFIX+ChoiceRecord.groups.getValue(id).dropLast(1)
             else -> name
@@ -179,6 +197,8 @@ class Vault(context: Context) {
     }
     @Synchronized fun string(name: String, fallback: String = ""): String {
         val id=ChoiceRecord.key(name)
+        if (id == BiliVaultRecord.KEY) return fallback
+        if (id in BiliVaultRecord.fields && id !in memory) biliSnapshot()
         val value=memory.getOrPut(id) {
             try { initial(id) } catch (_: Exception) { errors.value = "无法读取本机加密数据，请核对系统密钥"; "" }
         }
@@ -278,18 +298,72 @@ class Vault(context: Context) {
             syncChanges.value++
         } else {
             stage(name,text)
-            if (name in setOf("history","favorites","repos")) syncChanges.value++
+            if (name == "favorites" || name == "repos") syncChanges.value++
         }
     }
     @Synchronized internal fun stage(name: String, text: String) {
-        check(name !in preferences && name !in workChoices)
-        if (name == "bili.session" && text.isEmpty()) SiteAccounts.signedOut(this)
+        check(name !in preferences && name !in workChoices && name != BiliVaultRecord.KEY)
+        if (name in BiliVaultRecord.fields) {
+            if (name == BiliVaultRecord.SESSION && text.isEmpty()) SiteAccounts.signedOut(this)
+            replaceBili(biliSnapshot().withField(name,text))
+            return
+        }
         queue(name,text)
         publish(name,text)
     }
-    private fun publish(name: String, text:String) {
-        val changed = memory.put(name,text) != text
+    private fun biliSnapshot(): BiliVaultRecord {
+        if (BiliVaultRecord.SESSION in memory) return BiliVaultRecord(
+            memory.getValue(BiliVaultRecord.PROFILE), memory.getValue(BiliVaultRecord.SESSION),
+            memory.getValue(BiliVaultRecord.SYNC))
+        val value = try {
+            BiliVaultRecord.read(read(BiliVaultRecord.KEY)) { field ->
+                try { read(field) } catch (_: Exception) {
+                    // A broken optional legacy sync field cannot discard a valid login.
+                    errors.value = "无法读取本机加密数据，请核对系统密钥"
+                    ""
+                }
+            }
+        }
+        catch (_: Exception) {
+            errors.value = "无法读取本机加密数据，请核对系统密钥"
+            BiliVaultRecord()
+        }
+        cacheBili(value)
+        return value
+    }
+    private fun cacheBili(value: BiliVaultRecord) {
+        memory[BiliVaultRecord.PROFILE] = value.profile
+        memory[BiliVaultRecord.SESSION] = value.session
+        memory[BiliVaultRecord.SYNC] = value.sync
+    }
+    @Synchronized internal fun signOutBili() {
+        SiteAccounts.signedOut(this)
+        replaceBili(BiliVaultRecord())
+    }
+    @Synchronized internal fun replaceBili(value: BiliVaultRecord) {
+        val before = biliSnapshot()
+        // Even logout leaves an authenticated empty record. An interrupted
+        // legacy cleanup must never resurrect the old login after a restart.
+        queue(BiliVaultRecord.KEY,value.encode(),BiliVaultRecord.fields)
+        cacheBili(value)
+        if (value.session != before.session)
+            announce(BiliVaultRecord.SESSION,value.session,before.session)
+        if (value.profile != before.profile)
+            announce(BiliVaultRecord.PROFILE,value.profile,before.profile,value.changedOwner(before))
+        if (value.sync != before.sync)
+            announce(BiliVaultRecord.SYNC,value.sync,before.sync)
+    }
+    private fun publish(name: String, text: String) {
+        announce(name,text,memory.put(name,text))
+    }
+    private fun announce(name: String, text: String, previous: String?, biliOwnerChanged: Boolean = false) {
+        val changed = previous != text
         if (changed) {
+            if (name == "private" || name == "bili.session" || name == "bili.sync" || biliOwnerChanged)
+                biliLibrary.invalidate()
+            if (name == "link.scopes" || name == "link.enabled" || name == "private") syncRevision.value++
+            if (name == "link.scopes" || name == "private" || name == "link.peer" && text.isEmpty())
+                historyGrantRevision++
             when (name) {
                 "private", "dm.cache", "comments.dandan", "comments.dandan.relay" -> commentArchive.invalidate()
                 ChoiceRecord.ORDERS -> episodeOrders.invalidate()
@@ -301,9 +375,18 @@ class Vault(context: Context) {
                 "progress", "history", "favorites", "private", "resume" -> libraryRevision.value++
             }
         }
+        if (changed && (name == "bili.session" || name == "private" || biliOwnerChanged)) biliDirectory.clearSession()
+        if (changed && biliOwnerChanged) {
+            BiliClient.clearCache()
+            biliRevision.value++
+            siteAccountRevision.value++
+        }
         if (changed) when (name) {
             "bili.session" -> biliRevision.value++
             "accounts", "account.defaults" -> driveRevision.value++
+        }
+        if (changed) when (name) {
+            "bili.session", "accounts", "account.defaults", "private", SiteAccounts.KEY -> siteAccountRevision.value++
         }
         if (changed) when (name) {
             "history", "favorites", "downloads", "accounts", "bili.session", "bili.profile", "private" ->
@@ -320,22 +403,51 @@ class Vault(context: Context) {
     fun json(name: String) = JSONObject(string(name, "{}"))
     fun array(name: String) = JSONArray(string(name, "[]"))
     @Synchronized fun update(name: String, action: (JSONObject) -> Unit) = put(name, json(name).also(action))
-    fun resume(film: Film, episode: String = ""): Resume = progressIndex().read(film.identity,episode)
+    fun resume(film: Film, episode: String = ""): Resume {
+        val progress = progressIndex()
+        if (film.site == "bili") biliLibrary.resume(film,episode,progress.updated(film.identity))?.let { return it }
+        return progress.read(film.identity,episode)
+    }
+    // Local saves and linked updates share the same retention rules. A late
+    // but visible work must retain its resume point even at the global limit.
+    internal fun trimProgress(progress: JSONObject, history: List<JSONObject>, changed: Set<String>) {
+        if (progress.length() <= 30) return
+        fun updated(key: String) = progress.optJSONObject(key)?.optLong("updated") ?: 0L
+        fun currentEpisode(key: String) = progress.optJSONObject(key)?.text("episode")
+            ?.takeIf { it.isNotEmpty() }?.let { key + ":" + it.sha256() }
+        val episodes = progress.keys().asSequence().filter { ':' in it && it.substringBefore(':') in changed }
+            .groupBy { it.substringBefore(':') }
+        for ((key,marks) in episodes) if (marks.size > 30) {
+            val current = currentEpisode(key)
+            marks.sortedWith(compareByDescending<String> { it == current }.thenByDescending(::updated))
+                .drop(30).forEach(progress::remove)
+        }
+        if (progress.length() > 2200) {
+            val visible = history.mapTo(mutableSetOf()) { it.text("identity") }
+            val keep = visible.toMutableSet()
+            visible.mapNotNullTo(keep,::currentEpisode)
+            // A stale key for a work outside the history window must not
+            // displace a visible series' episodes just because it is newer.
+            progress.keys().asSequence().filterNot { it in keep }
+                .sortedWith(compareBy<String> { it.substringBefore(':') in visible }.thenBy(::updated))
+                .take(progress.length() - 2200).toList().forEach(progress::remove)
+        }
+    }
     @Synchronized fun record(play: Playback, position: Long, duration: Long, completed: Boolean? = null) {
         if (play.live || position < 0 || play.film.site.startsWith("ephemeral:") || flag("private")) return
         val key = play.film.identity
-        val now = System.currentTimeMillis()
+        val progress = json("progress")
+        val now = ChoiceRecord.next(progress.optJSONObject(key)?.optLong("updated") ?: 0L)
         val last = Resume(play.currentLine.name, play.episode.name, position, duration.coerceAtLeast(0),completed).json().put("updated",now)
-        update("progress") { progress ->
-            progress.put(key, last).put(play.historyKey, last)
-            progress.keys().asSequence().filter { it.startsWith(key + ":") }
-                .sortedByDescending { progress.optJSONObject(it)?.optLong("updated") ?: 0L }.drop(30).toList().forEach(progress::remove)
-            if (progress.length() > 2200) progress.keys().asSequence()
-                .sortedBy { progress.optJSONObject(it)?.optLong("updated") ?: 0L }
-                .take(progress.length() - 2200).toList().forEach(progress::remove)
-        }
-        val history = array("history").objects().filterNot { it.text("identity") == key }.take(299)
-        put("history", JSONArray(listOf(play.film.bookmark().put("identity", key).put("updated",now)) + history))
+        val history = listOf(play.film.bookmark().put("identity", key).put("updated",now)) +
+            array("history").objects().filterNot { it.text("identity") == key }.take(299)
+        progress.put(key, last).put(play.historyKey, last)
+        trimProgress(progress,history,setOf(key))
+        put("progress",progress)
+        put("history", JSONArray(history))
+        // Remote progress uses stage(), never this local playback signal.
+        if (play.film.site == "bili") biliLibrary.played(play,position,duration,completed)
+        if (play.film.site.length == 64 && cn.liuguang.cinema.link.SyncRow.portableId(play.film.id)) historyChanges.value++
     }
     @Synchronized fun removeBookmarks(key: String, ids: Set<String>) {
         require(key == "history" || key == "favorites")
@@ -348,9 +460,11 @@ class Vault(context: Context) {
     @Synchronized fun toggleFavorite(film: Film) {
         if (film.isCatalogAction || film.isCatalogFolder) return
         val items = array("favorites").objects().toMutableList()
-        if (!items.removeAll { it.text("identity") == film.identity })
+        val adding = !items.removeAll { it.text("identity") == film.identity }
+        if (adding)
             items.add(0, film.bookmark().put("identity", film.identity).put("updated",System.currentTimeMillis()))
         put("favorites", JSONArray(items))
+        if (adding && film.site == "bili") biliLibrary.added(film)
     }
     fun bookmarked(name: String) = if (name == "history" || name == "favorites") savedFilms(name).films
         else array(name).objects().mapNotNull(DetailIdentity::bookmark)
@@ -361,11 +475,15 @@ object CinemaData {
         private set
     lateinit var catalog: Catalog
         private set
-    val ready: Boolean get() = ::vault.isInitialized
+    val ready: Boolean get() = ::catalog.isInitialized
+    @Synchronized internal fun localVault(context: Context): Vault {
+        if (!::vault.isInitialized) vault = Vault(context.applicationContext)
+        return vault
+    }
     @Synchronized fun initialize(context: Context) {
-        if (::vault.isInitialized) return
+        if (ready) return
         val app = context.applicationContext
-        vault = Vault(app)
+        localVault(app)
         Net.lookup.configure(vault.string(PublicLookup.KEY))
         CoverArt.installImageLoader(app)
         catalog = Catalog(app, vault)

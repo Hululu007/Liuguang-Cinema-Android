@@ -26,8 +26,8 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
 
     /** Read the public configuration only after the user has reviewed the counts and destinations. */
     suspend fun restore(store: Vault, catalog: Catalog): Report = withContext(Dispatchers.IO) {
-        val existing = catalog.entries.value.map { it.origin }.toSet()
-        val missing = repositories.filterNot { it.id in existing }
+        val existing = catalog.entries.value.mapTo(mutableSetOf()) { linkAddress(it.origin) }
+        val missing = repositories.filterNot { linkAddress(it.id) in existing }.distinctBy { linkAddress(it.id) }
         val imports = mutableListOf<Repository>()
         var used = 0L
         for (group in missing.chunked(3)) {
@@ -41,7 +41,7 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
         }
         ensureActive()
         val added = if (imports.isEmpty()) 0 else catalog.appendLinked(imports,announce = true)
-        val allowed = catalog.sites().associateBy { it.hash }
+        val allowed = catalog.linkedSites()
         val result = synchronized(store) {
             var applied = added
             var pending = missing.size - added
@@ -66,14 +66,14 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
                 val progress = if (kind == HISTORY) store.json("progress") else JSONObject()
                 var updates = 0
                 for (row in incoming.sortedByDescending { it.at }) {
-                    val site = allowed[row.site]
+                    val site = allowed.incoming(row.site)
                     if (site == null) { pending++; continue }
-                    val key = row.filmId
+                    val key = row.copy(site=site.hash).filmId
                     val old = current[key]
                     if (old != null && (kind == FAVORITES || old.optLong("updated",1) >= row.at)) continue
                     // Adding an older archive must not evict existing items at the history limit.
                     if (old == null && kind == HISTORY && current.size >= 300) { pending++; continue }
-                    val book = old ?: Film(row.site,row.id,row.title,publicOnly = site.publicOnly).bookmark().put("identity",key)
+                    val book = old ?: Film(site.hash,row.id,row.title,publicOnly = site.publicOnly).bookmark().put("identity",key)
                     current[key] = book.put("updated",row.at)
                     if (kind == HISTORY) {
                         val last = Resume(row.line,row.episode,row.position,row.duration).json().put("updated",row.at)
@@ -149,22 +149,22 @@ internal data class PortableLibrary(val rows: List<SyncRow>,val choices: Map<Str
         }
         fun capture(store: Vault, catalog: Catalog): PortableLibrary {
             val repos = catalog.entries.value
-            val sites = repos.flatMap { it.sites }.mapTo(mutableSetOf()) { it.hash }
+            val sites = catalog.linkedSites()
             val now = System.currentTimeMillis()
             val out = mutableListOf<SyncRow>()
             repos.asSequence().filter { SyncRow.publicRepository(it.origin) }.take(80).forEach {
-                val row = SyncRow(REPOS,it.origin,1,title = it.name)
+                val row = SyncRow(REPOS,linkAddress(it.origin),1,title = it.name)
                 if (row.valid(REPOS,now)) out += row
             }
             val prefs = synchronized(store) {
                 for ((kind,name) in listOf(HISTORY to "history", FAVORITES to "favorites")) {
                     val progress = if (kind == HISTORY) store.json("progress") else JSONObject()
                     for (entry in store.array(name).objects().take(if (kind == HISTORY) 300 else 2000)) {
-                        if (entry.text("site") !in sites) continue
+                        val linked = sites.outgoing(entry.text("site")) ?: continue
                         val p = Resume.read(progress.optJSONObject(entry.text("identity")))
                         val row = SyncRow(kind,entry.text("vod_id"),entry.optLong("updated",1),entry.text("site"),
                             entry.text("vod_name"),p.line,p.episode,p.position,p.duration)
-                        if (row.valid(kind,now) && row.filmId == entry.text("identity")) out += row
+                        if (row.valid(kind,now) && row.filmId == entry.text("identity")) out += row.copy(site=linked)
                     }
                 }
                 fields.filter { ChoiceRecord.key(it)==it && it!="intro" && it!="outro" }

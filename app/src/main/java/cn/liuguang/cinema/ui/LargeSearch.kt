@@ -3,7 +3,6 @@ package cn.liuguang.cinema.ui
 import android.view.KeyEvent as NativeKey
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.material.icons.Icons
@@ -15,7 +14,6 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
@@ -37,7 +35,7 @@ import cn.liuguang.cinema.data.*
             Text("搜索范围",Modifier.weight(1f),style=typography.titleMedium,fontWeight=FontWeight.Bold)
             Text(sites.size.toString(),style=typography.bodyMedium,color=palette.onSurfaceVariant)
         }
-        LazyColumn(Modifier.weight(1f).focusGroup(),state,contentPadding=PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(7.dp)) {
+        FeedList(Modifier.weight(1f),state,contentPadding=PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(7.dp)) {
             items(sites.size+1,key={ sites.getOrNull(it-1)?.hash ?: "all" }) { index ->
                 val site = sites.getOrNull(index-1)
                 val chosen = index==selectedIndex
@@ -61,25 +59,26 @@ import cn.liuguang.cinema.data.*
 @Composable internal fun TvSearchHit(model:CinemaModel,group:SearchGroup,modifier:Modifier=Modifier,feature:Boolean=false) {
     val film = group.film
     val many = group.choices.size>1
-    val origin = model.catalog.find(film.site)?.name.orEmpty()
+    val site = model.catalog.find(film.site)
+    val target = film.target(site)
+    val origin = site?.name.orEmpty()
     var sources by remember(film.identity) { mutableStateOf(false) }
-    val open = { model.open(film) }
-    Column(modifier.testTag("tv-search-result").tvConfirm(many,film.identity,open) { sources=true }
-        .onPreviewKeyEvent { event ->
-            val native=event.nativeKeyEvent
-            when (native.keyCode) {
-                NativeKey.KEYCODE_MENU -> if (!many) false else {
-                    if (event.type==KeyEventType.KeyUp && !native.isCanceled) sources=true
-                    true
-                }
-                NativeKey.KEYCODE_MEDIA_PLAY,NativeKey.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                    if (event.type==KeyEventType.KeyUp && !native.isCanceled) model.open(film,playNow=true)
-                    true
-                }
-                else -> false
-            }
-        }.focusRing(radius,Optic.Card).clip(radius).glass(radius,Optic.Card)
-        .clickable(role=Role.Button,onClickLabel="打开详情",onClick=open)) {
+    val card = modifier.testTag("tv-search-result")
+        .tvRelease(film.identity,enabled=!sources,accepts={
+            it==NativeKey.KEYCODE_MEDIA_PLAY || it==NativeKey.KEYCODE_MEDIA_PLAY_PAUSE
+        }) {
+            if (model.screen==Screen.Search && film.target(model.catalog.find(film.site))==CatalogTarget.Video)
+                model.open(film,playNow=true)
+        }
+    if (!many && target.tool) {
+        SearchTool(model,film,target,origin,card)
+        return
+    }
+    val open = { if (target.tool) sources=true else model.open(film) }
+    Column(card.tvConfirm(many,film.identity,open) { sources=true }
+        .tvRelease(film.identity,enabled=many && !sources) { sources=true }
+        .focusRing(radius,Optic.Card).clip(radius).glass(radius,Optic.Card)
+        .clickable(role=Role.Button,onClickLabel=if (target.tool) "选择来源" else "打开详情",onClick=open)) {
         if (feature) TvMatch(film,origin,group.choices.size)
         else CompactResult(group,origin)
     }
@@ -141,11 +140,20 @@ import cn.liuguang.cinema.data.*
     CinemaSheet(group.film.name,close) {
         val first = remember { FocusRequester() }
         if (tv) TvInitialFocus(first)
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false).testTag("search-choices"),contentPadding=PaddingValues(5.dp)) {
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),viewport=Modifier.testTag("search-choices"),
+            tvBack=false,contentPadding=PaddingValues(5.dp)) {
             itemsIndexed(group.choices,key={_,it->it.identity}) { index,choice ->
                 Box(if(index==0) Modifier.focusRequester(first) else Modifier) {
                     val label=labels.getValue(choice.identity)
-                    Entry(label.name,label.description,Icons.Outlined.Movie) {
+                    val target=choice.target(model.catalog.find(choice.site))
+                    val note=if (target.tool) listOf(target.label,label.description)
+                        .filter(String::isNotBlank).joinToString(" · ") else label.description
+                    Entry(label.name,note,when (target) {
+                        CatalogTarget.Action -> Icons.Outlined.Tune
+                        CatalogTarget.Folder -> Icons.Outlined.Folder
+                        CatalogTarget.Wallpaper -> Icons.Outlined.Photo
+                        else -> Icons.Outlined.Movie
+                    }) {
                         close()
                         model.open(choice)
                     }

@@ -34,6 +34,12 @@ class WebMediaDeviceTest {
                 override fun dispatch(request: RecordedRequest): MockResponse =
                     if (request.path == "/watch") MockResponse().setHeader("Content-Type","text/html; charset=utf-8")
                         .setHeader("Cache-Control","no-store").setBody("<!doctype html><body>$body</body>")
+                    else if (request.path in setOf("/frame/hidden","/frame/form","/frame/player","/skip/player")) {
+                        val form = if (request.path == "/frame/form") "<form><input type=password></form>" else ""
+                        val filename = if (request.path == "/frame/player") "chosen.mp4" else "wrong.mp4"
+                        MockResponse().setHeader("Content-Type","text/html; charset=utf-8").setHeader("Cache-Control","no-store")
+                            .setBody("<!doctype html><body>$form<video width=160 height=90 data-src='$filename'></video></body>")
+                    }
                     else if (request.path == "/slow.js") {
                         requested.complete(Unit)
                         release.await(10, TimeUnit.SECONDS)
@@ -99,6 +105,12 @@ class WebMediaDeviceTest {
 
     @Test fun unrelatedResourceErrorsStillAllowThePlayer() {
         localPage("""<script src="/not-found.js"></script><video data-src="/ok.m3u8"></video>""","/ok.m3u8")
+    }
+
+    @Test fun onlyVisibleSameOriginPlayerFramesCanSupplyRelativeMedia() {
+        localPage("""<style>iframe{width:220px;height:120px;position:absolute;top:0;left:0}</style>
+            <iframe src="/frame/hidden" style="display:none"></iframe><iframe src="/frame/form"></iframe>
+            <iframe src="/skip/player"></iframe><iframe src="/frame/player"></iframe>""","/frame/chosen.mp4")
     }
 
     @Test fun ignoresExcludedFirstCandidateAndFindsDelayedAudio() {

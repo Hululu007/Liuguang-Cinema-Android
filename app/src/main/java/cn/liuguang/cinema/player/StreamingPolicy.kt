@@ -110,7 +110,7 @@ class StreamRetry(private val underPressure: () -> Boolean) : DefaultLoadErrorHa
         val status = (ex as? HttpDataSource.InvalidResponseCodeException)?.responseCode
         if (status != null && status !in setOf(408, 429, 500, 502, 503, 504)) return C.TIME_UNSET
         if (generateSequence<Throwable>(ex) { it.cause }.take(12).any { it is SSLException ||
-                it is CancellationException || it is cn.liuguang.cinema.data.DiscProblem ||
+                it is CancellationException || it is cn.liuguang.cinema.data.DiscProblem || it is MediaDocumentFailure ||
                 it is java.io.InterruptedIOException && it !is java.net.SocketTimeoutException }) return C.TIME_UNSET
         if (super.getRetryDelayMsFor(loadErrorInfo) == C.TIME_UNSET) return C.TIME_UNSET
         return minOf(5600L, 350L shl (loadErrorInfo.errorCount - 1).coerceIn(0,4))
@@ -122,7 +122,8 @@ object WarmCache {
     private lateinit var cache: SimpleCache
     private val process = UUID.randomUUID().toString()
     private val extensions = Regex("""(?i)\.(mp4|mkv|webm|mov|mp3|m4a|flac|ogg|aac|wav|m4v)$""")
-    fun eligible(item: Playback) = item.manifestMime() == null && !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
+    fun eligible(item: Playback) = item.siteMedia == null && item.driveMedia == null && item.cloudSource.isEmpty() &&
+        item.manifestMime() == null && !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
         !item.film.site.startsWith("server:") && !item.episode.url.contains('@') &&
         item.headers.isEmpty() && !item.film.site.startsWith("ephemeral:") && !item.episode.url.contains('?') &&
         !item.episode.url.contains('#') && extensions.containsMatchIn(item.episode.url)
@@ -184,7 +185,8 @@ object WarmCache {
     suspend fun preload(context: Context, play: Playback, options: PlaybackOptions, bytes: Long, reserveChecked: Boolean = false) = withContext(Dispatchers.IO) {
         if (!eligible(play) || !options.preload || options.weakNetwork && !reserveChecked || bytes !in 1..8L * 1024 * 1024 ||
             !unmetered(context) || context.cacheDir.usableSpace < 512L * 1024 * 1024) return@withContext false
-        val probe = ManifestProbe.forItem(play)
+        // A successful 200 document must never warm the media byte cache.
+        val probe = ManifestProbe.forItem(play,runCatching { CinemaData.catalog }.getOrNull())
         val data = source(context,play,options.agent,probe).createDataSource()
         val spec = DataSpec.Builder().setUri(play.episode.url.toUri()).setPosition(0)
             .setLength(bytes).build()
@@ -205,6 +207,9 @@ object WarmCache {
                     left -= read
                 }
                 left < bytes
+            } catch (error: java.io.IOException) {
+                if (MediaDocumentFailure.find(error) == null) throw error
+                false
             } finally { data.close() }
         }
     }

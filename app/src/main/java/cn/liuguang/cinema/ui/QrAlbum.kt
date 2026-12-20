@@ -37,47 +37,73 @@ internal object QrAlbum {
         private val app = context.applicationContext
         private var current: Uri? = null
         private var disposed = false
+        private var revision = 0L
         var stamp: String = ""
             private set
 
-        suspend fun prepare(code: LoginCode, site: String): Uri =
-            publish { now -> save(app,code,site,now) }
+        suspend fun prepare(code: LoginCode, site: String, reuse: Boolean = false): Uri {
+            if (reuse && code.content.isNotEmpty()) existing(code.content.sha256())?.let { return it }
+            return publish { now -> save(app,code,site,now) }
+        }
 
         // The caller has the user's consent to export this site's current code only.
-        suspend fun prepare(bitmap: Bitmap, site: String): Uri = publish { now ->
-            withContext(Dispatchers.IO) {
-                val copied = bitmap.copy(Bitmap.Config.ARGB_8888,false) ?: loginError()
-                try {
-                    val text = QrReader.read(copied) ?: throw UserProblem("二维码已变化，请重新扫码")
-                    write(app,copied,site,now,text)
-                } finally { copied.recycle() }
+        suspend fun prepare(bitmap: Bitmap, site: String, expectedDigest: String? = null): Uri {
+            if (expectedDigest != null) existing(expectedDigest)?.let { return it }
+            return publish { now ->
+                withContext(Dispatchers.IO) {
+                    val copied = bitmap.copy(Bitmap.Config.ARGB_8888,false) ?: loginError()
+                    try {
+                        val text = QrReader.read(copied) ?: throw UserProblem("二维码已变化，请重新扫码")
+                        if (expectedDigest != null && expectedDigest != text.sha256()) throw UserProblem("二维码已更新，请核对后重试")
+                        write(app,copied,site,now,text)
+                    } finally { copied.recycle() }
+                }
             }
+        }
+
+        // A second scan can use the same ticket. Never trust the filename or
+        // MediaStore row alone. A gallery can delete, edit or replace the copy.
+        private suspend fun existing(digest: String): Uri? {
+            val uri = current ?: return null
+            val start = revision
+            val valid = withContext(Dispatchers.IO) {
+                runCatching { QrReader.readImage(app,uri)?.sha256() == digest }.getOrDefault(false)
+            }
+            if (disposed || revision != start) throw CancellationException("Authorization changed")
+            return uri.takeIf { valid }
         }
 
         private suspend fun publish(create: suspend (Long) -> Uri): Uri {
             if (disposed) throw CancellationException("Authorization page closed")
-            // A gallery may consume or remove an earlier copy. Each explicit handoff
-            // publishes a fresh file. Keep its URI even when the host closes during I/O.
+            val start = ++revision
+            // An older completion cannot replace a new challenge. Keep the
+            // resulting URI for cleanup even when the host closes during I/O.
             return withContext(NonCancellable) {
                 val now = System.currentTimeMillis()
                 val created = create(now)
+                if (disposed || revision != start) {
+                    remove(created)
+                    throw CancellationException("Authorization changed")
+                }
                 val old = current
                 current = created
                 stamp = time(now)
                 if (old != null && old != created) remove(old)
-                if (disposed) {
-                    close()
-                    throw CancellationException("Authorization page closed")
-                }
                 // Give the client picker a chance to observe the new MediaStore row.
                 delay(220)
-                if (disposed) throw CancellationException("Authorization page closed")
+                if (disposed || revision != start) throw CancellationException("Authorization changed")
                 created
             }
         }
 
         fun close() {
             disposed = true
+            clear()
+        }
+
+        fun clear() {
+            revision++
+            stamp = ""
             val uri = current ?: return
             current = null
             remove(uri)

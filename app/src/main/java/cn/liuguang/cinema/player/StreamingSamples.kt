@@ -10,6 +10,7 @@ import androidx.media3.datasource.TransferListener
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 internal class StreamingSamples : TransferListener {
     private val window = TransferWindow()
+    val startup = StartupReserve()
     private val clock get() = android.os.SystemClock.elapsedRealtime()
     fun latest(now: Long) = window.latest(now)
     fun reset() = window.reset(clock)
@@ -27,6 +28,24 @@ internal class StreamingSamples : TransferListener {
 
     fun attach(factory: DataSource.Factory) = DataSource.Factory {
         factory.createDataSource().apply { addTransferListener(this@StreamingSamples) }
+    }
+}
+
+/** One automatic multi-rendition startup per network selection. A slow
+ * first segment can consume the normal start reserve before a lower step
+ * arrives. Never make a rebuffer, a seek, or an unknown link pay that cost. */
+internal class StartupReserve {
+    private var until = -1L
+    private var finished = false
+
+    fun ready(now: Long, sample: DeliveryMeter.Reading?, bitrate: Int, speed: Float, bufferedUs: Long): Boolean {
+        if (finished) return true
+        val pace = speed.takeIf { it.isFinite() && it in .25f..4f } ?: 1f
+        if (until < 0 && sample != null && !sample.stale && sample.bps.isFinite() &&
+            sample.bps > 0 && sample.bps < bitrate * pace * .92) until = now + 5_000
+        if (now < until && bufferedUs < (3_600_000 * pace).toLong()) return false
+        finished = true
+        return true
     }
 }
 

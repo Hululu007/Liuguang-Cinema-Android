@@ -8,13 +8,44 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 
-enum class SearchPhase { Queued, Running, Complete, Failed, Timeout, Verify }
+enum class SearchPhase { Queued, Running, Complete, Failed, Timeout, Verify, Expired, Forbidden }
+
+/** Local submission only. An edited draft or a different source subset is
+ * not another page of the user's original search, even with the same text. */
+internal class SearchSubmission(private val term: String, private val scope: String,
+                                selected: Set<String>, val revision: Long) {
+    private val subset = if (scope == CUSTOM_SCOPE) selected.toSet() else emptySet()
+    var bound = false
+    private var retired = false
+    fun retire() { retired = true }
+    fun matches(value: String, target: String, selected: Set<String>, access: Long) =
+        !retired && term == value && revision == access && scope == target && (scope != CUSTOM_SCOPE || subset == selected)
+}
+
 data class SiteProgress(
     val name: String, val page: Int, val phase: SearchPhase = SearchPhase.Queued,
     val found: Int = 0, val elapsedMs: Long = 0L, val alternate:String = ""
 ) {
     val waiting get() = phase == SearchPhase.Queued || phase == SearchPhase.Running
     val failed get() = !waiting && phase != SearchPhase.Complete
+}
+
+/** A verifier must return to the same failed row. A copied row with the
+ * same label, word and page can belong to a new search or a second attempt. */
+internal class SearchVerification private constructor(
+    val site: String, private val term: String, private val row: SiteProgress
+) {
+    val query = row.alternate.ifEmpty { term }
+    fun current(state: SearchState, draft: String) = state.keyword == term && draft.trim() == term &&
+        state.sites[site] === row
+    companion object {
+        fun pending(state: SearchState, site: String? = null): SearchVerification? {
+            val row = state.sites.entries.firstOrNull {
+                it.value.phase == SearchPhase.Verify && (site == null || site == it.key)
+            } ?: return null
+            return SearchVerification(row.key,state.keyword,row.value)
+        }
+    }
 }
 
 /** Main-dispatcher owner for one keyword, scope and catalog generation. Retry
@@ -62,6 +93,7 @@ internal class SearchBatch(
         sites.forEach { visit(it,refresh) }
     }
 
+    val active get() = lifetime.isActive
     fun cancel() { lifetime.cancel() }
 
     fun retry(site: Site): Boolean {
@@ -134,7 +166,11 @@ internal class SearchBatch(
                 ensureActive() // Do not publish a canceled query. An individually canceled site can be retried.
                 SearchPhase.Failed
             } catch (e: Exception) {
-                if (site.bili && e.message == BiliDirectory.verification) SearchPhase.Verify else SearchPhase.Failed
+                when (e) {
+                    is BiliVerificationNeeded -> SearchPhase.Verify
+                    is BiliPermissionProblem -> if (e.expired) SearchPhase.Expired else SearchPhase.Forbidden
+                    else -> SearchPhase.Failed
+                }
             }
             ensureActive()
             progress[key] = row.copy(phase=phase,found=count,alternate=used,elapsedMs=(clock()-started).coerceAtLeast(0))
@@ -152,6 +188,8 @@ internal class SearchBatch(
             results.isNotEmpty() -> ""
             pages.values.any { it == 1 } -> "本批未找到影片，可以继续搜索其他站点"
             progress.values.any { it.phase == SearchPhase.Verify } -> BiliDirectory.verification
+            progress.values.any { it.phase == SearchPhase.Expired } -> "哔哩哔哩登录已过期，请重新登录后再搜索"
+            progress.values.any { it.phase == SearchPhase.Forbidden } -> "当前哔哩哔哩账号没有访问权限"
             errors == progress.size -> "未能连接所选站点，请检查仓库和网络"
             else -> "没有找到相关影片，试试缩短片名或换一个站点"
         }

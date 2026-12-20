@@ -4,8 +4,6 @@ import android.Manifest
 import android.content.pm.PackageManager
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
@@ -25,7 +23,7 @@ internal enum class PermissionUse(val title: String, val purpose: String, val al
         "关闭悬浮提醒后，可以从通知栏或最近任务返回。"),
     Return("后台弹出界面","在「其他权限」中允许「后台弹出界面」，系统可能允许流光影院在授权成功后自动回到前台。此权限适用于整个应用。",
         "你可以保留关闭状态，点按完成通知或从最近任务返回。"),
-    Scanner("使用客户端扫一扫","此版本的客户端不接收直接授权链接。继续会将二维码存到相册，并打开官方客户端。请在客户端点「扫一扫」，再从相册选择刚保存的图片。",
+    Scanner("使用客户端扫一扫","继续会将当前二维码临时存入相册，并打开官方客户端首页。请点「扫一扫」，从相册选取刚保存的图片。需要再次扫码时，请先返回核对当前二维码。",
         "请勿转发，图片可能同步到云相册。Android 10 及以上会在本次授权结束时尝试清除临时图片。也可用另一台设备扫码。"),
     QrAlbum("保存授权二维码","旧版 Android 需要存储权限才能把这张二维码写入相册。二维码可用于授权，请勿转发，用完后请删除。",
         "也可以直接打开官方客户端，或用另一台设备扫码。"),
@@ -92,8 +90,8 @@ internal class PermissionGuide {
     val prompt = guide.current
     if (prompt != null) {
         Dialog(onDismissRequest = { guide.dismiss(prompt) }) {
-            Column(Modifier.widthIn(max=420.dp).fillMaxWidth().clip(largeRadius)
-                .background(palette.surface.copy(alpha=1f)).verticalScroll(rememberScrollState()).padding(22.dp),
+            FeedColumn(Modifier.widthIn(max=420.dp).fillMaxWidth().clip(largeRadius)
+                .background(palette.surface.copy(alpha=1f)),inside=Modifier.padding(22.dp),tvBack=false,
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text(prompt.use.title,style=typography.titleLarge,color=palette.onSurface)
                 Text(prompt.use.purpose,style=typography.bodyMedium,color=palette.onSurface)

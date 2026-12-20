@@ -10,6 +10,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalViewConfiguration
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -21,40 +22,81 @@ import kotlinx.coroutines.launch
 
 internal fun Key.isConfirm() = this == Key.DirectionCenter || this == Key.Enter || this == Key.NumPadEnter
 
+internal fun NativeKey.remotePress() = RemotePress(keyCode,deviceId,downTime.takeIf { it > 0 } ?: eventTime)
+internal fun RemotePress?.matches(event: NativeKey) =
+    this?.matches(event.keyCode,event.deviceId,event.downTime,event.eventTime) == true
+
 private class Press {
-    var started = -1L
+    var key: RemotePress? = null
     var pending: Job? = null
-    fun cancel() { pending?.cancel(); pending = null; started = -1L }
+    fun cancel() { pending?.cancel(); pending = null; key = null }
+}
+
+/** Keep both halves of a shortcut on the same screen or card. A search
+ * container can opt into bubbling so a result gets first refusal on Menu. */
+@Composable internal fun Modifier.tvRelease(
+    owner: Any?, enabled: Boolean = true, afterChildren: Boolean = false,
+    beforeIme: Boolean = false,
+    accepts: (Int) -> Boolean = { it == NativeKey.KEYCODE_MENU }, action: () -> Unit
+): Modifier {
+    if (!enabled) return this
+    val window = LocalWindowInfo.current
+    val press = remember(owner,window.isWindowFocused) { Press() }
+    val handler: (KeyEvent) -> Boolean = handle@{ key ->
+        val event = key.nativeKeyEvent
+        val start = event.action == NativeKey.ACTION_DOWN && event.repeatCount == 0
+        if (start || !window.isWindowFocused) press.cancel()
+        if (!accepts(event.keyCode)) return@handle false
+        if (window.isWindowFocused && start && !event.isCanceled) press.key = event.remotePress()
+        if (event.action == NativeKey.ACTION_UP && press.key.matches(event)) {
+            press.cancel()
+            if (!event.isCanceled && window.isWindowFocused) action()
+        }
+        true
+    }
+    val target = onFocusChanged { if (!it.hasFocus) press.cancel() }
+    return when {
+        beforeIme -> target.onPreInterceptKeyBeforeSoftKeyboard(handler)
+        afterChildren -> target.onKeyEvent(handler)
+        else -> target.onPreviewKeyEvent(handler)
+    }
 }
 
 /** Some remotes send a stream of repeat events, others just DOWN and UP.
  * Do not let a held OK click the option that appears underneath, or fire after focus moved. */
 @Composable internal fun Modifier.tvConfirm(enabled: Boolean, owner: Any, click: () -> Unit, hold: () -> Unit): Modifier {
     if (!enabled) return this
+    val window = LocalWindowInfo.current
+    val focused = window.isWindowFocused
     val scope = rememberCoroutineScope()
-    val press = remember(owner) { Press() }
+    val press = remember(owner,focused) { Press() }
     val timeout = LocalViewConfiguration.current.longPressTimeoutMillis
     val primary by rememberUpdatedState(click)
     val alternate by rememberUpdatedState(hold)
     DisposableEffect(press) { onDispose { press.cancel() } }
     return onFocusChanged { if (!it.hasFocus) press.cancel() }.onPreviewKeyEvent { e ->
         if (!e.key.isConfirm()) return@onPreviewKeyEvent false
+        if (!window.isWindowFocused) {
+            press.cancel()
+            return@onPreviewKeyEvent true
+        }
         val event = e.nativeKeyEvent
         when (event.action) {
             NativeKey.ACTION_DOWN -> if (event.repeatCount == 0) {
                 press.cancel()
-                press.started = event.downTime
+                press.key = event.remotePress()
                 press.pending = scope.launch {
                     delay(timeout)
                     press.cancel()
-                    alternate()
+                    if (window.isWindowFocused) alternate()
                 }
             }
             NativeKey.ACTION_UP -> {
-                val accept = press.started >= 0 && !event.isCanceled
-                val elapsed = event.eventTime - press.started
+                val key = press.key ?: return@onPreviewKeyEvent true
+                if (!key.matches(event)) return@onPreviewKeyEvent true
+                val elapsed = event.eventTime - key.started
                 press.cancel()
-                if (accept) { if (elapsed >= timeout) alternate() else primary() }
+                if (!event.isCanceled) { if (elapsed >= timeout) alternate() else primary() }
             }
         }
         true
@@ -88,7 +130,7 @@ internal fun Overlay.tvDigits(event: KeyEvent, item: Playback): Boolean {
     }
     if (digits.isEmpty()) return false
     if (event.key.isConfirm()) {
-        if (event.type == KeyEventType.KeyUp && !event.nativeKeyEvent.isCanceled && engine.current === item) {
+        if (releasedControl(event) && engine.current === item) {
             val slot = (digits.toIntOrNull() ?: 0) - 1
             if (slot in 0 until total) {
                 digits = ""

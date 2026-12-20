@@ -86,6 +86,7 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
     private var held = false
     private var bufferedBytes = 0
     @Volatile var guard: LinkGuard? = null
+    @Volatile var samples: StreamingSamples? = null
     private val reserve = RebufferReserve(plan)
     private var incident: LinkGuard? = null
     @Volatile var target = plan.bytes
@@ -165,6 +166,15 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
             val need = reserve.required(android.os.SystemClock.elapsedRealtime(),
                 parameters.rebuffering,parameters.playbackSpeed)
             if (parameters.bufferedDurationUs < need) return false
+        }
+        if (ready && !parameters.rebuffering && !radio && !held && bufferedBytes < target) {
+            val trace = samples
+            val tracks = video
+            if (trace != null && tracks != null && tracks.length() > 1) {
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (!trace.startup.ready(now,trace.latest(now),tracks.selectedFormat.bitrate,
+                        parameters.playbackSpeed,parameters.bufferedDurationUs)) return false
+            }
         }
         if (ready || held || bufferedBytes >= target) reserve.started()
         if (ready || plan.ceiling == plan.bytes) return ready

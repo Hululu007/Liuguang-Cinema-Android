@@ -10,6 +10,7 @@ internal const val FAVORITES = 4
 internal const val PREFERENCES = 8
 internal const val ALL = 15
 internal const val MAX_ROWS = 480
+internal const val RECENT_ROWS = 8
 
 internal fun rotateRows(rows: Collection<SyncRow>, after: String, limit: Int): List<SyncRow> {
     val sorted = rows.sortedBy { it.identity }
@@ -45,6 +46,8 @@ internal data class SyncRow(val scope: Int, val id: String, val at: Long,
     val key get() = "$scope|$site|$id"
     val identity by lazy { key.sha256() }
     val filmId get() = (site + "\u0000" + id).sha256()
+    fun confidential(privacy: LinkedPrivacy): Boolean = scope == HISTORY &&
+        (privacy.confidential(id) || privacy.confidential(title) || privacy.confidential(line) || privacy.confidential(episode))
     fun json() = JSONObject().put("scope",scope).put("id",id).put("at",at)
         .put("site",site).put("title",title).put("line",line).put("episode",episode)
         .put("position",position).put("duration",duration).put("value",value)
@@ -52,19 +55,38 @@ internal data class SyncRow(val scope: Int, val id: String, val at: Long,
         if (scope and scopes == 0 || at !in 1..(now + 60_000)) return false
         if (scope == PREFERENCES) return site.isEmpty() && title.isEmpty() && line.isEmpty() &&
             episode.isEmpty() && position==0L && duration==0L && LinkedChoices.valid(id,value)
-        if (title.isBlank() || !title.safe(160)) return false
-        if (scope == REPOS) return publicRepository(id)
+        if (value.isNotEmpty() || title.isBlank() || !title.safe(160)) return false
+        if (scope != HISTORY && (line.isNotEmpty() || episode.isNotEmpty() || position != 0L || duration != 0L)) return false
+        if (scope == REPOS) return site.isEmpty() && publicRepository(id)
         return scope in setOf(HISTORY,FAVORITES) && site.isKey() && portableId(id) &&
             line.safe(64) && episode.safe(96) &&
             position in 0..5_184_000_000L && duration in 0..5_184_000_000L && (duration == 0L || position <= duration)
     }
     companion object {
-        // Opaque work IDs may contain separators, but never carry addresses or credentials.
+        private val privateMarkers = listOf("token=", "password=", "apikey=", "cookie=", "cookie:",
+            "local-shelf:", "lgc-title:", "lgc-folder:", "lgc-entry:",
+            "authorization:", "authorization=", "sessdata=", "bduss=", "lg_site=", "lgc-action:", "lgc-phone:", "lgc-id:",
+            "://",":\\","\\\\")
+        private val escapedAscii = Regex("%[0-7][0-9a-fA-F]")
+        private fun String.portableContent(): Boolean {
+            val normalized = if ('%' in this) escapedAscii.replace(replace("%25","%")) {
+                it.value.substring(1).toInt(16).toChar().toString()
+            } else this
+            val compact = normalized.filterNot(Char::isWhitespace)
+            return normalized.none(Char::isISOControl) && privateMarkers.none { compact.contains(it,true) }
+        }
+        // Opaque work IDs may contain separators, but never carry session handles or credentials.
         internal fun portableId(id: String) = id.length in 1..512 && id !in setOf(".","..") &&
             id.all { it.isLetterOrDigit() || it in "_-.~:=+" } &&
-            listOf("token=","password=","apikey=").none { id.contains(it,true) }
-        fun read(row: JSONObject) = SyncRow(row.optInt("scope"),row.text("id"),row.optLong("at"),row.text("site"),
-            row.text("title"),row.text("line"),row.text("episode"),row.optLong("position"),row.optLong("duration"),row.text("value"))
+            id.portableContent()
+        fun read(row: JSONObject): SyncRow {
+            val scope = row.optInt("scope")
+            // A legacy favorite may reuse a history object. Only consume its card fields.
+            if (scope == FAVORITES) return SyncRow(scope,row.text("id"),row.optLong("at"),row.text("site"),
+                row.text("title"),value = row.text("value"))
+            return SyncRow(scope,row.text("id"),row.optLong("at"),row.text("site"),
+                row.text("title"),row.text("line"),row.text("episode"),row.optLong("position"),row.optLong("duration"),row.text("value"))
+        }
         fun publicRepository(url: String): Boolean {
             if (url.length !in 9..512 || !url.web() || url.any { it in "?#@\\" }) return false
             val parsed = url.toHttpUrlOrNull() ?: return false
@@ -72,6 +94,6 @@ internal data class SyncRow(val scope: Int, val id: String, val at: Long,
                 segment.length < 100 && listOf("token","password","apikey").none { segment.contains(it,true) }
             }
         }
-        private fun String.safe(limit: Int) = length <= limit && none(Char::isISOControl) && "://" !in this && !contains("token=",true)
+        private fun String.safe(limit: Int) = length <= limit && none(Char::isISOControl) && "://" !in this && portableContent()
     }
 }

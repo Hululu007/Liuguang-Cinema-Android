@@ -11,12 +11,14 @@ class BiliAccess internal constructor(
     internal val allowed: Boolean,
     internal val signedIn: Boolean,
     internal val hint: String,
-    internal val owner: Site? = null
+    internal val owner: Site? = null,
+    private val siteConsent: String? = null
 ) {
     internal fun usable(current: Long, privateMode: Boolean) =
         !signedIn || allowed && !privateMode && current == revision
 
-    internal fun usable(store: Vault) = usable(store.biliRevision.value, store.flag("private"))
+    internal fun usable(store: Vault) = usable(store.biliRevision.value, store.flag("private")) &&
+        (!signedIn || owner == null || siteConsent == null || SiteAccounts(store).biliConsent(owner) == siteConsent)
     override fun toString() = "BiliAccess"
 }
 
@@ -26,7 +28,7 @@ internal fun Catalog.biliOrigin(store: Vault, film: Film): Boolean {
     if (store.flag("private")) return false
     if (film.site == "bili") return true
     val site = find(film.site) ?: return false
-    return !site.fromPeer && authorized(site)
+    return authorized(site) && siteAccounts.biliConsent(site) != null
 }
 
 /** Reissue only the exact official part selected by the original resolution.
@@ -34,7 +36,7 @@ internal fun Catalog.biliOrigin(store: Vault, film: Film): Boolean {
 internal suspend fun Catalog.refreshBili(store: Vault, item: Playback): Playback {
     val access = item.biliAccess ?: throw UserProblem("请重新打开本集")
     val revision = store.biliRevision.value
-    fun valid() = access.allowed && item.resolvedIndex == item.index && !item.live &&
+    fun valid() = access.allowed && access.usable(store) && item.resolvedIndex == item.index && !item.live &&
         item.cacheId.isEmpty() && item.cast == null && biliOrigin(store,item.film) &&
         (if (item.film.site == "bili") access.owner == null else access.owner != null && find(item.film.site) === access.owner) &&
         store.biliRevision.value == revision && store.string("bili.session").isNotEmpty()

@@ -107,7 +107,7 @@ import cn.liuguang.cinema.data.*
         return
     }
     if (about) CinemaSheet("影片信息",{ about = false }) {
-        Column(Modifier.verticalScroll(rememberScrollState()),verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FeedColumn(Modifier.fillMaxWidth(),tvBack=false,verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(film.name,style = typography.titleLarge)
             if (film.subtitle.isNotBlank()) Text(film.subtitle,style = typography.titleMedium)
             if (film.director.isNotBlank()) Text("导演  " + film.director,style = typography.bodyMedium)
@@ -120,7 +120,8 @@ import cn.liuguang.cinema.data.*
     if (saving) SaveEpisodes(model,DetailState(film,item.line,item.index)) { saving = false }
     val compact = LocalLayout.current.small || LocalLayout.current.width < 360.dp || LocalDensity.current.fontScale > 1.18f
     val list = key(film.identity) { rememberLazyListState() }
-    LazyColumn(modifier,state = list,contentPadding = PaddingValues(bottom = 24.dp)) {
+    FeedList(modifier,state=list,enabled=!about && !saving && state.drawer==null,tvBack=false,
+        contentPadding = PaddingValues(bottom = 24.dp)) {
         item {
             val episode = item.episode.name.takeUnless { it == film.name }?.let { name ->
                 remember(name) { if (cloudFileParts(name) == null) name else episodeDisplayName(name).substringBefore('\n') }

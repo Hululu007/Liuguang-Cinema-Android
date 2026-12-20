@@ -42,7 +42,7 @@ private val sections = SettingsDirectory.groups
         val split = maxWidth>=780.dp && maxWidth>=685.dp * LocalDensity.current.fontScale.coerceAtMost(1.32f)
         val side=(maxWidth*.392f).coerceIn(340.dp,500.dp)
         Row(Modifier.fillMaxSize(),horizontalArrangement=Arrangement.spacedBy(22.dp)) {
-            if(split) Column(Modifier.width(side).fillMaxHeight().verticalScroll(rememberScrollState()),
+            if(split) FeedColumn(Modifier.width(side).fillMaxHeight(),enabled=model.screen == Screen.Mine,
                 verticalArrangement=Arrangement.spacedBy(16.dp)) {
                 CompositionLocalProvider(LocalLayout provides layout.copy(width=side)) { left() }
             }
@@ -51,7 +51,7 @@ private val sections = SettingsDirectory.groups
                     Field("查找设置",filter,Modifier.weight(1f),limit=70) { filter=it }
                     Tool(Icons.Outlined.Close,"结束搜索") { searching=false; filter="" }
                 }
-                LazyColumn(verticalArrangement=Arrangement.spacedBy(11.dp),
+                FeedList(enabled=model.screen == Screen.Mine,verticalArrangement=Arrangement.spacedBy(11.dp),
                     contentPadding=PaddingValues(bottom=12.dp)) {
                     if(!split && !searching) item("profile") { left() }
                     if (filter.isNotBlank() && byPage.isEmpty())
@@ -84,9 +84,37 @@ private val sections = SettingsDirectory.groups
     val resume = remember { FocusRequester() }
     val destination = remember(model.screen) { room?.roomTarget }
     val paired = (layout.width-layout.safeTv*2)/LocalDensity.current.fontScale < 782.dp
-    LaunchedEffect(model.screen, destination) {
-        if (model.screen == Screen.Mine && destination!=null && room?.roomTarget==destination) {
+    val list = rememberLazyListState()
+    val columns = if (paired) 2 else 4
+    val groups = sections.map { (title,pages) -> title to pages.mapNotNull { data[it] } }
+    val searchButton = remember { FocusRequester() }
+    var returnToSearch by remember { mutableStateOf(false) }
+    fun closeSearch() { term=""; search=false; returnToSearch=true }
+    LaunchedEffect(model.screen, destination, paired, returnToSearch) {
+        if (model.screen != Screen.Mine) return@LaunchedEffect
+        if (returnToSearch) {
+            list.scrollToItem(0)
             withFrameNanos { }
+            if (!search && !runCatching { searchButton.requestFocus() }.getOrDefault(false)) room?.top()
+            returnToSearch=false
+            return@LaunchedEffect
+        }
+        if (destination!=null && room?.roomTarget==destination) {
+            withFrameNanos { }
+            // A font-size change or a narrower window can move the old card
+            // out of the lazy viewport. Mount its row before restoring focus.
+            var row = 0
+            for ((_,cards) in groups) {
+                if (cards.isEmpty()) continue
+                row++ // Section title.
+                val target = cards.indexOfFirst { it.page == destination }
+                if (target >= 0) {
+                    val index = row + target/columns
+                    if (list.layoutInfo.visibleItemsInfo.none { it.index == index }) list.scrollToItem(index)
+                    break
+                }
+                row += (cards.size+columns-1)/columns
+            }
             withFrameNanos { }
             if (!runCatching { resume.requestFocus() }.getOrDefault(false)) room.top()
             room.roomTarget=null
@@ -94,28 +122,35 @@ private val sections = SettingsDirectory.groups
     }
     BackHandler(!search && room?.inHeader==false && model.screen==Screen.Mine) { room?.top() }
     val scope = remember { FocusRequester() }
-    BackHandler(search) { term=""; search=false }
+    BackHandler(search && model.screen==Screen.Mine) { closeSearch() }
     Column(Modifier.fillMaxSize().testTag("tv-room").padding(horizontal=8.dp)) {
         if(search) {
             Row(verticalAlignment=Alignment.CenterVertically) {
                 Field("查找设置",term,Modifier.weight(1f).then(if(room!=null) Modifier.focusRequester(room.roomFirst) else Modifier).focusRequester(scope),limit=72) { term=it }
-                Tool(Icons.Outlined.Close,"结束搜索") { term=""; search=false }
+                Tool(Icons.Outlined.Close,"结束搜索") { closeSearch() }
             }
-            LaunchedEffect(Unit) { withFrameNanos {}; runCatching { scope.requestFocus() } }
+            LaunchedEffect(Unit) {
+                if (model.screen==Screen.Mine && room?.roomTarget==null) {
+                    withFrameNanos {}
+                    runCatching { scope.requestFocus() }
+                }
+            }
         }
-        LazyColumn(Modifier.weight(1f),verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(bottom=22.dp)) {
+        FeedList(Modifier.weight(1f),state=list,enabled=model.screen == Screen.Mine && !search,
+            verticalArrangement=Arrangement.spacedBy(12.dp),contentPadding=PaddingValues(bottom=22.dp)) {
             if (term.isNotBlank() && data.isEmpty())
                 item { Hint("没有符合条件的设置。") }
-            sections.forEachIndexed { g,(title,pages) ->
-                val items = pages.mapNotNull { data[it] }
+            groups.forEachIndexed { g,(title,items) ->
                 if(items.isEmpty()) return@forEachIndexed
                 item(title) {
                     Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.fillMaxWidth().heightIn(min=40.dp)) {
                         Text(title,Modifier.weight(1f),style=typography.titleLarge)
-                        if(g==0 && !search) Tool(Icons.Outlined.Search,"查找设置") { search=true }
+                        if(g==0 && !search) Box(Modifier.focusRequester(searchButton)) {
+                            Tool(Icons.Outlined.Search,"查找设置") { search=true }
+                        }
                     }
                 }
-                val perRow = if (paired) items.size.coerceIn(1,2) else items.size.coerceIn(1,4)
+                val perRow = items.size.coerceIn(1,columns)
                 items.chunked(perRow).forEachIndexed { block,group ->
                     item("$title$block") {
                         Row(Modifier.fillMaxWidth().height(IntrinsicSize.Max).padding(horizontal=5.dp),horizontalArrangement=Arrangement.spacedBy(16.dp)) {
@@ -127,6 +162,9 @@ private val sections = SettingsDirectory.groups
                                 val tile = Modifier.weight(1f).fillMaxHeight().heightIn(min=if(paired) 92.dp else 121.dp)
                                     .then(if (room!=null && !search && g==0 && block==0 && group.first()==option) Modifier.focusRequester(room.roomFirst) else Modifier)
                                     .then(if(destination==option.page) Modifier.focusRequester(resume) else Modifier)
+                                    .focusProperties {
+                                        if (g==0 && block==0 && !search && list.firstVisibleItemIndex==0) up=searchButton
+                                    }
                                     .onFocusChanged { hot=it.isFocused }
                                     .focusRing(radius,Optic.Card).clip(radius).background(fill)
                                     .background(Brush.linearGradient(listOf(tint.copy(if(hot) .25f else .11f),Color.Transparent)))

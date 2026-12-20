@@ -46,7 +46,7 @@ private val tvFilter = listSaver<SearchFilter,String>(
     val repos by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
     val sites = remember(repos,generation) { model.catalog.sites().filter {
-        it.offersSearch && (model.catalog.authorized(it) || LocalDirectoryPolicy.needsAuto(it))
+        it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it))
     }.distinctBy { it.hash } }
     val private = remember(revision) { model.store.flag("private") }
     val recent = remember(revision) { if (private) emptyList() else model.store.array("searches").strings() }
@@ -78,8 +78,15 @@ private val tvFilter = listSaver<SearchFilter,String>(
     var picking by remember { mutableStateOf(false) }
     var last by rememberSaveable(state.keyword,scope,input) { mutableStateOf("") }
     var seekResult by remember { mutableStateOf(!input) }
-    val target = if (input) last else groups.firstOrNull { it.film.identity == last }?.film?.identity
-        ?: groups.firstOrNull()?.film?.identity.orEmpty()
+    // In a large repository a whole batch can be empty while more sites are
+    // still queued. Give the continuation hint actual focus for the Down key.
+    val pendingBatch = !input && !state.loading && state.results.isEmpty() &&
+        state.problem.isNotBlank() && state.problem != BiliDirectory.verification && state.next.values.any { it == 1 }
+    val target = when {
+        input -> last
+        pendingBatch -> "error"
+        else -> groups.firstOrNull { it.film.identity == last }?.film?.identity ?: groups.firstOrNull()?.film?.identity.orEmpty()
+    }
     val entryKey = when {
         !input -> null
         term.isNotEmpty() -> "words"
@@ -104,7 +111,7 @@ private val tvFilter = listSaver<SearchFilter,String>(
         edited = false
         seekResult = true
         last = ""
-        model.searchFor(text,newScope)
+        model.searchFor(text,newScope,submitted=true)
     }
     fun typed() {
         // The IME may confirm before the composition with the last keystroke.
@@ -159,23 +166,19 @@ private val tvFilter = listSaver<SearchFilter,String>(
         if (!input) seekResult=true
         model.selectSearchSites(chosen,submit=!input)
     }
-    // Focus, IME dismissal and restored scroll positions all move a TV grid
-    // without a user asking for another page. Only the "加载更多" control pages.
+    val feed = rememberFeed(grid)
     BoxWithConstraints(Modifier.fillMaxSize().testTag("tv-search").padding(vertical=6.dp,horizontal=8.dp)
         // Give a multi-source result first refusal on Menu. Elsewhere it opens the
         // searchable site picker without walking a long row of individual sites.
-        .onKeyEvent { event ->
-            if (!live || pad.typing || pad.group!=0 || event.nativeKeyEvent.keyCode!=android.view.KeyEvent.KEYCODE_MENU)
-                return@onKeyEvent false
-            if (event.type==KeyEventType.KeyUp && !event.nativeKeyEvent.isCanceled) openScopePicker()
-            true
+        .tvRelease(scope,enabled=live && !pad.typing && pad.group==0,afterChildren=true) {
+            openScopePicker()
         }.onPreviewKeyEvent { event ->
             if (!live) return@onPreviewKeyEvent false
             if (event.key==Key.Escape) {
                 if (event.type==KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount==0)
                     when {
                         pad.group!=0 -> pad.close()
-                        pad.typing -> { pad.typing=false; keyboard?.hide() }
+                        pad.typing -> { pad.dismissEditor(); keyboard?.hide() }
                         else -> model.back()
                     }
                 return@onPreviewKeyEvent true
@@ -227,7 +230,7 @@ private val tvFilter = listSaver<SearchFilter,String>(
                         val image = (maxHeight - inset*2 - gutter*2 - heading)/2 - caption
                         if (image>0.dp) (width/image).takeIf { it in 1.4f..2.15f } else null
                     } else null
-                    LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("search-list"),
+                    LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("search-list").then(feed.input),
                         state=grid,contentPadding=PaddingValues(inset),horizontalArrangement=Arrangement.spacedBy(gutter),
                         verticalArrangement=Arrangement.spacedBy(gutter)) {
                         if (input) {
@@ -270,9 +273,9 @@ private val tvFilter = listSaver<SearchFilter,String>(
                             if (state.problem.isNotBlank()) full("error") {
                                 when {
                                     state.problem == BiliDirectory.verification -> Hint(state.problem,"到 B 站验证") {
-                                        model.startBiliVerification(term) { submit(term) }
+                                        model.verifySearchSite(state)
                                     }
-                                    state.next.values.any { it==1 } -> Text(state.problem,style=typography.bodyMedium)
+                                    pendingBatch -> FeedContinuation("本批没有匹配的影片",feed,Modifier.focusRequester(result))
                                     else -> Hint(state.problem,"重试") { submit(term) }
                                 }
                             }
@@ -280,9 +283,9 @@ private val tvFilter = listSaver<SearchFilter,String>(
                             items(groups,key={ it.film.identity },span=if (single) { _ -> GridItemSpan(maxLineSpan) } else null) {
                                 TvSearchHit(model,it,card(it.film.identity),single)
                             }
-                            if (!state.loading && state.next.isNotEmpty()) full("more") { MoreHits(model) }
                         }
                     }
+                    SearchNavigation(model,feed,state,input,picking || pad.typing || pad.group != 0)
                 }
             }
         }
@@ -301,6 +304,13 @@ private val tvFilter = listSaver<SearchFilter,String>(
     }
     LaunchedEffect(live,pad.typing) {
         if (!live || pad.typing || pad.group!=0) return@LaunchedEffect
+        if (pad.restoreField) {
+            pad.restoreField = false
+            confirmation = null
+            seekResult = false
+            pad.field.requestFocus()
+            return@LaunchedEffect
+        }
         if (!input && target.isNotBlank() || last.isNotEmpty()) seekResult=true
         if (!seekResult || target.isBlank()) pad.field.requestFocus()
     }

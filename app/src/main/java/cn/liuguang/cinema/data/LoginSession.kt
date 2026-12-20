@@ -131,9 +131,15 @@ internal class LoginSession(
                 val bytes = http.load(image.toString()).bytes
                 if (bytes.size < 24 || !bytes.copyOfRange(0,8).contentEquals(byteArrayOf(-119,80,78,71,13,10,26,10))) loginError()
                 val decoded = withContext(Dispatchers.Default) { runCatching { readPng(bytes) }.getOrDefault("") }
-                val address = decoded.takeIf { LoginCode.matches(site, it, key) }
-                    ?: urlParams("https://wappass.baidu.com/wp/", "qrlogin" to "1", "sign" to key, "cmd" to "login", "lp" to "pc", "tpl" to "netdisk")
-                LoginCode.create(site,address,key,bytes)
+                // The image came from the exact official HTTPS endpoint for this challenge.
+                // A synthesized deep link is not the encoded ticket. Never pair the two.
+                if (decoded.isNotEmpty()) {
+                    val target = decoded.toHttpUrlOrNull() ?: loginError()
+                    if (!target.isHttps || target.port != 443 || !site.owns(target.host) ||
+                        target.username.isNotEmpty() || target.password.isNotEmpty() ||
+                        target.queryParameterValues("sign") != listOf(key)) loginError()
+                }
+                LoginCode.create(site,decoded,key,bytes)
             }
         }
         return code
@@ -153,7 +159,7 @@ internal class LoginSession(
         }
         currentCoroutineContext().ensureActive()
         if (remaining() <= 0) codeExpired()
-        consumed = consumed || step is LoginStep.Drive || step is LoginStep.Bili
+        consumed = consumed || step is LoginStep.Drive || step is LoginStep.Bili || step is LoginStep.BiliChallenge
         return step
     }
 
@@ -222,7 +228,7 @@ internal class LoginSession(
             }
         }
         phase(AliPhase.RENEW)
-        val account = AliSession.exchange(http,grant.refresh,clock(),grant.drive,grant.nickname) {
+        val account = AliSession.exchange(http,grant.refresh,clock(),grant.drive,grant.nickname,grant.spaces) {
             phase(AliPhase.RENEW_FALLBACK)
         }
         pendingAli = null
@@ -237,23 +243,20 @@ internal class LoginSession(
             86090 -> LoginStep.Scanned
             0 -> {
                 val nav = "https://api.bilibili.com/x/web-interface/nav"
-                val session = http.header(nav).split("; ").firstOrNull { it.startsWith("SESSDATA=") }?.substringAfter('=')
-                    ?.takeIf { it.isNotBlank() && it.length <= 4096 } ?: loginError()
-                val user = http.json(nav,referer=bili).biliData()
-                if (!user.optBoolean("isLogin") || user.optLong("mid") <= 0) loginError()
-                val vipObj = user.optJSONObject("vip")
-                val vipLabel = when (val label = vipObj?.opt("label")) {
-                    is JSONObject -> label.text("text")
-                    is String -> label.trim()
-                    else -> ""
+                val session = http.header(nav).split("; ").singleOrNull { it.startsWith("SESSDATA=") }?.substringAfter('=')
+                    ?.takeIf { it.length in 1..4096 && it.all { c -> c in '!'..'~' && c != ';' } } ?: loginError()
+                val user = try {
+                    BiliClient.data(http.json(nav,referer=bili))
+                } catch (_: BiliVerificationNeeded) {
+                    val candidate = PendingBiliLogin(session,BiliLibraryProtocol.csrf(http.header(nav)))
+                    http.clear()
+                    return LoginStep.BiliChallenge(candidate)
                 }
-                val profile = BiliClient.Profile(
-                    id = user.getLong("mid"),
-                    name = user.text("uname").ifBlank { user.text("name") }.ifBlank { "哔哩哔哩用户" },
-                    avatar = BiliClient.image(user.text("face").ifBlank { user.text("avatar") }),
-                    vip = user.optInt("vipStatus", vipObj?.optInt("status",0) ?: 0) == 1,
-                    vipLabel = vipLabel)
-                LoginStep.Bili(profile,session)
+                if (!user.optBoolean("isLogin") || user.optLong("mid") <= 0) loginError()
+                val profile = BiliClient.parseNavProfile(user)
+                val step = LoginStep.Bili(profile,session,BiliLibraryProtocol.csrf(http.header(nav)))
+                http.clear()
+                step
             }
             86038 -> codeExpired()
             else -> loginError()

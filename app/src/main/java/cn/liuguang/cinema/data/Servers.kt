@@ -23,7 +23,7 @@ enum class Provider(val label: String, val web: String = "", val realm: String =
 }
 data class Account(val type: Provider, val name: String, val url: String = "", val login: String = "",
                    val secret: String = "", val userId: String = "", val id: String = UUID.randomUUID().toString(),
-                   val refreshToken: String = "", val expiresAt: Long = 0L) {
+                   val refreshToken: String = "", val expiresAt: Long = 0L, val aliSpaces: AliDriveSet? = null) {
     internal val aliWeb get() = type == Provider.ALI && refreshToken.isNotEmpty()
     val source get() = "server:$id"
     private fun normalizedUrl() = url.trim().trimEnd('/').lowercase()
@@ -57,6 +57,12 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
     fun sameIdentityAs(other: Account): Boolean {
         if (this === other) return true
         if (type != other.type) return false
+        if (type == Provider.ALI) {
+            val owner = aliSpaces?.ownerTag.orEmpty()
+            val next = other.aliSpaces?.ownerTag.orEmpty()
+            if (owner.isNotEmpty() && next.isNotEmpty() && owner != next) return false
+            if (userId.isNotBlank() && other.userId.isNotBlank() && userId != other.userId) return false
+        }
         if (!type.server && userId.isNotBlank() && other.userId.isNotBlank() &&
             !userId.trim().equals(other.userId.trim(),true)) return false
         if (id.isNotBlank() && id == other.id) return true
@@ -88,15 +94,24 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
     fun json() = JSONObject().put("type",type.name).put("name",name).put("url",url).put("login",login)
         .put("secret",secret).put("userId",userId).put("id",id)
         .apply { if (aliWeb) put("refreshToken",refreshToken).put("expiresAt",expiresAt) }
+        .apply { if (type == Provider.ALI && aliSpaces != null) put("aliSpaces",aliSpaces.json()) }
     override fun toString() = type.label
     companion object {
-        internal fun merge(existing: Account, incoming: Account): Account = existing.copy(
-            secret = incoming.secret.ifBlank { existing.secret },
-            refreshToken = incoming.refreshToken.ifBlank { existing.refreshToken },
-            expiresAt = if (incoming.expiresAt > 0) incoming.expiresAt else existing.expiresAt,
-            userId = incoming.userId.trim().ifBlank { existing.userId },
-            name = incoming.name.trim().ifBlank { existing.name }
-        )
+        internal fun merge(existing: Account, incoming: Account): Account {
+            if (incoming.type == Provider.ALI && !existing.sameIdentityAs(incoming)) AliSpaces.conflict()
+            // Developer and web tokens use different endpoints. A renewal token,
+            // expiry and role declaration must come from the very same session.
+            val ali = if (incoming.type == Provider.ALI)
+                incoming.takeIf { it.secret.isNotBlank() || it.refreshToken.isNotBlank() } ?: existing else null
+            return existing.copy(
+                secret = ali?.secret ?: incoming.secret.ifBlank { existing.secret },
+                refreshToken = ali?.refreshToken ?: incoming.refreshToken.ifBlank { existing.refreshToken },
+                expiresAt = ali?.expiresAt ?: if (incoming.expiresAt > 0) incoming.expiresAt else existing.expiresAt,
+                aliSpaces = ali?.aliSpaces,
+                userId = incoming.userId.trim().ifBlank { existing.userId },
+                name = incoming.name.trim().ifBlank { existing.name }
+            )
+        }
 
         /** Legacy records can contain blank or colliding ids. Keep the first id
          * to preserve its history. A different owner must never inherit that id. */
@@ -139,6 +154,12 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
                     out.add(withDistinctId(out,row))
                 } else {
                     val kept = out[index]
+                    if (kept.type == Provider.ALI) {
+                        val session = if (kept.secret.isBlank() && row.secret.isNotBlank()) row else kept
+                        out[index] = session.copy(id=kept.id,userId=kept.userId.ifBlank { row.userId },
+                            name=kept.name.ifBlank { row.name })
+                        continue
+                    }
                     out[index] = kept.copy(
                         secret = kept.secret.ifBlank { row.secret },
                         refreshToken = kept.refreshToken.ifBlank { row.refreshToken },
@@ -160,7 +181,8 @@ data class Account(val type: Provider, val name: String, val url: String = "", v
                 (stored.isEmpty() || stored.matches(Regex("[0-9a-f]{16}"))))
                 driveOwner(secret).ifEmpty { stored } else stored
             Account(type,row.text("name"),row.text("url"),row.text("login"),secret,owner,row.text("id"),
-                if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0))
+                if (type == Provider.ALI) row.text("refreshToken") else "",row.optLong("expiresAt",0),
+                if (type == Provider.ALI) AliSpaces.saved(row) else null)
         })
         fun save(store: Vault, accounts: List<Account>) = synchronized(store) {
             SiteAccounts.signedOut(store,accounts)
@@ -225,10 +247,9 @@ internal fun baiduIdentity(raw: JSONObject?, fallbackCookie: String): DriveIdent
     return DriveIdentity(userId, name)
 }
 fun String.domain(name: String) = this == name || endsWith(".$name")
-private const val aliRoot = "https://openapi.alipan.com/adrive/v1.0/"
 private const val baiduRoot = "https://pan.baidu.com/api/"
 
-/** Local-only cloud settings; all values stay in the encrypted Vault. */
+/** Numeric preferences may sync. Service keys remain in the local encrypted Vault. */
 internal object CloudSettings {
     const val ACCEL = "cloud.accel"
     const val THREADS = "cloud.threads"
@@ -237,10 +258,25 @@ internal object CloudSettings {
     const val DEFAULT_ACCEL = true
     const val DEFAULT_THREADS = 3
     const val DEFAULT_CHUNK = 2
-    data class Accel(val enabled: Boolean = DEFAULT_ACCEL, val threads: Int = DEFAULT_THREADS, val chunkMb: Int = DEFAULT_CHUNK)
+    const val MAX_THREADS = 12
+    const val MAX_CHUNK_MB = 16
 
-    fun threads(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, 6) ?: DEFAULT_THREADS
-    fun chunkMb(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, 8) ?: DEFAULT_CHUNK
+    // Derive the visible choice from the existing pair. Upgrades and settings
+    // synchronized from another device never overwrite a custom combination.
+    enum class Preset(val title: String, val connections: Int, val sizeMb: Int) {
+        CONSERVATIVE("保守",2,1), STABLE("稳定",DEFAULT_THREADS,DEFAULT_CHUNK), FAST("激进",8,4)
+    }
+    data class Accel(val enabled: Boolean = DEFAULT_ACCEL, val threads: Int = DEFAULT_THREADS, val chunkMb: Int = DEFAULT_CHUNK) {
+        val preset get() = Preset.entries.firstOrNull { it.connections == threads && it.sizeMb == chunkMb }
+        val connections get() = if (enabled) threads.coerceIn(1,MAX_THREADS) else 1
+        val limitBytes get() = chunkMb.coerceIn(1,MAX_CHUNK_MB) * 1024 * 1024
+    }
+    fun apply(store: Vault, preset: Preset) = synchronized(store) {
+        store.put(THREADS,preset.connections)
+        store.put(CHUNK,preset.sizeMb)
+    }
+    fun threads(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, MAX_THREADS) ?: DEFAULT_THREADS
+    fun chunkMb(raw: String?): Int = raw?.toIntOrNull()?.coerceIn(1, MAX_CHUNK_MB) ?: DEFAULT_CHUNK
     fun parse(enabledRaw: String?, threadsRaw: String?, chunkRaw: String?): Accel =
         Accel(enabledRaw?.lowercase() !in setOf("false", "0"), threads(threadsRaw), chunkMb(chunkRaw))
     fun read(store: Vault): Accel = parse(
@@ -324,25 +360,9 @@ object Servers {
         require(account.type.browser)
         return headers(account)
     }
-    internal fun mergeCookies(existing: String, setCookies: List<String>): String {
-        if (setCookies.isEmpty()) return existing
-        val map = linkedMapOf<String, String>()
-        for (part in existing.split(';')) {
-            val trimmed = part.trim()
-            val eq = trimmed.indexOf('=')
-            if (eq > 0) map[trimmed.substring(0, eq).trim()] = trimmed.substring(eq + 1).trim()
-        }
-        for (raw in setCookies) {
-            val pair = raw.substringBefore(';').trim()
-            val eq = pair.indexOf('=')
-            if (eq > 0) {
-                val name = pair.substring(0, eq).trim()
-                val value = pair.substring(eq + 1).trim()
-                if (name.isNotEmpty() && value.isNotEmpty()) map[name] = value
-            }
-        }
-        return map.entries.joinToString("; ") { "${it.key}=${it.value}" }
-    }
+    internal fun mappedMediaHeaders(account: Account): Map<String,String> =
+        if (account.type == Provider.BAIDU) mappedHeaders(account) + ("User-Agent" to BAIDU_DLINK_UA)
+        else mappedHeaders(account)
     private suspend fun readRaw(url: String, headers: Map<String,String>, value: JSONObject? = null): WebResult =
         Net.read(url, headers, method = if (value != null) "POST" else "GET", body = value?.body(),
             publicOnly = false, follow = true)
@@ -360,6 +380,30 @@ object Servers {
             throw UserProblem("网盘拒绝了这次请求，请检查登录状态和账户权限")
         return this
     }
+    private suspend fun aliReply(account: Account, login: DriveFileLogin?, url: String, body: JSONObject): JSONObject {
+        if (account.type != Provider.ALI || account.secret.isBlank()) loginError()
+        if (login?.current() == false) AliSpaces.conflict()
+        val reply = Net.read(url,headers(account),method="POST",body=body.body(),publicOnly=true,follow=false)
+        currentCoroutineContext().ensureActive()
+        if (login?.current() == false || reply.url != url || reply.code !in 200..299) AliSpaces.conflict()
+        return try { JSONObject(reply.text()) } catch (_: JSONException) { AliSpaces.conflict() }
+    }
+
+    private suspend fun aliProfile(account: Account, login: DriveFileLogin?, discover: Boolean = true): Account {
+        val verified = AliSpaces.verified(account,aliReply(account,login,AliSession.url(account,"profile"),JSONObject()))
+        if (!discover || !AliSpaces.needsPersonalDrives(verified)) return verified
+        // Optional discovery cannot take away access to a verified default
+        // drive. Qualified references are still checked against the final set.
+        val scoped = withTimeoutOrNull(4_000L) {
+            optional {
+                AliSpaces.personalDrives(verified,aliReply(account,login,AliSession.url(account,"personalDrives"),JSONObject()))
+            }
+        }
+        currentCoroutineContext().ensureActive()
+        if (login?.current() == false) AliSpaces.conflict()
+        return scoped ?: verified
+    }
+
     suspend fun verify(input: Account, store: Vault? = null): Account {
         if (input.type.server && !input.url.web()) throw UserProblem("请填写完整的服务器地址")
         if (input.type.server && input.url.toHttpUrl().let { it.query != null || it.fragment != null })
@@ -378,23 +422,14 @@ object Servers {
                 result
             }
             Provider.ALI -> {
-                if (a.aliWeb) {
-                    if (a.secret.isBlank() || a.userId.isBlank()) loginError()
-                    folder(a)
-                    a
-                } else {
-                    val reply = json(aliRoot + "user/getDriveInfo",headers(a),JSONObject())
-                    val info = reply.optJSONObject("data") ?: reply
-                    val uid = info.text("default_drive_id").ifBlank { info.text("defaultDriveId") }
-                        .ifBlank { info.text("resource_drive_id") }.ifBlank { info.text("resourceDriveId") }
-                        .ifBlank { info.text("user_id") }.ifBlank { info.text("userId") }
-                    if (uid.isBlank()) throw UserProblem("阿里云盘未返回账号信息，请重新授权")
-                    val nickname = info.text("nick_name").ifBlank { info.text("nickName") }
-                        .ifBlank { info.text("user_name") }.ifBlank { info.text("userName") }
-                    val name = if (a.name.isBlank() || a.name == Provider.ALI.label)
-                        nickname.ifBlank { a.name } else a.name
-                    a.copy(userId = uid, name = name)
+                val login = store?.let { DriveFileLogin.begin(a,it) }
+                val scoped = aliProfile(a,login,discover=false)
+                // A synthetic multi-space root is not proof of directory access.
+                if (a.aliWeb) driveFolder(scoped,path=AliSpaces.root(scoped,scoped.userId)) { url,body ->
+                    aliReply(a,login,url,requireNotNull(body))
                 }
+                if (login?.current() == false) AliSpaces.conflict()
+                scoped
             }
             Provider.QUARK, Provider.UC -> {
                 val info = optional { json(a.type.web + "account/info", headers(a)) }
@@ -418,6 +453,15 @@ object Servers {
     }
     suspend fun folder(account: Account, path: String = "", term: String = "", marker: String = "", store: Vault? = null): Folder {
         val a = AliSession.active(account,store)
+        if (a.type == Provider.ALI) {
+            val login = store?.let { DriveFileLogin.begin(a,it) }
+            val scoped = aliProfile(a,login)
+            val page = driveFolder(scoped,path,term,marker) { url,body ->
+                aliReply(a,login,url,requireNotNull(body))
+            }
+            if (login?.current() == false) AliSpaces.conflict()
+            return page
+        }
         val auth = headers(a)
         val page = marker.toIntOrNull()?.coerceIn(1,10000) ?: 1
         return when(a.type) {
@@ -446,61 +490,77 @@ object Servers {
                 }
                 Folder(entries, if (data.optInt("TotalRecordCount") > page * 100) (page + 1).toString() else "")
             }
-            Provider.ALI -> {
-                val body = JSONObject().put("drive_id",a.userId).put("limit",100).put("marker",marker)
-                if (term.isEmpty()) body.put("parent_file_id",path.ifBlank { "root" })
-                else body.put("query","name match \"${term.replace("\"","").replace("\\","")}\"")
-                val reply = json(AliSession.url(a,if (term.isEmpty()) "list" else "search"),auth,body)
-                if (reply.optJSONArray("items") == null) throw UserProblem("阿里云盘未返回文件目录，请重新授权")
-                Folder(reply.objects("items").map { RemoteFile(it.text("file_id"), it.text("name"), it.text("type") == "folder", it.optLong("size")) },
-                    reply.text("next_marker"))
+            else -> driveFolder(a,path,term,marker) { url,body -> json(url,auth,body) }
+        }
+    }
+
+    /** List/search and share pages can report a smaller batch than requested.
+     * A pre-transfer check also knows the actual number of unique rows seen. */
+    internal fun numberedDrivePage(reply: JSONObject, page: Int, count: Int, limit: Int = 100,
+                                    checkedRows: Int? = null): String {
+        fun incomplete(): Nothing = throw UserProblem("网盘目录未能完整核对，请在网盘中确认")
+        val data = reply.optJSONObject("data")
+        val sources = listOfNotNull(data,reply,data?.optJSONObject("metadata"),reply.optJSONObject("metadata"))
+        var flag: Boolean? = null
+        for (source in sources) for (key in listOf("has_more","hasMore","_has_more")) {
+            if (source.isNull(key)) continue
+            val value = when (source.text(key).lowercase()) {
+                "true","1" -> true
+                "false","0" -> false
+                else -> if (checkedRows != null) incomplete() else continue
             }
+            if (flag == null) flag = value else if (flag != value && checkedRows != null) incomplete()
+        }
+        fun positive(vararg keys: String, maximum: Long = Long.MAX_VALUE) = sources.firstNotNullOfOrNull { source ->
+            keys.firstNotNullOfOrNull { key -> source.text(key).toLongOrNull()?.takeIf { it in 1..maximum } }
+        }
+        val size = positive("_size","page_size","pageSize",maximum=limit.toLong())?.takeIf { it >= count } ?: limit.toLong()
+        val total = positive("_total","total","total_count","totalCount")
+        val observed = checkedRows?.toLong() ?: ((page-1)*size + count)
+        if (checkedRows != null && (count > limit || total != null &&
+            (total < observed || flag != null && flag != (total > observed)))) incomplete()
+        val more = flag ?: if (total == null) count >= size else total > observed
+        if (!more) return ""
+        if (count == 0 || page >= 10_000) return if (checkedRows != null) incomplete() else ""
+        return (page+1).toString()
+    }
+    // The caller owns session renewal and transport. Directory parsing alone
+    // must never refresh credentials, select an account or save server data.
+    internal suspend fun driveFolder(a: Account, path: String = "", term: String = "", marker: String = "",
+                                     read: suspend (String,JSONObject?) -> JSONObject): Folder {
+        val page = if (a.type == Provider.ALI || marker.isEmpty()) 1
+            else marker.toIntOrNull()?.takeIf { it in 1..10_000 } ?: throw UserProblem("网盘分页无效，请刷新目录")
+        return when (a.type) {
+            Provider.ALI -> AliDirectory.folder(a,path,term,marker,read)
             Provider.BAIDU -> {
                 val url = urlParams(baiduRoot + if (term.isEmpty()) "list" else "search", "web" to 1, "app_id" to 250528,
                     "dir" to if (term.isEmpty()) path.ifBlank { "/" } else "/", "key" to term.ifBlank { null },
                     "recursion" to 1,"page" to page,"num" to 100,"order" to "name","desc" to 0)
-                val entries = json(url,auth).requireCloud().getJSONArray("list").objects().map {
+                val reply = read(url,null).requireCloud()
+                val list = reply.getJSONArray("list")
+                val entries = list.objects().map {
                     val dir = it.optInt("isdir") == 1
                     RemoteFile(it.text(if (dir) "path" else "fs_id"), it.text("server_filename"), dir, it.optLong("size"))
                 }
-                Folder(entries, if (entries.size == 100) (page + 1).toString() else "")
+                Folder(entries,numberedDrivePage(reply,page,list.length()))
             }
             Provider.UC,Provider.QUARK -> {
-                val url = urlParams(uc(a,if (term.isEmpty()) "sort" else "search"),
+                val url = urlParams(uc(a.type,if (term.isEmpty()) "sort" else "search"),
                     "pdir_fid" to if (term.isEmpty()) path.ifBlank { "0" } else null, "q" to term.ifBlank { null },
                     "_page" to page,"_size" to 100,"_sort" to "file_type:asc,file_name:asc")
-                val data = json(url,auth).requireCloud().getJSONObject("data")
-                val entries = data.getJSONArray("list").objects().map {
+                val reply = read(url,null).requireCloud()
+                val list = reply.getJSONObject("data").getJSONArray("list")
+                val entries = list.objects().map {
                     RemoteFile(it.text("fid"),it.text("file_name"),it.optBoolean("dir") || it.optInt("dir") == 1,it.optLong("size"))
                 }
-                val total = data.optJSONObject("metadata")?.optInt("_total") ?: 0
-                Folder(entries, if (total > page * 100 || total == 0 && entries.size == 100) (page + 1).toString() else "")
+                Folder(entries,numberedDrivePage(reply,page,list.length()))
             }
+            else -> error("A cloud drive is required")
         }
     }
-    private fun uc(account: Account, action: String) = if (account.type == Provider.UC)
+    internal fun uc(type: Provider, action: String) = if (type == Provider.UC)
         "https://pc-api.uc.cn/1/clouddrive/file/$action?pr=UCBrowser&fr=pc"
         else "https://drive-pc.quark.cn/1/clouddrive/file/$action?pr=ucpro&fr=pc"
-
-    private suspend fun aliPreviewFallback(a: Account, item: RemoteFile, credentials: Map<String, String>): String {
-        val endpoint = if (item.audio) {
-            if (a.aliWeb) "https://api.alipan.com/v2/file/get_audio_play_info"
-            else aliRoot + "openFile/getAudioPlayInfo"
-        } else {
-            if (a.aliWeb) "https://api.alipan.com/v2/file/get_video_preview_play_info"
-            else aliRoot + "openFile/getVideoPreviewPlayInfo"
-        }
-        val body = JSONObject().put("drive_id", a.userId).put("file_id", item.id)
-            .put("category", "live_transcoding").put("get_subtitle_info", true)
-        val reply = optional { json(endpoint, credentials, body) } ?: return ""
-        val tasks = reply.optJSONObject("video_preview_play_info")?.objects("live_transcoding_task_list")
-            ?: reply.optJSONObject("audio_play_info")?.objects("template_list")
-            ?: emptyList()
-        val rank = listOf("QHD", "FHD", "HD", "SD", "LD")
-        return tasks.filter { it.text("url").web() }
-            .sortedBy { row -> rank.indexOf(row.text("template_id").uppercase()).let { if (it < 0) 99 else it } }
-            .firstOrNull()?.text("url").orEmpty()
-    }
 
     // Only a read-only request for an existing file's stream may be retried.
     // A timeout is not a denial, and a refusal, bad TLS or cancellation must
@@ -516,7 +576,8 @@ object Servers {
 
     internal fun allowDriveCookie(type: Provider, stream: String): Boolean {
         val url = runCatching { stream.toHttpUrl() }.getOrNull() ?: return false
-        if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty()) return false
+        if (!url.isHttps || url.port != 443 || url.username.isNotEmpty() || url.password.isNotEmpty() ||
+            url.fragment != null || stream.hasSiteMarker()) return false
         return when (type) {
             Provider.QUARK,Provider.UC -> url.host.domain(type.realm)
             Provider.BAIDU -> url.host.domain("baidu.com") || url.host.domain("baidupcs.com")
@@ -524,61 +585,30 @@ object Servers {
         }
     }
 
-    private suspend fun ucTranscodeFallback(a: Account, item: RemoteFile, credentials: Map<String, String>): String {
-        val reply = optional {
-            val query = JSONObject().put("fid",item.id).put("resolutions","normal,low,high,super,2k,4k").put("supports","fmp4,m3u8")
-            JSONObject(Net.read(uc(a,"v2/play"),credentials,publicOnly=true,follow=false,method="POST",
-                body=query.body(),timeoutSeconds=6,singleAttempt=true).text()).requireCloud()
-        } ?: return ""
-        val videos = reply.optJSONObject("data")?.objects("video_list").orEmpty()
-        return videos.mapNotNull { it.optJSONObject("video_info")?.text("url")?.takeIf(String::web) }.firstOrNull().orEmpty()
-    }
-
     suspend fun play(account: Account, item: RemoteFile, store: Vault): Playback {
         val a = AliSession.active(account,store)
         if (item.directory || item.id.isBlank()) throw UserProblem("请选择媒体文件")
         val credentials = headers(a)
-        var effectiveCookie = a.secret
+        val login = if (a.type.browser || a.type == Provider.ALI) DriveFileLogin.begin(a,store) else null
+        val drive = login?.let { selected ->
+            if (a.type == Provider.ALI) return@let DriveFileAddress.ali(aliProfile(a,selected),item) { url,body ->
+                aliReply(a,selected,url,body)
+            }
+            DriveFileAddress.resolve(a.type,item) { endpoint,query,seconds ->
+                if (!selected.current()) throw UserProblem("网盘账号已变化，请重新选择文件")
+                Net.read(endpoint,credentials,limit=1024*1024,publicOnly=true,follow=false,
+                    method=if (query == null) "GET" else "POST",body=query?.body(),
+                    timeoutSeconds=seconds,singleAttempt=true)
+            }
+        }
         val url = when (a.type) {
             Provider.DAV -> item.id.takeIf { allowedDav(a.url + "/", it) } ?: throw UserProblem("链接超出 WebDAV 目录")
             Provider.JELLY,Provider.EMBY -> {
                 if (!item.id.matches(Regex("[a-zA-Z0-9_-]{1,128}"))) throw UserProblem("媒体 ID 无效")
                 "${a.url}/${if (item.audio) "Audio" else "Videos"}/${item.id}/stream?static=true"
             }
-            Provider.ALI -> {
-                val direct = optional {
-                    json(AliSession.url(a,"getDownloadUrl"), credentials,
-                        JSONObject().put("drive_id",a.userId).put("file_id",item.id).put("expire_sec", 14400)).text("url")
-                }.orEmpty()
-                if (direct.web()) direct else aliPreviewFallback(a, item, credentials)
-            }
-            Provider.BAIDU -> json(urlParams(baiduRoot+"filemetas", "fsids" to "[${item.id}]","dlink" to 1, "web" to 1,"app_id" to 250528,
-                "channel" to "chunlei"),credentials).requireCloud().objects("list").firstOrNull()?.text("dlink").orEmpty()
-            Provider.UC,Provider.QUARK -> {
-                var failure: Exception? = null
-                val raw = try {
-                    val body = JSONObject().put("fids",JSONArray().put(item.id)).body()
-                    readPlayAddress { seconds ->
-                        Net.read(uc(a,"download"),credentials,publicOnly=true,follow=false,method="POST",body=body,
-                            timeoutSeconds=seconds,singleAttempt=true)
-                    }
-                } catch (cancel: CancellationException) { throw cancel }
-                catch (error: Exception) { failure=error; null }
-                val direct = if (raw != null) {
-                    val setCookies = raw.headers.values("Set-Cookie")
-                    if (setCookies.isNotEmpty()) effectiveCookie = mergeCookies(a.secret, setCookies)
-                    val doc = runCatching { JSONObject(raw.text()) }.getOrNull()
-                    if (doc != null && doc.optInt("status", 200) in 200..299 && doc.optInt("code", 0) == 0) {
-                        (doc.objects("data").firstOrNull() ?: doc.optJSONObject("data"))?.text("download_url").orEmpty()
-                    } else ""
-                } else ""
-                if (direct.web()) direct else {
-                    currentCoroutineContext().ensureActive()
-                    val alternate = ucTranscodeFallback(a,item,credentials + ("Cookie" to effectiveCookie))
-                    if (!alternate.web()) failure?.let { throw it }
-                    alternate
-                }
-            }
+            Provider.ALI -> requireNotNull(drive).address
+            Provider.BAIDU,Provider.UC,Provider.QUARK -> requireNotNull(drive).address
         }
         if (!url.web()) throw UserProblem("服务未提供有权播放的媒体地址")
         val stream = if (!a.type.server && url.startsWith("http://")) "https://" + url.removePrefix("http://") else url
@@ -586,20 +616,21 @@ object Servers {
             Provider.DAV, Provider.JELLY, Provider.EMBY ->
                 if (origin(stream) == origin(a.url)) credentials else mapOf("Referer" to a.url)
             Provider.ALI -> mapOf("Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to BROWSER_UA)
-            Provider.QUARK -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to QUARK_PC_UA)
-            Provider.UC -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "Origin" to a.type.web.trimEnd('/'), "User-Agent" to UC_PC_UA)
-            Provider.BAIDU -> mapOf("Cookie" to effectiveCookie, "Referer" to a.type.web, "User-Agent" to BAIDU_DLINK_UA)
+            Provider.QUARK,Provider.UC,Provider.BAIDU -> mappedMediaHeaders(a) - "Cookie"
         }
-        val mediaHeaders = if (a.type.browser && !allowDriveCookie(a.type,stream)) playHeaders - "Cookie" else playHeaders
-        val film = singleFilm(item.name,stream,a.source,id = item.id).copy(remark = if (item.audio) "音乐" else a.name)
+        val film = singleFilm(item.name,stream,a.source,id = drive?.file ?: item.id).copy(remark = if (item.audio) "音乐" else a.name)
         val mark = store.resume(film)
-        return Playback(film, start = if (mark.finished) 0L else mark.position, headers = mediaHeaders, audio = item.audio)
+        val playback = Playback(film, start = if (mark.finished) 0L else mark.position, headers = playHeaders, audio = item.audio,
+            davRoot = if (a.type == Provider.DAV) a.url else "")
+        return if (login != null) DriveMediaAccess.attach(playback,login,requireNotNull(drive)) else playback
     }
 
-    private fun allowedDav(root: String, url: String): Boolean = runCatching {
+    internal fun allowedDav(root: String, url: String): Boolean = runCatching {
         val base = root.toHttpUrl()
         val next = url.toHttpUrl()
-        url.web() && origin(root) == origin(url) && next.encodedPath.startsWith(base.encodedPath.trimEnd('/') + "/") &&
+        url.web() && origin(root) == origin(url) &&
+            next.username.isEmpty() && next.password.isEmpty() && next.fragment == null &&
+            next.encodedPath.startsWith(base.encodedPath.trimEnd('/') + "/") &&
             next.pathSegments.none { it == "." || it == ".." || '/' in it || '\\' in it } && next.query == null
     }.getOrDefault(false)
     fun dav(raw: String, root: String, target: String): List<RemoteFile> {

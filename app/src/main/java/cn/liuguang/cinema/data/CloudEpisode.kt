@@ -12,22 +12,32 @@ internal class ShareRequest(
     val useSite: (() -> Unit)? = null
 )
 
-/** The same policy applies to an explicit selection and the next episode.
- * Never replace a native UC route or an explicit site permission choice. */
+/** A locally selected official-file preference applies to the next episode too.
+ * An existing account alone should not replace a site's route or proxy. */
 internal fun Catalog.linkedCloud(store: Vault, site: Site, request: Playback) =
-    CloudEpisode.linked(site,request,authorized(site),store.flag("private")) { type ->
+    if (!hostFilesFirst(site)) null else CloudEpisode.linked(site,request,authorized(site),store.flag("private")) { type ->
         siteAccounts.status(site,LoginSite.of(type)) == SiteAccess.NATIVE && CloudCredentials.saved(store,type)
     }
+
+/** True means that this selection must reach the active component first.
+ * The decision is shared by a direct tap and automatic next-episode playback. */
+internal fun Catalog.componentFirst(site: Site?, address: String, force: Boolean = false): Boolean {
+    if (site == null || site.fromPeer || !site.requiresDirectory) return false
+    if (force || !hostFilesFirst(site)) return true
+    val provider = CloudShare.parse(address)?.provider ?: return false
+    return provider == Provider.UC || siteAccounts.status(site,LoginSite.of(provider)) != SiteAccess.NATIVE
+}
 
 /** Keep the catalog's title, queue, selection and clock. A private playback
  * address belongs to this one confirmed file, never to the catalog row. */
 internal fun Playback.withCloudFile(file: Playback): Playback {
     require(file.film.site.startsWith("server:") && file.episode.url.web() && !live && cacheId.isBlank())
-    return selectEpisode(line,index,start).copy(
+    val selected = selectEpisode(line,index,start).copy(
         savedDuration=savedDuration, stream=file.episode.url, resolvedIndex=index,
         headers=file.headers, audio=file.audio, driveSubtitles=file.driveSubtitles,
         cloudSource=file.film.site, publicOnly=true
     )
+    return selected.copy(driveMedia=file.driveMedia?.forEpisode(file,selected))
 }
 
 /**

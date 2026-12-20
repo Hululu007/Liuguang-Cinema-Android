@@ -23,7 +23,10 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.*
+import androidx.media3.common.Player
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.MainActivity
 import cn.liuguang.cinema.player.PlaybackService
@@ -80,30 +83,48 @@ import kotlin.math.roundToInt
 @Composable private fun BoxScope.MiniControls(model: CinemaModel,width: Dp) {
     val service by PlaybackService.instance.collectAsState()
     val engine=service
-    val playing=engine!=null && !engine.ended && (engine.playing || engine.buffering && engine.player.playWhenReady)
+    // The button acts on playWhenReady, which can change while isPlaying stays
+    // false (buffering, focus loss, preparing a new decoder). Track that same
+    // intent in the label and icon, including when the engine is replaced.
+    val active = engine?.player
+    var requested by remember(active) { mutableStateOf(active?.playWhenReady == true) }
+    DisposableEffect(active) {
+        val listener = object : Player.Listener {
+            override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+                requested = playWhenReady
+            }
+        }
+        active?.addListener(listener)
+        requested = active?.playWhenReady == true
+        onDispose { active?.removeListener(listener) }
+    }
+    val playing=engine!=null && !engine.ended && requested
     val size=minOf(48.dp,width/3)
-    @Composable fun control(icon: ImageVector, name: String, action: ()->Unit) {
-        IconButton(action,Modifier.size(size).focusRing(CircleShape)) {
+    @Composable fun control(id: String, icon: ImageVector, name: String, action: ()->Unit) {
+        // Keep the accessible action and its changing name on one stable button.
+        // A label on the child glyph can otherwise be merged into the window.
+        IconButton(action,Modifier.size(size).focusRing(CircleShape)
+            .testTag("inline-$id").semantics { contentDescription = name }) {
             Box(Modifier.size(33.dp).background(Color.Black.copy(.61f),CircleShape),contentAlignment=Alignment.Center) {
-                Icon(icon,name,Modifier.size(21.dp),tint=Color.White)
+                Icon(icon,null,Modifier.size(21.dp),tint=Color.White)
             }
         }
     }
     Row(Modifier.align(Alignment.TopCenter).fillMaxWidth(),horizontalArrangement=Arrangement.SpaceBetween) {
-        control(Icons.Outlined.OpenInFull,"返回播放页",model::returnToPlayer)
+        control("restore",Icons.Outlined.OpenInFull,"返回播放页",model::returnToPlayer)
         if (engine!=null) {
             val failed=engine.failure.isNotBlank()
-            control(when { failed -> Icons.Outlined.Refresh; playing -> Icons.Outlined.Pause; else -> Icons.Outlined.PlayArrow },
+            control("toggle",when { failed -> Icons.Outlined.Refresh; playing -> Icons.Outlined.Pause; else -> Icons.Outlined.PlayArrow },
                 when { failed -> "重试小窗播放"; playing -> "暂停小窗"; else -> "继续小窗播放" }) {
                 when {
                     failed -> engine.retry()
-                    engine.ended -> { engine.player.seekTo(0); engine.player.play() }
+                    engine.ended -> { engine.seekFromUser(0); engine.player.play() }
                     engine.player.playWhenReady -> engine.player.pause()
                     else -> engine.player.play()
                 }
             }
         }
-        control(Icons.Outlined.Close,"关闭小窗并结束播放",model::endVideo)
+        control("close",Icons.Outlined.Close,"关闭小窗并结束播放",model::endVideo)
     }
     if (engine?.buffering==true) LinearProgressIndicator(Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(2.dp))
 }

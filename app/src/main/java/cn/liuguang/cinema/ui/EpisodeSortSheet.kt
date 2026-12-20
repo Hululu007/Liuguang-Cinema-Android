@@ -60,7 +60,7 @@ import kotlinx.coroutines.*
         }
         val rows = if (enabled) auto else line.episodeIndex.original.indices
         if (rows == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false).heightIn(max=430.dp),
+        FeedList(Modifier.fillMaxWidth().weight(1f,false).heightIn(max=430.dp),tvBack=false,
             verticalArrangement=Arrangement.spacedBy(3.dp)) {
             item { Text(hint,style=typography.bodySmall,color=palette.onSurfaceVariant) }
             items(rows.orEmpty(),key={ it }) { i ->

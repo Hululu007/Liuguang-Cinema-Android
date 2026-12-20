@@ -15,7 +15,6 @@ import androidx.compose.ui.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.flow.drop
@@ -68,12 +67,8 @@ import kotlin.math.abs
     BackHandler(model.screen == Screen.Channel && (rearrange || tv != null && !tv.inHeader)) {
         if (rearrange) rearrange = false else tv?.top()
     }
-    val remote = if (tv == null) Modifier else Modifier.onPreviewKeyEvent {
-        if (it.nativeKeyEvent.keyCode != android.view.KeyEvent.KEYCODE_MENU) false
-        else {
-            if (it.type == KeyEventType.KeyUp && !it.nativeKeyEvent.isCanceled) manage = true
-            true
-        }
+    val remote = Modifier.tvRelease(board?.id,enabled=tv != null && model.screen==Screen.Channel && !manage) {
+        manage = true
     }
     val layoutTools = @Composable {
         if (compact) Tool(if (rearrange) Icons.Outlined.Done else Icons.Outlined.Tune,
@@ -149,7 +144,8 @@ import kotlin.math.abs
                 }
                 val localArt = board.shelves.any { it.widget.isEmpty() && it.module in setOf("spotlight","pair","cities") }
                 CinemaIllustrations(localArt) {
-                    LazyColumn(state=state,verticalArrangement=Arrangement.spacedBy(layout.gap),
+                    FeedList(state=state,enabled=model.screen == Screen.Channel && !rearrange,bottom=phoneDockClearance,
+                        verticalArrangement=Arrangement.spacedBy(layout.gap),
                         contentPadding=PaddingValues(bottom=phoneDockClearance)) {
                         if (paired) item("paired-"+board.id) {
                             Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(layout.gap)) {

@@ -312,11 +312,12 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     }
     var categoryHeight by remember(scale) { mutableStateOf(48.dp) }
     val showMenu = site != null && menu.isNotEmpty()
-    NextCatalog(model,state,remaining.size)
+    val feed = rememberFeed(state)
     if (showFilter) FilterPanel(model,filters) { showFilter = false }
     val grid = @Composable {
-        LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("vod-list"),state,
-            contentPadding = PaddingValues(top = if (hasHero) 0.dp else navHeight, bottom = phoneDockClearance),
+        LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("vod-list").then(feed.input),state,
+            contentPadding = PaddingValues(top = if (hasHero) 0.dp else navHeight,
+                bottom = feed.bottomInset(phoneDockClearance,phoneDockClearance)),
             verticalArrangement = Arrangement.spacedBy(14.dp)) {
             if (site == null) {
                 full("arrival") { Arrival(model,Modifier.fillMaxWidth().height(heroHeight).testTag(if (liveOnly) "vod-live-only" else "vod-empty"),liveOnly,compactActions) }
@@ -337,16 +338,16 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
             }
             if (history.isNotEmpty() && landing && !duplicate && (!page.loading || films.isNotEmpty())) full("recent") { ResumeRail(model,history) }
             if (site == null) full("link") { LinkCard(model) }
-            if (site != null && page.problem.isNotEmpty()) full("problem") {
+            if (site != null && page.problem.isNotEmpty() && !page.more) full("problem") {
                 val trust = site.requiresDirectory && !model.catalog.authorized(site)
                 val context = androidx.compose.ui.platform.LocalContext.current
-                val verify = site.bili && page.problem == BiliDirectory.verification
-                CatalogNotice(if (trust) "启用仓库站点" else if (page.more) "下一页未能加载" else "暂时无法加载",
+                val verify = model.canVerifyHome(site,page)
+                CatalogNotice(if (trust) "启用仓库站点" else "暂时无法加载",
                     page.problem,if (trust) Icons.Outlined.VerifiedUser else Icons.Outlined.CloudOff,
                     if (trust) "启用本站" else if (verify) "到 B 站验证" else "重试",{
                         when {
                             trust -> model.prepareDirectories(target=site)
-                            verify -> model.startBiliVerification(page.category) { model.load(page.category, page.filters, more = page.more) }
+                            verify -> model.verifyHome(site,page)
                             else -> model.load(more = page.more)
                         }
                     },
@@ -420,7 +421,9 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
                     Action("切换站点",Icons.Outlined.Layers) { model.picker = true }
                 }
             }
-            recoveredPage(model, page)
+            if (page.more && page.problem.isNotEmpty()) full("append-error") {
+                Box(Modifier.padding(horizontal=16.dp)) { CatalogProblem(model) }
+            }
             if (page.loading && films.isNotEmpty()) full("working") {
                 Row(Modifier.fillMaxWidth().padding(22.dp),horizontalArrangement = Arrangement.Center) {
                     CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
@@ -463,6 +466,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
         HomeBar(model,collapse,Modifier.onSizeChanged { navHeight = with(density) { it.height.toDp() } })
         if (page.loading && !page.more) LinearProgressIndicator(
             Modifier.fillMaxWidth().padding(top = navHeight).height(2.dp),color = signal,trackColor = Color.Transparent)
+        NextCatalog(model,state,feed,remaining.size)
     }
 }
 

@@ -176,7 +176,7 @@ import cn.liuguang.cinema.data.*
                     state.loading -> Box(Modifier.height(48.dp).weight(1f),contentAlignment = Alignment.Center) {
                         CircularProgressIndicator(Modifier.size(24.dp),color = pearl,strokeWidth = 2.dp)
                     }
-                    state.error.isNotBlank() -> CinemaButton("重新加载",Icons.Outlined.Refresh,Modifier.weight(1f)) { model.open(film) }
+                    state.error.isNotBlank() -> CinemaButton(if(state.error == cn.liuguang.cinema.data.BiliDirectory.verification) "前往验证" else "重新加载",Icons.Outlined.Refresh,Modifier.weight(1f)) { model.retryDetail(film) }
                     episode != null -> {
                         val name = episode.name.takeUnless { it == film.name }.orEmpty()
                         val action = when {
@@ -237,7 +237,8 @@ import cn.liuguang.cinema.data.*
     }
     val navPad = phoneBottom.asPaddingValues().calculateBottomPadding()
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(),list,contentPadding = PaddingValues(bottom = navPad + 30.dp)) {
+        FeedList(Modifier.fillMaxSize(),list,enabled=model.screen == Screen.Detail && !download && !showSources,
+            bottom=navPad + 12.dp,contentPadding = PaddingValues(bottom = navPad + 30.dp)) {
             item("film") {
                 FilmHeader(model,state,favorite, if (site == null) null else ({
                     showSources = true

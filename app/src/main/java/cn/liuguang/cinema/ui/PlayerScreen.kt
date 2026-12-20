@@ -137,6 +137,8 @@ internal enum class Drawer(val title: String) {
         set(value) {
             if (value == menu) return
             digits = ""
+            controlPress = null
+            if (value != null && remotePreview) preview = null
             val previous = menu
             menuReturn = null
             trail = when {
@@ -157,13 +159,36 @@ internal enum class Drawer(val title: String) {
     var pos by mutableLongStateOf(0)
     var duration by mutableLongStateOf(0)
     var buffered by mutableLongStateOf(0)
-    val tvRestore = FocusRequester()
-    var tvTool by mutableStateOf("")
-    var railFocused = false
-    var playFocused = false
+    var tvTool = ""
+    var focusedTvTool = ""
+    private val tvTargets = mutableMapOf<String,FocusRequester>()
+    fun tvTarget(tool: String) = tvTargets.getOrPut(tool) { FocusRequester() }
+    fun tvSize() {
+        expanded = !expanded
+        tvTool = if (expanded) "" else "size"
+        touch()
+    }
+    var railFocused by mutableStateOf(false)
+    var playFocused by mutableStateOf(false)
     var digits by mutableStateOf("")
     var digitsChanged by mutableIntStateOf(0)
-    var preview by mutableStateOf<Long?>(null)
+    var seeking by mutableStateOf<RemoteSeek?>(null)
+    var controlPress: RemotePress? = null
+    var remotePreview by mutableStateOf(false)
+        private set
+    private var mark by mutableStateOf<Long?>(null)
+    var preview: Long?
+        get() = mark
+        set(value) {
+            seeking = null
+            controlPress = null
+            remotePreview = false
+            mark = value
+        }
+    fun previewRemote(value: Long?) {
+        mark = value
+        remotePreview = value != null
+    }
     var hover by mutableStateOf<Long?>(null)
     var ratio by mutableIntStateOf(engine.options.ratio)
     private val subtitleLoads = CommentLoads()
@@ -269,7 +294,7 @@ internal enum class Drawer(val title: String) {
     val step get() = (store.string("seek").toLongOrNull() ?: 5L).coerceIn(1, 180) * 1000
     fun touch() { controls = true; change++ }
     fun toggle() {
-        if (engine.ended) { player.seekTo(0); player.play() }
+        if (engine.ended) { engine.seekFromUser(0); player.play() }
         else if (player.playWhenReady) player.pause() else player.play()
         touch()
     }
@@ -277,7 +302,7 @@ internal enum class Drawer(val title: String) {
         if (!engine.rollingWindow && duration > 0 && player.isCurrentMediaItemSeekable) {
             pos = to.coerceIn(0, duration)
             engine.viewing.userSeek(pos,duration)
-            player.seekTo(pos)
+            engine.seekFromUser(pos)
         }
         preview = null
         touch()
@@ -299,7 +324,10 @@ internal enum class Drawer(val title: String) {
             drawer != null -> backInDrawer()
             preview != null -> { preview = null; touch() }
             locked -> { locked = false; touch() }
-            expanded -> { expanded = false; if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED; touch() }
+            expanded -> {
+                tvSize()
+                if (activity.canRotate) activity.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+            }
             else -> {
                 engine.persist()
                 if (player.playWhenReady && !engine.ended && engine.failure.isEmpty() && model.minimizeVideo()) return
@@ -386,6 +414,15 @@ internal enum class Drawer(val title: String) {
     val actionFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val pip = activity.inPip || miniature
+    // Keep a tablet's split and the original video surface. Only the controls
+    // switch to remote navigation for this player, never the saved preference.
+    val remoteWindow = !item.audio && layout.width >= 550.dp && layout.height >= 360.dp &&
+        layout.width > layout.height && LocalFold.current == null
+    var remoteInput by remember(layout.mode,remoteWindow) { mutableStateOf(false) }
+    val tvControls = layout.tv || remoteInput
+    val resizable = remoteWindow && layout.twoPanes
+    val controlLayout = if (remoteInput) layout.copy(mode = LayoutMode.Tv) else layout
+    val windowFocused = androidx.compose.ui.platform.LocalWindowInfo.current.isWindowFocused
     LaunchedEffect(miniature) {
         if (miniature) {
             state.dismissDrawer()
@@ -482,7 +519,7 @@ internal enum class Drawer(val title: String) {
     LaunchedEffect(item, pip, player, engine.playing) { activity.refreshPip() }
     LaunchedEffect(item, pip, player) {
         state.ratio = engine.options.ratio
-        if (!pip && !layout.tv) runCatching { focus.requestFocus() }
+        if (!pip && !tvControls) runCatching { focus.requestFocus() }
         state.pictureHeight = 0
         state.speed = player.playbackParameters.speed
         state.preview = null
@@ -551,9 +588,32 @@ internal enum class Drawer(val title: String) {
         }
     }
     LaunchedEffect(engine.ended) { if (engine.ended && !pip) state.touch() }
-    LaunchedEffect(item, pip, layout.tv) {
+    LaunchedEffect(item, pip, layout.mode) {
         state.digits = ""
         state.preview = null
+        state.tvTool = ""
+        state.focusedTvTool = ""
+    }
+    LaunchedEffect(windowFocused,tvControls,state.seeking,item,player) {
+        if (!windowFocused || !tvControls || pip) {
+            state.controlPress = null
+            if (state.remotePreview) state.preview = null
+            return@LaunchedEffect
+        }
+        val press = state.seeking ?: return@LaunchedEffect
+        while (state.seeking === press) {
+            val wait = press.nextTick(android.os.SystemClock.uptimeMillis()) ?: break
+            delay(wait)
+            if (state.seeking !== press) return@LaunchedEffect
+            if (engine.current !== item || engine.player !== player || state.drawer != null ||
+                !player.isCurrentMediaItemSeekable || state.duration <= 0 || engine.rollingWindow) {
+                state.preview = null
+                return@LaunchedEffect
+            }
+            val at = press.mark(android.os.SystemClock.uptimeMillis(),state.duration)
+            state.previewRemote(at)
+            if (at == 0L || at == state.duration) break
+        }
     }
     LaunchedEffect(state.digitsChanged) {
         if (state.digits.isNotEmpty()) {
@@ -562,23 +622,34 @@ internal enum class Drawer(val title: String) {
         }
     }
     val previewing by remember(state) { derivedStateOf { state.preview != null } }
-    LaunchedEffect(state.change, state.drawer, previewing, pointer, engine.playing, state.controls) {
+    LaunchedEffect(state.change, state.drawer, previewing, pointer, engine.playing, state.controls,tvControls) {
         if (state.controls && state.drawer == null && !previewing && engine.playing && !pointer) {
-            delay(3000)
+            delay(if (tvControls) 5000L else 3000L)
             state.controls = false
         }
     }
-    LaunchedEffect(item, pip, layout.tv, state.drawer, state.controls, locked) {
-        if (!pip && state.drawer == null && (!state.controls || layout.tv))
-            if (layout.tv && state.controls && !locked) {
-                val restored = state.tvTool.isNotEmpty() && runCatching { state.tvRestore.requestFocus() }.getOrDefault(false)
-                if (!restored) runCatching { actionFocus.requestFocus() }
-                state.tvTool = ""
-            } else runCatching { focus.requestFocus() }
+    LaunchedEffect(item, pip, tvControls, state.drawer, state.controls, locked) {
+        // Visible TV targets are requested inside TvPlayback after its animated
+        // content enters composition. Requesting here can lose a just-opened bar.
+        if (!pip && state.drawer == null && (!state.controls || tvControls && locked))
+            runCatching { focus.requestFocus() }
     }
     val shortcuts = if (pip) Modifier else Modifier.focusRequester(focus).onFocusChanged { focused = it.isFocused }.onPreviewKeyEvent {
-        state.handleKey(it,item,layout.tv,focused,actionFocus)
-    }.tvConfirm(layout.tv && focused && !locked && state.drawer == null && !previewing && state.digits.isEmpty(),
+        if (!tvControls && remoteWindow && !locked && state.drawer == null && it.playbackRemote()) {
+            remoteInput = true
+            if (it.key.isConfirm() || state.controls && (it.key == Key.DirectionLeft || it.key == Key.DirectionRight || it.key == Key.DirectionUp)) {
+                state.tvTool = when {
+                    it.key == Key.DirectionLeft -> Icons.Outlined.ClosedCaption.name
+                    it.key == Key.DirectionRight && resizable -> "size"
+                    it.key == Key.DirectionUp -> "rail"
+                    else -> ""
+                }
+                state.touch()
+                return@onPreviewKeyEvent true
+            }
+        }
+        state.handleKey(it,item,layout.tv || remoteInput,focused,actionFocus,resizable)
+    }.tvConfirm(tvControls && focused && !locked && state.drawer == null && !previewing && state.digits.isEmpty(),
         item, state::toggle) { state.quickOptions() }.focusable()
     val input = Modifier.movieGestures(state,activity,item)
     val hinge = LocalFold.current?.takeIf { !pip && !layout.tv }
@@ -649,7 +720,7 @@ internal enum class Drawer(val title: String) {
                     it.resizeMode = ratios[state.ratio].second
                     it.subtitleView?.let { subtitles ->
                         subtitles.visibility = if (state.showText && state.subtitle==null && !connected && liveText.isBlank()) View.VISIBLE else View.GONE
-                        subtitleLook.applyEmbedded(subtitles,compact,pip,layout.tv && state.controls && !pip,fonts.face("subtitle"))
+                        subtitleLook.applyEmbedded(subtitles,compact,pip,tvControls && state.controls && !pip,fonts.face("subtitle"))
                     }
                 }) }
                 if (!pip && engine.failure.isEmpty() && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it,model::alert) },
@@ -683,24 +754,27 @@ internal enum class Drawer(val title: String) {
                         .clip(radius).background(Color.Black.copy(.7f)).clickable { engine.captions.stop() }.padding(9.dp), color = Color.White, style = typography.labelMedium)
                     CompositionLocalProvider(LocalContentColor provides Color.White, LocalCinema provides true) {
                         val chrome = remember {
-                            androidx.compose.animation.core.MutableTransitionState(layout.tv || layout.reduce)
+                            androidx.compose.animation.core.MutableTransitionState(tvControls || layout.reduce)
                         }.apply { targetState = state.controls && state.drawer == null }
                         androidx.compose.animation.AnimatedVisibility(chrome,
                             enter = when {
                                 layout.reduce -> EnterTransition.None
-                                layout.tv -> fadeIn(tween(110))
+                                tvControls -> fadeIn(tween(110))
                                 else -> fadeIn(tween(98,easing=panelEase)) + slideInVertically(tween(170,easing=panelEase)) { it/45 }
                             },
-                            exit = if (layout.reduce || layout.tv && state.drawer!=null) ExitTransition.None
+                            exit = if (layout.reduce || tvControls && state.drawer!=null) ExitTransition.None
                                 else fadeOut(tween(98))) {
-                            Box(Modifier.fillMaxSize().background(if(layout.tv && layout.rail) tvShade else shading).then(if(compact) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.systemGestures)))
-                                .padding(horizontal = if (layout.tv && layout.rail) layout.safeTv else if (layout.small) 6.dp else 10.dp, vertical = if (layout.tv && layout.rail) layout.safeTv * .5f else 6.dp)) {
+                            val safeTv = if (compact) 12.dp else controlLayout.safeTv.coerceAtLeast(12.dp)
+                            Box(Modifier.fillMaxSize().background(if(tvControls) tvShade else shading).then(if(compact) Modifier else Modifier.windowInsetsPadding(WindowInsets.safeDrawing.union(WindowInsets.systemGestures)))
+                                .padding(horizontal = if (tvControls) safeTv else if (layout.small) 6.dp else 10.dp, vertical = if (tvControls) safeTv * .5f else 6.dp)) {
                                 if (locked) {
                                     Box(Modifier.align(Alignment.CenterStart)) { Tool(Icons.Outlined.Lock, "解锁") { state.locked = false; state.touch() } }
+                                } else if (tvControls) {
+                                    CompositionLocalProvider(LocalLayout provides controlLayout) {
+                                        TvPlayback(state,item,actionFocus,resizable)
+                                    }
                                 } else if (compact) {
                                     CompactControls(state,item,activity,actionFocus)
-                                } else if (layout.tv && layout.rail) {
-                                    TvPlayback(state,item,actionFocus)
                                 } else if (!layout.tv && !item.audio) {
                                     FilmControls(state,item,actionFocus)
                                 } else {
@@ -743,7 +817,7 @@ internal enum class Drawer(val title: String) {
                         }
                     }
                     GestureFeedback(state)
-                    if (layout.tv && state.digits.isNotEmpty()) TvNumberPreview(state,item)
+                    if (tvControls && state.digits.isNotEmpty()) TvNumberPreview(state,item)
                 }
             }
             if (division != null) {
@@ -765,7 +839,7 @@ internal enum class Drawer(val title: String) {
         }
         if (!pip) {
             Box(Modifier.secondPane(hinge)) {
-                CompositionLocalProvider(LocalLayout provides (hinge?.area(layout) ?: layout)) {
+                CompositionLocalProvider(LocalLayout provides (hinge?.area(controlLayout) ?: controlLayout)) {
                     PlayerDrawers(model,item,state,launch)
                 }
             }

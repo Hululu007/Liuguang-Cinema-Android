@@ -7,12 +7,12 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 object BiliClient {
-    private const val api = "https://api.bilibili.com"
+    internal const val api = "https://api.bilibili.com"
     private const val CACHE_TTL_MS = 90_000L
     internal const val BROWSER_UA =
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
     private val referer = mapOf("Referer" to "https://www.bilibili.com/")
-    private val browserHeaders = mapOf(
+    internal val browserHeaders = mapOf(
         "User-Agent" to BROWSER_UA,
         "Referer" to "https://www.bilibili.com/",
         "Origin" to "https://www.bilibili.com"
@@ -63,21 +63,33 @@ object BiliClient {
     }
 
     internal fun data(doc: JSONObject): JSONObject {
+        if (BiliDirectory.requiresVerification(doc)) throw BiliVerificationNeeded()
         when(doc.optInt("code", -1)) {
             0 -> return doc.optJSONObject("data") ?: doc.optJSONObject("result") ?: throw UserProblem("未读取到哔哩哔哩数据")
             -101 -> throw BiliPermissionProblem("哔哩哔哩登录已过期，请重新扫码",expired=true)
-            -352, -412 -> throw UserProblem("哔哩哔哩暂时限制访问，请稍后再试")
             -403, -10403, 53013 -> throw BiliPermissionProblem("当前账号没有访问权限")
             else -> throw UserProblem("哔哩哔哩暂时无法提供此内容")
         }
     }
 
-    private suspend fun get(store: Vault, path: String, personal: Boolean = true): JSONObject {
-        val session = if (personal) store.string("bili.session") else ""
-        val headers = if (session.isEmpty()) browserHeaders else browserHeaders + ("Cookie" to "SESSDATA=$session")
-        val response = Net.read(api + path, headers, publicOnly = true, follow = false)
+    private fun requireProfile(store: Vault, expected: Long) {
+        if (store.flag("private") || profile(store)?.id != expected)
+            throw UserProblem("账号或隐私设置已变化，请重新打开")
+    }
+
+    internal suspend fun get(store: Vault, path: String, personal: Boolean = true, expected: Long? = null): JSONObject {
+        require(path.startsWith("/") && !path.startsWith("//"))
         currentCoroutineContext().ensureActive()
-        if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
+        if (expected != null) requireProfile(store,expected)
+        if (personal && store.flag("private")) throw UserProblem("隐私模式已开启，请重新打开")
+        val revision = store.biliRevision.value
+        val session = if (personal) store.string("bili.session") else ""
+        val headers = BiliApi.headers(store,session,personal)
+        val response = BiliApi.read(api + path,headers)
+        currentCoroutineContext().ensureActive()
+        if (expected != null) requireProfile(store,expected)
+        if (personal && (store.biliRevision.value != revision || store.flag("private") ||
+            store.string("bili.session") != session)) throw UserProblem("账号已切换，请重新打开")
         return data(JSONObject(response.text()))
     }
 
@@ -129,32 +141,34 @@ object BiliClient {
         require(result.profile.id > 0 && result.session.isNotBlank())
         clearCache()
         synchronized(store) {
-            store.put("bili.profile", profileJson(result.profile))
-            store.put("bili.session", result.session)
+            store.replaceBili(BiliVaultRecord(profileJson(result.profile).toString(), result.session,
+                store.biliLibrary.loginRecord(result)))
+            if (!store.flag("private")) store.biliDirectory.acceptLogin(result)
         }
     }
 
-    fun profile(store: Vault): Profile? {
-        if (store.string("bili.session").isEmpty()) return null
-        return decodeProfile(store.json("bili.profile"))
+    fun profile(store: Vault): Profile? = synchronized(store) {
+        if (store.string("bili.session").isEmpty()) null else decodeProfile(store.json("bili.profile"))
     }
 
     /** Silently refreshes avatar, nickname and VIP state from the login navigation endpoint. */
     suspend fun refreshProfile(store: Vault): Profile? {
-        val session = store.string("bili.session")
-        if (session.isEmpty()) return null
-        val current = profile(store)
+        val (session,current,revision) = synchronized(store) {
+            val active = store.string("bili.session")
+            if (active.isEmpty() || store.flag("private")) return null
+            Triple(active,profile(store),store.biliRevision.value)
+        }
         val updated = try {
-            val headers = browserHeaders + ("Cookie" to "SESSDATA=$session")
-            val response = Net.read("$api/x/web-interface/nav", headers, publicOnly = true, timeoutSeconds = 10, follow = false)
+            val headers = BiliApi.headers(store,session,true)
+            val response = BiliApi.read("$api/x/web-interface/nav", headers, timeoutSeconds = 10)
             val doc = JSONObject(response.text())
+            if (BiliDirectory.requiresVerification(doc)) throw BiliVerificationNeeded()
             val payload = doc.optJSONObject("data")
             if (doc.optInt("code",-1) == -101 || doc.optInt("code",-1) == 0 && payload?.has("isLogin") == true &&
                 !payload.optBoolean("isLogin")) {
                 return synchronized(store) {
-                    if (store.string("bili.session") == session) {
-                        store.put("bili.session",null)
-                        store.put("bili.profile",null)
+                    if (store.biliRevision.value == revision && !store.flag("private") && store.string("bili.session") == session) {
+                        store.signOutBili()
                         clearCache()
                     }
                     profile(store)
@@ -167,17 +181,19 @@ object BiliClient {
             return current
         }
         return synchronized(store) {
-            if (store.string("bili.session") != session) profile(store) else {
+            if (store.biliRevision.value != revision || store.flag("private") || store.string("bili.session") != session) profile(store) else {
                 store.put("bili.profile", profileJson(updated))
                 updated
             }
         }
     }
 
-    suspend fun folders(store: Vault, profile: Profile): List<Folder> {
+    suspend fun folders(store: Vault, profile: Profile, refresh: Boolean = false): List<Folder> {
+        requireProfile(store,profile.id)
         val key = "${profile.id}|${store.string("bili.session").sha256()}"
-        cacheGet(folderCache, key)?.let { return it }
-        val result = get(store, "/x/v3/fav/folder/created/list-all?up_mid=${profile.id}").objects("list").map {
+        if (!refresh) cacheGet(folderCache, key)?.let { return it }
+        val result = get(store, "/x/v3/fav/folder/created/list-all?up_mid=${profile.id}",expected=profile.id).objects("list").map {
+            if (it.has("mid") && it.optLong("mid") != profile.id) throw UserProblem("收藏夹账号已变化，请刷新")
             Folder(it.optLong("id"), it.text("title"))
         }.filter { it.id > 0 && it.name.isNotBlank() }
         cachePut(folderCache, key, result)
@@ -202,20 +218,29 @@ object BiliClient {
             "order" to listOf("mtime","pubtime","view")[order.coerceIn(0,2)])
         else urlParams("$api/x/space/bangumi/follow/list", "vmid" to profile.id, "type" to tab, "pn" to page,
             "ps" to 30, "follow_status" to order.takeIf { it in 1..3 })
-        val doc = get(store, path.removePrefix(api))
+        val doc = get(store, path.removePrefix(api),expected=profile.id)
         return parse(doc, tab, page)
+    }
+
+    internal fun favorite(row: JSONObject): Film? {
+        val id = row.text("bvid").ifBlank { row.text("bv_id") }.ifBlank { "av"+row.text("id") }
+        if (!BiliLibraryProtocol.ugc(id) || row.text("title").isBlank() ||
+            row.has("type") && row.optInt("type") != 2) return null
+        return Film("bili",id,row.text("title"),image(row.text("cover")),
+            remark=row.optJSONObject("upper")?.text("name").orEmpty(),description=row.text("evaluate"),
+            webPage="https://www.bilibili.com/video/$id")
     }
 
     fun parse(doc: JSONObject, tab: Int, page: Int): Results {
         val rows = doc.objects(if (tab == 0) "medias" else "list")
         val entries = rows.mapNotNull { row ->
-            val id = if (tab == 0) row.text("bvid").ifBlank { row.text("bv_id") }.ifBlank { "av" + row.text("id") }
-                else "ss" + row.text("season_id")
+            if (tab == 0) return@mapNotNull favorite(row)
+            val id = "ss" + row.text("season_id")
             val name = row.text("title")
             if (!id.matches(Regex("BV[a-zA-Z0-9]{10}|(?:av|ss)[0-9]{1,20}")) || name.isBlank()) return@mapNotNull null
-            val label = if (tab == 0) row.optJSONObject("upper")?.text("name") else row.optJSONObject("new_ep")?.text("index_show")
+            val label = row.optJSONObject("new_ep")?.text("index_show")
             Film("bili", id, name, image(row.text("cover")), remark = label.orEmpty(), description = row.text("evaluate"),
-                webPage = if (tab == 0) "https://www.bilibili.com/video/$id" else "https://www.bilibili.com/bangumi/play/$id")
+                webPage = "https://www.bilibili.com/bangumi/play/$id")
         }
         return Results(entries, doc.optBoolean("has_more") || (tab != 0 && doc.optInt("total") > 30 * page))
     }
@@ -232,9 +257,24 @@ object BiliClient {
         val scope = if (personal) store.string("bili.session") else ""
         val key = "${film.site}|${film.id}|${scope.sha256()}"
         cacheGet(detailCache, key)?.let { return it }
-        val result = describe(film, get(store, detailPath(film.id),personal), film.id.startsWith("ss") || film.id.startsWith("ep"))
+        val data = get(store,detailPath(film.id),personal)
+        val result = officialDetail(film,data)
         cachePut(detailCache, key, result)
         return result
+    }
+
+    internal fun officialDetail(film: Film,data: JSONObject): Film {
+        val id = film.id
+        val season = id.startsWith("ss") || id.startsWith("ep")
+        if (id.startsWith("ss") && data.text("season_id") != id.drop(2) ||
+            !season && BiliLibraryProtocol.favoriteAid(id,data) == null)
+            throw UserProblem("网站返回了其他作品，请刷新片单")
+        val described = describe(film.copy(picture=film.picture.ifEmpty { image(data.text(if (season) "cover" else "pic")) }),
+            data,season)
+        if (!id.startsWith("ep")) return described
+        val selected = described.lines.singleOrNull()?.episodes?.singleOrNull { it.url.substringAfterLast(':') == id.drop(2) }
+            ?: throw UserProblem("哔哩哔哩没有返回此分集的正片")
+        return described.copy(lines=listOf(Line("哔哩哔哩",listOf(selected))))
     }
 
     internal fun describe(film: Film, data: JSONObject, season:Boolean): Film {
@@ -512,6 +552,11 @@ object BiliClient {
         return parts.joinToString("; ")
     }
 
+    private fun localVisitor(store: Vault, personal: Boolean, session: String): BiliDirectory.Credentials? {
+        if (!personal || store.flag("private") || store.string("bili.session") != session) return null
+        return store.biliDirectory.verifiedCredentials(session)
+    }
+
     private suspend fun guestCredentials(): BiliDirectory.Credentials? {
         if (CinemaData.ready) {
             try {
@@ -542,7 +587,7 @@ object BiliClient {
     ): JSONObject {
         suspend fun read(path: String, query: String): JSONObject {
             if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
-            val response = Net.read("$api$path?$query", headers, publicOnly = true, timeoutSeconds = 10, follow = false)
+            val response = BiliApi.read("$api$path?$query",headers,timeoutSeconds=10)
             currentCoroutineContext().ensureActive()
             if (personal && store.string("bili.session") != session) throw UserProblem("账号已切换，请重新打开")
             return data(JSONObject(response.text()))
@@ -562,6 +607,8 @@ object BiliClient {
                 throw ex
             } catch (ex: BiliPermissionProblem) {
                 throw ex
+            } catch (ex: BiliVerificationNeeded) {
+                throw ex
             } catch (_: Exception) {
                 // Some accounts/CDNs reject WBI playurl; retry the unsigned endpoint.
             }
@@ -575,17 +622,27 @@ object BiliClient {
         if (ref.size != 4 || ref.first() != "bili" || ref.drop(1).any { it.length !in 1..19 || it.toLongOrNull()?.toString() != it } ||
             ref[1].toLong() <= 0 || ref[2].toLong() <= 0 || ref[3].toLong() < 0) throw UserProblem("分集标识无效")
         val revision = store.biliRevision.value
-        val allowed = personal && owner?.fromPeer != true && !store.flag("private")
+        // Host-managed official playback still belongs to the originating
+        // directory. Check every owner, including scripts and future engines.
+        val policy = owner?.let { SiteAccounts(store) }
+        val consent = if (owner != null) policy?.biliConsent(owner) else null
+        val allowed = personal && owner?.fromPeer != true && !store.flag("private") && (policy == null || consent != null)
+        fun checkAccess() {
+            if (allowed && (revision != store.biliRevision.value || store.flag("private") ||
+                owner != null && policy?.biliConsent(owner) != consent))
+                throw UserProblem("哔哩哔哩账号已变化，请重试")
+        }
         val (_, aid, cid, ep) = ref
         val ugc = ep == "0"
         val qualityPreference = store.string("bili.quality", "auto")
         val audioPreference = store.string("bili.audio", "auto")
         val session = if (allowed) store.string("bili.session") else ""
-        val guest = guestCredentials()
+        val guest = localVisitor(store,allowed,session) ?: guestCredentials()
+        checkAccess()
         val cookie = mergeCookie(session, guest)
         val pageReferer = if (ugc) "https://www.bilibili.com/video/av$aid/" else "https://www.bilibili.com/bangumi/play/ep$ep"
         val headers = linkedMapOf(
-            "User-Agent" to BROWSER_UA,
+            "User-Agent" to guest?.userAgent.orEmpty().ifEmpty { BROWSER_UA },
             "Referer" to pageReferer,
             "Origin" to "https://www.bilibili.com"
         )
@@ -605,8 +662,7 @@ object BiliClient {
         val doc = fetchPlayUrl(ugc, args, headers, guest?.key?.takeIf { it.matches(Regex("[a-zA-Z0-9]{64}")) },
             store, session, allowed)
         currentCoroutineContext().ensureActive()
-        if (allowed && (revision != store.biliRevision.value || store.flag("private")))
-            throw UserProblem("哔哩哔哩账号已变化，请重试")
+        checkAccess()
         val parsed = parsePlayback(doc, qualityPreference, audioPreference)
         val target = parsed.primaryVideo
         if (!target.web() || !target.startsWith("https://")) throw UserProblem("播放地址已失效，请重试")
@@ -623,8 +679,9 @@ object BiliClient {
             audioStreams = parsed.audio,
             publicOnly = true,
             manifest = null,
+            siteMedia = null,
             biliAccess = BiliAccess(episodeId,revision,allowed,session.isNotBlank(),
-                accessHint(doc,parsed,session.isNotBlank()),owner)
+                accessHint(doc,parsed,session.isNotBlank()),owner,consent)
         )
     }
 }

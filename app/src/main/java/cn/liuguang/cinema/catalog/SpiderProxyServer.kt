@@ -11,13 +11,15 @@ import java.net.URLDecoder
 import java.net.Socket
 import java.io.IOException
 import cn.liuguang.cinema.data.LocalHttpRequest
+import cn.liuguang.cinema.player.CloudRangeRequest
 import kotlinx.coroutines.*
 
 data class ProxyReply(
     val status: Int = 200,
     val contentType: String = "application/octet-stream",
     val headers: Map<String, String> = emptyMap(),
-    val body: ByteArray = ByteArray(0)
+    val body: ByteArray = ByteArray(0),
+    internal val progressive: Boolean = false
 )
 
 /** Loopback HTTP proxy for CatVod proxy:// URLs. It forwards requests to the verified
@@ -80,6 +82,14 @@ class SpiderProxyServer(private val handler: suspend (Map<String, String>, Map<S
         val params = parseQuery(query)
         val site = params["site"]
         if (site != null && !validSite(site)) return error(400)
+        request.range?.let { value ->
+            if (value.length > 2048 || value.any(Char::isISOControl)) return error(400)
+            val expected = CloudRangeRequest.parse(value) ?: return error(400)
+            // Catalog forwards selected client headers as component parameters.
+            // Do not let a URL parameter silently replace the player's seek.
+            if (params.any { (key,range) -> key.equals("range",true) && CloudRangeRequest.parse(range) != expected })
+                return error(400)
+        }
 
         // One request per connection. A player often cancels a blocked HLS
         // read before any write can detect the disconnect. Cancel only this
@@ -112,12 +122,21 @@ class SpiderProxyServer(private val handler: suspend (Map<String, String>, Map<S
                     ?: ProxyReply(404,"text/plain; charset=utf-8",body="Not Found".toByteArray())
                 ensureActive()
                 val live = reply.status == 200 && reply.contentType == LiveFlv.MIME && LiveFlv.valid(reply.body)
-                if (method == "GET" && live != relay.attached) return@coroutineScope error(502)
+                val streaming = live || reply.progressive
+                if (method == "GET" && streaming != relay.attached) return@coroutineScope error(502)
+                val frame = DirectoryMedia.frame(reply.status,reply.contentType,
+                    if (live) DirectoryMedia.liveHeaders(reply.headers) else reply.headers,verifiedFlv=live)
+                if ((reply.status == 200 || reply.status == 206) && frame?.matches(request.range) != true)
+                    return@coroutineScope error(502)
+                if (reply.progressive && (reply.body.isNotEmpty() || frame?.stream != true))
+                    return@coroutineScope error(502)
+                if (!streaming && frame != null && frame.bytes >= 0 && frame.bytes != reply.body.size.toLong())
+                    return@coroutineScope error(502)
                 val body = rewriteBody(reply,params)
                 val adjusted = if (body === reply.body) reply else reply.copy(body=body)
                 val out = socket.getOutputStream()
-                writeResponse(out,adjusted,method == "HEAD",live)
-                if (live && method == "GET") relay.transfer(out)
+                writeResponse(out,adjusted,method == "HEAD",live,frame?.bytes)
+                if (streaming && method == "GET") relay.transfer(out)
             } finally {
                 relay.close()
                 runCatching { socket.close() }
@@ -126,6 +145,8 @@ class SpiderProxyServer(private val handler: suspend (Map<String, String>, Map<S
     }
 
     internal fun rewriteBody(reply: ProxyReply, params: Map<String, String>): ByteArray {
+        // A partial body has byte coordinates in the original representation.
+        if (reply.status != 200) return reply.body
         val isPlaylist = reply.contentType.contains("mpegurl", true) ||
             reply.body.size >= 7 && String(reply.body, 0, minOf(7, reply.body.size), Charsets.ISO_8859_1) == "#EXTM3U"
         if (!isPlaylist) return reply.body
@@ -134,7 +155,8 @@ class SpiderProxyServer(private val handler: suspend (Map<String, String>, Map<S
         return rewriteM3u8(text, base, port, params["site"].orEmpty()).toByteArray(Charsets.UTF_8)
     }
 
-    private fun writeResponse(out: OutputStream, reply: ProxyReply, headOnly: Boolean, live: Boolean = false) {
+    private fun writeResponse(out: OutputStream, reply: ProxyReply, headOnly: Boolean, live: Boolean = false,
+                              streamLength: Long? = null) {
         val status = reply.status.coerceIn(100, 599)
         val builder = StringBuilder("HTTP/1.1 ").append(status).append(' ').append(reason(status)).append("\r\n")
         val contentType = reply.contentType.takeIf { safeValue(it) && it.isNotBlank() } ?: "application/octet-stream"
@@ -146,7 +168,8 @@ class SpiderProxyServer(private val handler: suspend (Map<String, String>, Map<S
             if (!safeName(name) || !safeValue(value)) continue
             builder.append(name).append(": ").append(value).append("\r\n")
         }
-        if (!live) builder.append("Content-Length: ").append(reply.body.size).append("\r\n")
+        val size = if (reply.progressive) streamLength else reply.body.size.toLong()
+        if (!live && size != null && size >= 0) builder.append("Content-Length: ").append(size).append("\r\n")
         builder.append("Connection: close\r\n\r\n")
         out.write(builder.toString().toByteArray(Charsets.ISO_8859_1))
         if (!headOnly && reply.body.isNotEmpty()) out.write(reply.body)

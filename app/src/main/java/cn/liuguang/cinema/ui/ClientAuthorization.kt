@@ -6,6 +6,15 @@ import android.os.SystemClock
 import cn.liuguang.cinema.BuildConfig
 import java.util.concurrent.atomic.AtomicInteger
 
+/** A direct confirmation link may already have been consumed. An explicit
+ * second scan from the gallery can use the same pending ticket until expiry. */
+internal fun renewChallenge(remaining: Long, launched: Boolean, album: Boolean, saveFirst: Boolean): Boolean =
+    when {
+        remaining <= 0L -> true
+        launched -> !album || !saveFirst
+        else -> remaining <= if (saveFirst) 60_000L else 15_000L
+    }
+
 /**
  * One explicit, verified client launch per login challenge. A platform request code lets us
  * finish that confirmation screen on success without bringing another task to the front.
@@ -17,7 +26,7 @@ internal class ClientAuthorization(private val activity: Activity) {
 
     @Suppress("DEPRECATION") // finishActivity needs the platform request code.
     fun launch(intent: Intent) {
-        check(!activity.isFinishing && !activity.isDestroyed && intent.component != null)
+        check(request == 0 && !activity.isFinishing && !activity.isDestroyed && intent.component != null)
         val id = next.updateAndGet { if (it >= 0x6fff) 0x4000 else it + 1 }
         activity.startActivityForResult(intent,id)
         request = id

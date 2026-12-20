@@ -1,10 +1,73 @@
 package cn.liuguang.cinema.ui
 
 import android.view.KeyEvent as AndroidKey
+import android.view.InputDevice
+import android.view.ViewConfiguration
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.outlined.ClosedCaption
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.input.key.*
 import cn.liuguang.cinema.data.LiveCodec
 import cn.liuguang.cinema.data.Playback
+
+/** A TV box may identify itself as a tablet. Do not change its saved layout or
+ * reinterpret regular typing, pointer input or a handset's volume keys. */
+internal fun KeyEvent.playbackRemote(): Boolean {
+    val native = nativeKeyEvent
+    if (type != KeyEventType.KeyDown || native.repeatCount != 0) return false
+    return when (native.keyCode) {
+        AndroidKey.KEYCODE_DPAD_CENTER,AndroidKey.KEYCODE_MENU,AndroidKey.KEYCODE_CAPTIONS,
+        AndroidKey.KEYCODE_GUIDE,AndroidKey.KEYCODE_MEDIA_REWIND,AndroidKey.KEYCODE_MEDIA_FAST_FORWARD,
+        AndroidKey.KEYCODE_F11 -> true
+        AndroidKey.KEYCODE_DPAD_LEFT,AndroidKey.KEYCODE_DPAD_RIGHT,
+        AndroidKey.KEYCODE_DPAD_UP,AndroidKey.KEYCODE_DPAD_DOWN ->
+            native.isFromSource(InputDevice.SOURCE_DPAD)
+        else -> false
+    }
+}
+
+/** Dispatch only the release of a control pressed in this player and layer. */
+internal fun Overlay.releasedControl(event: KeyEvent): Boolean {
+    val native = event.nativeKeyEvent
+    if (event.type == KeyEventType.KeyDown && native.repeatCount == 0) controlPress = native.remotePress()
+    if (event.type != KeyEventType.KeyUp || !controlPress.matches(native)) return false
+    controlPress = null
+    return !native.isCanceled
+}
+
+private fun Overlay.timeline(event: KeyEvent, item: Playback, focused: Boolean): Boolean {
+    val native = event.nativeKeyEvent
+    val code = native.keyCode
+    val key = event.key
+    if (remotePreview && key.isConfirm()) {
+        // A cancelled press or the release of an unrelated OK must not commit.
+        if (event.type == KeyEventType.KeyDown && native.repeatCount == 0) seeking = null
+        if (releasedControl(event) && engine.current === item) preview?.let(::seek)
+        return true
+    }
+    val media = code == AndroidKey.KEYCODE_MEDIA_FAST_FORWARD || code == AndroidKey.KEYCODE_MEDIA_REWIND
+    val fine = remotePreview && (key == Key.DirectionUp || key == Key.DirectionDown)
+    val arrow = key == Key.DirectionLeft || key == Key.DirectionRight
+    if (!media && !fine && !(arrow && (focused || !controls || railFocused || remotePreview))) return false
+    if (item.live || engine.rollingWindow || duration <= 0 || !player.isCurrentMediaItemSeekable) return false
+    val current = seeking
+    if (event.type == KeyEventType.KeyUp) {
+        if (current != null && current.press.matches(native)) {
+            seeking = null
+            previewRemote(if (native.isCanceled) current.previous else current.mark(native.eventTime,duration))
+        }
+        return true
+    }
+    if (event.type == KeyEventType.KeyDown && native.repeatCount == 0 && engine.current === item) {
+        val forward = code == AndroidKey.KEYCODE_MEDIA_FAST_FORWARD || key == Key.DirectionRight || key == Key.DirectionUp
+        val press = RemoteSeek(code,native.deviceId,native.eventTime,preview,player.currentPosition,
+            step,forward,fine,ViewConfiguration.getLongPressTimeout().toLong(),native.downTime)
+        seeking = press
+        previewRemote(press.mark(native.eventTime,duration))
+        touch()
+    }
+    return true
+}
 
 internal fun Overlay.tune(item: Playback, delta: Int) {
     if (engine.current != item) return
@@ -15,23 +78,39 @@ internal fun Overlay.tune(item: Playback, delta: Int) {
 }
 
 internal fun Overlay.handleKey(
-    event: KeyEvent, item: Playback, tv: Boolean, focused: Boolean, actionFocus: FocusRequester
+    event: KeyEvent, item: Playback, tv: Boolean, focused: Boolean, actionFocus: FocusRequester,
+    resizable: Boolean
 ): Boolean {
     val key = event.key
     val code = event.nativeKeyEvent.keyCode
     if (tv) {
+        if (event.type == KeyEventType.KeyDown && event.nativeKeyEvent.repeatCount == 0) controlPress = null
         // Handle complete pairs before a slider, drawer or scrollable can eat BACK.
         if (key == Key.Back || key == Key.Escape) {
-            if (event.type == KeyEventType.KeyUp && !event.nativeKeyEvent.isCanceled) close()
+            if (releasedControl(event)) close()
             return true
         }
         if (code == AndroidKey.KEYCODE_MENU) {
-            if (event.type == KeyEventType.KeyUp && !event.nativeKeyEvent.isCanceled) {
-                if (drawer != null) dismissDrawer() else quickOptions()
+            if (releasedControl(event)) {
+                if (drawer != null) dismissDrawer()
+                else if (!locked) {
+                    tvTool = if (controls) focusedTvTool else ""
+                    quickOptions()
+                }
             }
             return true
         }
-        if (drawer == null && !locked && tvDigits(event,item)) return true
+        if (drawer == null && !locked) {
+            if (tvDigits(event,item)) return true
+            if (timeline(event,item,focused)) return true
+            if (resizable && code == AndroidKey.KEYCODE_F11) {
+                if (releasedControl(event)) {
+                    preview = null
+                    tvSize()
+                }
+                return true
+            }
+        }
     }
     val arrow = key == Key.DirectionLeft || key == Key.DirectionRight
     // A Slider also handles KeyUp. During a remote preview, only OK commits the seek.
@@ -52,7 +131,7 @@ internal fun Overlay.handleKey(
                 if (item.hasChoices) { touch(); drawer = Drawer.Episodes } else quickOptions()
                 return true
             }
-            AndroidKey.KEYCODE_CAPTIONS -> { captions(); return true }
+            AndroidKey.KEYCODE_CAPTIONS -> { tvTool = Icons.Outlined.ClosedCaption.name; captions(); return true }
             AndroidKey.KEYCODE_INFO -> { drawer = Drawer.Info; return true }
         }
     }
@@ -68,11 +147,11 @@ internal fun Overlay.handleKey(
     when {
         confirm && preview != null -> preview?.let(::seek)
         confirm && (focused || !controls) -> touch()
-        arrow && (focused || !controls || preview != null || tv && railFocused) &&
+        !tv && arrow && (focused || !controls || preview != null) &&
             !item.live && duration > 0 && player.isCurrentMediaItemSeekable -> {
             val delta = if (key == Key.DirectionLeft) -step else step
             val mark = ((preview ?: player.currentPosition.coerceAtLeast(0)) + delta).coerceIn(0,duration)
-            if (tv) { preview = mark; touch() } else seek(mark)
+            seek(mark)
         }
         key == Key.DirectionDown || key == Key.DirectionUp -> when {
             preview != null -> return true

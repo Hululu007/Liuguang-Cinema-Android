@@ -71,18 +71,17 @@ class Step3AlignmentTest {
         assertTrue(quarkLinks.contains(quark))
         val uc = "https://su.uc.cn/1_n0ZCv?token=abc123&client_id=381"
         val ucLinks = LoginSite.UC.destinationLinks(uc)
-        assertTrue(ucLinks.first().startsWith("https://broccoli.uc.cn/apps/ZY5qIZiK/routes/scan_confirm?"))
-        assertTrue(ucLinks.contains(uc))
+        assertTrue(ucLinks.isEmpty())
+        assertTrue(LoginSite.UC.destinationLinks("https://broccoli.uc.cn/apps/ZY5qIZiK/routes/scan_confirm?token=abc123&client_id=381").isEmpty())
         assertTrue(LoginCode.matches(LoginSite.ALI, "https://passport.alipan.com/qrcodeCheck.htm?lgToken=abc123&_from=havana", "abc123"))
         assertTrue(LoginCode.matches(LoginSite.ALI, ali, "abc123"))
         assertTrue(LoginCode.matches(LoginSite.QUARK, quarkLinks.first(), "abc123"))
-        assertTrue(LoginCode.matches(LoginSite.UC, ucLinks.first(), "abc123"))
+        assertTrue(LoginCode.matches(LoginSite.UC, uc, "abc123"))
         assertEquals(Provider.QUARK, CloudShare.parse("push://https://pan.quark.cn/s/abc12345")?.provider)
         val baidu = "https://wappass.baidu.com/wp/?qrlogin=&sign=abc123"
         val baiduLinks = LoginSite.BAIDU.destinationLinks(baidu)
-        assertTrue(baiduLinks[0].startsWith("bdnetdisk://"))
-        assertTrue(baiduLinks[1].startsWith("baiduyun://"))
-        assertTrue(baiduLinks.contains(baidu))
+        assertTrue(baiduLinks.isEmpty())
+        assertTrue(LoginCode.matches(LoginSite.BAIDU,baidu,"abc123"))
         for (site in LoginSite.entries) for (link in site.destinationLinks(bili))
             assertFalse("download landing: $link", link.contains("/download") || link.contains("appstore") || link.contains("play.google.com"))
     }
@@ -215,9 +214,24 @@ class Step3AlignmentTest {
 
     @Test fun cloudAccelerationDefaultsValidationAndBufferPlan() {
         assertEquals(CloudSettings.Accel(true,3,2), CloudSettings.parse(null,null,null))
-        assertEquals(CloudSettings.Accel(false,1,8), CloudSettings.parse("false","0","99"))
+        assertEquals(CloudSettings.Accel(false,1,16), CloudSettings.parse("false","0","99"))
         assertEquals(6, CloudSettings.parse("true","6","0").threads)
-        assertEquals(6, CloudSettings.parse("true","99","1").threads)
+        assertEquals(12, CloudSettings.parse("true","99","1").threads)
+        assertEquals(CloudSettings.Preset.STABLE,CloudSettings.parse(null,null,null).preset)
+        for (preset in CloudSettings.Preset.entries) {
+            val config = CloudSettings.parse("true",preset.connections.toString(),preset.sizeMb.toString())
+            assertEquals(preset,config.preset)
+            assertEquals(preset.connections,config.connections)
+            assertEquals(preset.sizeMb * 1024 * 1024,config.limitBytes)
+        }
+        val custom = CloudSettings.Accel(true,12,16)
+        assertTrue(custom.preset == null)
+        assertTrue(CloudSettings.Accel(true,6,8).preset == null)
+        assertEquals(1,custom.copy(enabled=false).connections)
+        for ((key,maximum) in mapOf("cloud.threads" to 12,"cloud.chunkMb" to 16)) {
+            assertTrue(LinkedChoices.valid(key,maximum.toString()))
+            assertFalse(LinkedChoices.valid(key,(maximum+1).toString()))
+        }
         assertTrue(CloudSettings.validPanSooKey("Abcdefghijkl_1-."))
         assertFalse(CloudSettings.validPanSooKey("short"))
         assertFalse(CloudSettings.validPanSooKey("has space value"))
@@ -595,7 +609,7 @@ class Step3AlignmentTest {
                 request.url.host == "passport.aliyundrive.com" && request.url.encodedPath.endsWith("/query.do") ->
                     jsonReply(url, """{"content":{"data":{"qrCodeStatus":"CONFIRMED","bizExt":"$pds"}}}""")
                 request.url.host == "auth.alipan.com" && request.url.encodedPath == "/v2/account/token" ->
-                    jsonReply(url, """{"access_token":"ali-access","refresh_token":"ali-refresh","expires_in":3600,"user_id":"uid-token","default_drive_id":"drive-1","nick_name":"阿里昵称"}""")
+                    jsonReply(url, """{"access_token":"ali-access","refresh_token":"ali-refresh","expires_in":3600,"user_id":"uid-from-pds","default_drive_id":"drive-1","nick_name":"阿里昵称"}""")
                 else -> throw IOException("unexpected $url")
             }
         }
@@ -651,7 +665,7 @@ class Step3AlignmentTest {
                 request.url.host == "auth.alipan.com" -> throw IOException("network")
                 request.url.host == "auth.aliyundrive.com" -> {
                     if (++renewals == 1) throw IOException("network")
-                    jsonReply(url,"""{"data":{"accessToken":"new","refreshToken":"rotated","userId":"unused"}}""")
+                    jsonReply(url,"""{"data":{"accessToken":"new","refreshToken":"rotated","userId":"user"}}""")
                 }
                 else -> error("unexpected origin")
             }
@@ -766,6 +780,26 @@ class Step3AlignmentTest {
         assertEquals("https://i0.hdslb.com/face.jpg", profile.avatar)
         assertTrue(profile.vip)
         assertEquals("年度大会员", profile.vipLabel)
+    }
+
+    @Test fun biliQrWithAChallengeRequiresOfficialConfirmationAndCannotPollAgain() = runBlocking {
+        val transport = LoginTransport { request ->
+            val url = request.url.toString()
+            when (request.url.encodedPath.substringAfterLast('/')) {
+                "generate" -> jsonReply(url, """{"code":0,"data":{"qrcode_key":"bkey123","url":"https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&qrcode_key=bkey123"}}""")
+                "poll" -> jsonReply(url, """{"code":0,"data":{"code":0}}""",
+                    listOf("SESSDATA=pending-session; Domain=.bilibili.com; Path=/; Secure"))
+                "nav" -> jsonReply(url, """{"code":0,"data":{"v_voucher":"pending","isLogin":true,"mid":99}}""")
+                else -> error("unexpected endpoint")
+            }
+        }
+        val session = LoginSession(LoginSite.BILI,transport,{ 4_000_000L })
+        session.start()
+        val challenge = (session.poll() as LoginStep.BiliChallenge).candidate
+        assertTrue(runCatching { session.poll() }.isFailure)
+        assertFalse(challenge.toString().contains("pending-session"))
+        challenge.cancel()
+        assertTrue(runCatching { challenge.await() }.isFailure)
     }
 
     @Test fun baiduIdentityAndAccountDedupMerging() {

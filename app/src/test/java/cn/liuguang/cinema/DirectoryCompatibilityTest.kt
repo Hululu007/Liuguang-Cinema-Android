@@ -261,6 +261,23 @@ class DirectoryCompatibilityTest {
         assertFalse(searchOrder(all,v2,emptyList(),emptyMap(),site).any { it.bili })
     }
 
+    @Test fun nativeFailuresKeepSpecificCausesWithoutLeakingPaths() {
+        val failures = mapOf(
+            "already opened by ClassLoader" to DirectoryFault.NATIVE_CONFLICT,
+            "is 32-bit instead of 64-bit" to DirectoryFault.NATIVE_ABI,
+            "library not found" to DirectoryFault.NATIVE_MISSING,
+            "cannot locate symbol example" to DirectoryFault.NATIVE_DEPENDENCY,
+            "No implementation found for example" to DirectoryFault.NATIVE_JNI,
+            "not accessible for namespace" to DirectoryFault.NATIVE_NAMESPACE,
+            "bad ELF magic" to DirectoryFault.NATIVE_FORMAT)
+        for ((message,expected) in failures) {
+            val result = DirectoryLibraries.failure(UnsatisfiedLinkError(message + " /data/private/account"))
+            assertEquals(expected,result)
+            assertFalse(result.text.contains("/data"))
+            assertFalse(result.text.contains("account"))
+        }
+    }
+
     @Test fun nativeSoWithoutLibPrefixAndPrefixedJarAreRecognized() {
         val elfArm64 = ByteArray(64).apply {
             this[0] = 127; this[1] = 69; this[2] = 76; this[3] = 70
@@ -284,6 +301,15 @@ class DirectoryCompatibilityTest {
         } finally { tmp.delete() }
         val allMatched = DirectoryLibraries.matching(mapOf("assets/huaban-v8.so" to elfArm64), "arm64-v8a", true)
         assertTrue("huaban-v8.so" in allMatched)
+        val versioned = mapOf("lib/arm64-v8a/libcrypto.so.3" to elfArm64)
+        assertEquals(setOf("libcrypto.so.3"),DirectoryLibraries.matching(versioned,"arm64-v8a",true).keys)
+        assertTrue(DirectoryLibraries.hasCompatible(versioned,"arm64-v8a",true))
+        assertFalse(DirectoryLibraries.hasCompatible(versioned,"armeabi-v7a",false))
+        val outside = mapOf("custom/vendor/任意库.so" to elfArm64)
+        assertEquals(setOf("任意库.so"),DirectoryLibraries.matching(outside,"arm64-v8a",true).keys)
+        val generic = mapOf("custom/vendor/unrelated.so" to elfArm64,"raw/libother.so" to elfArm64,
+            "jni/arm64-v8a/libhelper.so.2.0" to elfArm64)
+        assertEquals(setOf("unrelated.so","libother.so","libhelper.so.2.0"),DirectoryLibraries.matching(generic,"arm64-v8a",true).keys)
         val loadableOnly = DirectoryLibraries.matching(mapOf("assets/huaban-v8.so" to elfArm64), "arm64-v8a", true, loadableOnly = true)
         assertTrue(loadableOnly.isEmpty())
         val pngHeader = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A)
@@ -315,6 +341,26 @@ class DirectoryCompatibilityTest {
         assertTrue(own.permitsDelegate(object : ClassLoader(own) {}))
         assertTrue(own.permitsDelegate(object : ClassLoader(host) {}))
         assertTrue(own.permitsDelegate(object : ClassLoader(app) {}))
+        val parent = own.bootstrapParent()
+        assertFalse(own.permitsDelegate(parent))
+        assertTrue(own.permitsDelegate(object : ClassLoader(parent) {}))
+        assertFalse(other.permitsDelegate(object : ClassLoader(parent) {}))
+    }
+
+    @Test fun bootstrapParentPreservesHostAndDoesNotShadowTheChildInitializer() {
+        val host = requireNotNull(JarFirstClassLoader::class.java.classLoader)
+        val requests = mutableListOf<String>()
+        val owner = JarFirstClassLoader(host) { name ->
+            requests += name
+            if (name == "fixture.NativeCallback") Runnable::class.java else null
+        }
+        val child = object : ClassLoader(owner.bootstrapParent()) {}
+        assertSame(kotlin.Unit::class.java,child.loadClass("kotlin.Unit"))
+        assertSame(Runnable::class.java,child.loadClass("fixture.NativeCallback"))
+        assertThrows(ClassNotFoundException::class.java) { child.loadClass("com.github.catvod.spider.Init") }
+        assertEquals(listOf("fixture.NativeCallback"),requests)
+        assertThrows(ClassNotFoundException::class.java) { child.loadClass("fixture.Missing") }
+        assertFalse(owner.owns(child.loadClass("kotlin.Unit")))
     }
 
     @Test fun jarFirstClassLoaderKeepsFrameworkParentFirstAndTriesJarBeforeHost() {
@@ -381,6 +427,27 @@ class DirectoryCompatibilityTest {
         }
     }
 
+    @Test fun sessionLibraryImagesShareCacheButNotLoaderPaths() {
+        val directory = java.nio.file.Files.createTempDirectory("cinema-libraries").toFile()
+        try {
+            val archive = requireNotNull(DirectoryLibraries.prepareFile(mapOf("libdir.so" to byteArrayOf(1,2,3)),directory,matched=true))
+            val one = DirectoryLibraries.forSession(archive,"catalog" + "a".repeat(32))
+            val two = DirectoryLibraries.forSession(archive,"catalog" + "b".repeat(32))
+            assertNotEquals(one.absolutePath,two.absolutePath)
+            assertFalse(java.nio.file.Files.isSameFile(one.toPath(),two.toPath()))
+            assertArrayEquals(one.readBytes(),two.readBytes())
+            assertEquals(one,DirectoryLibraries.forSession(archive,"catalog" + "a".repeat(32)))
+            assertThrows(IllegalArgumentException::class.java) { DirectoryLibraries.forSession(archive,"../bad") }
+            assertTrue(one.setWritable(true,true))
+            assertTrue(one.delete())
+            assertArrayEquals(archive.readBytes(),two.readBytes())
+            assertTrue(archive.setReadOnly())
+        } finally {
+            directory.listFiles()?.forEach { it.setWritable(true,true) }
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun extractedLibrariesOnlyReuseVerifiedNamesAndContents() {
         val directory = java.nio.file.Files.createTempDirectory("cinema-native").toFile()
         val files = mapOf("libdir.so" to byteArrayOf(3,4), "asset-v8.so" to byteArrayOf(8))
@@ -439,6 +506,15 @@ class DirectoryCompatibilityTest {
             assertEquals(DirectoryFault.UPDATE,DirectoryPlaceholder.status(tip))
             assertEquals(tip,DirectoryHome.merge(tip,lastAttempt=true) { error("not a loading state") })
         }
+    }
+
+    @Test fun nativeHomeDoesNotReplaceAnInteractionOrRetryAnExplicitDenial() {
+        val login = """{"list":[],"msg":"请先扫码登录"}"""
+        val menu = """{"type":"menu","options":[{"name":"调整缓冲","action":"buffer"}]}"""
+        val denied = """{"data":{"code":403,"list":[]}}"""
+        for (raw in listOf(login,menu,denied))
+            assertEquals(raw,DirectoryHome.merge(raw) { error("do not issue a second request") })
+        assertEquals(menu,DirectoryHome.merge("{}") { menu })
     }
 
     @Test fun mixedDirectoryNoticesDontBecomeFilmsOrHideSignInActions() {

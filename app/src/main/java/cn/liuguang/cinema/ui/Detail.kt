@@ -48,7 +48,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
         Text(state.film.name,style=typography.bodyLarge,maxLines=2,overflow=TextOverflow.Ellipsis)
         if (state.finding) LinearProgressIndicator(Modifier.fillMaxWidth())
         else if (state.alternatives.isEmpty()) Hint("没有找到可切换的来源。","重新查找") { model.findSources(refresh=true) }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),tvBack=false) {
             items(state.alternatives,key = { it.identity }) { target ->
                 val label=labels.getValue(target.identity)
                 Entry(label.name,label.description,Icons.Outlined.Movie) {
@@ -104,7 +104,7 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
             }
             when {
                 state.loading -> LinearProgressIndicator(Modifier.fillMaxWidth())
-                state.error.isNotBlank() -> Hint(state.error,"重试") { model.open(film) }
+                state.error.isNotBlank() -> Hint(state.error,if(state.error == cn.liuguang.cinema.data.BiliDirectory.verification) "前往验证" else "重试") { model.retryDetail(film) }
                 episode != null -> {
                     val action = when {
                         model.store.flag("resume",true) && resume.position>0 && !resume.finished -> "继续观看  "+formatTime(resume.position)
@@ -145,9 +145,10 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
         BoxWithConstraints(Modifier.weight(1f).fillMaxWidth().padding(horizontal=layout.edge)) {
             val split = maxWidth >= 712.dp && maxHeight >= 274.dp
             Row(Modifier.fillMaxSize(),horizontalArrangement=Arrangement.spacedBy(22.dp)) {
-                if(split) Column(Modifier.weight(.94f).verticalScroll(rememberScrollState())
-                    .padding(start=5.dp,top=5.dp,bottom=22.dp,end=5.dp)) { metadata() }
-                LazyColumn(Modifier.weight(1.27f).fillMaxHeight().testTag("detail-shelf"),
+                if(split) FeedColumn(Modifier.weight(.94f),enabled=model.screen == Screen.Detail,
+                    inside=Modifier.padding(start=5.dp,top=5.dp,bottom=22.dp,end=5.dp)) { metadata() }
+                FeedList(Modifier.weight(1.27f).fillMaxHeight(),enabled=model.screen == Screen.Detail,
+                    viewport=Modifier.testTag("detail-shelf"),
                     contentPadding=PaddingValues(start=5.dp,end=5.dp,top=5.dp,bottom=26.dp),
                     verticalArrangement=Arrangement.spacedBy(15.dp)) {
                     if(!split) item("overview") { metadata() }

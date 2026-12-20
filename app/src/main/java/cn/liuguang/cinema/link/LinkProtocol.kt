@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.link
 
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.settingsDirectory
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -144,10 +145,12 @@ internal class LinkFrames(input: InputStream, output: OutputStream) {
 }
 
 internal interface SyncEndpoint {
-    val scopes: Int
+    val options: SyncOptions
     val changes: kotlinx.coroutines.flow.Flow<Long>
-    fun negotiated(mask: Int)
-    suspend fun accept(request: JSONObject, scopes: Int): JSONObject
+    val progressChanges: kotlinx.coroutines.flow.Flow<Long> get() = kotlinx.coroutines.flow.emptyFlow()
+    fun negotiated(agreement: SyncGrant)
+    fun checkCurrent()
+    suspend fun accept(request: JSONObject): JSONObject
     fun delivered()
 }
 
@@ -165,6 +168,12 @@ internal class LinkClient(
     private val peer: Peer,
     private val sites: Map<String, Site>,
     private val socket: Socket = Socket(),
+    private val playback: LinkedPlayback? = null,
+    private val resolve: (suspend (Site, String, Boolean) -> JSONObject)? = null,
+    private val interaction: LinkedInteraction? = null,
+    private val relay: LinkedMedia? = null,
+    private val selected: (suspend (Site, CatalogRequest, Film) -> CatalogPage)? = null,
+    private val verification: ((Site, String, String) -> Boolean)? = null,
     private val query: suspend (Site, CatalogRequest) -> CatalogPage
 ) : Closeable {
     override fun close() { runCatching { socket.close() } }
@@ -193,32 +202,62 @@ internal class LinkClient(
             val hello = io.receive()
             require(hello.text("kind") == "hello" && hello.optInt("version") == 1)
             val code = pairing?.codeForChallenge()
+            val directional = hello.opt("directionalSync") == true
+            val progress = directional && hello.opt("progressSync") == true
+            val play = hello.opt("playback") == true && playback != null && resolve != null
+            val split = play && hello.opt("splitAudio") == true
+            val browse = if (selected != null && hello.opt("browseCards") == true) LinkedBrowse() else null
+            val ranges = if (play && !radio && hello.opt("mediaRange") == true)
+                sites.filterValues { relay?.available(it) == true }.keys else emptySet()
+            val interactive = if (hello.opt("interaction") == true)
+                sites.filterValues { interaction?.available(it) == true }.keys else emptySet()
+            val localEntry = interactive.isNotEmpty() && hello.opt("phoneEntry") == true && interaction?.supportsLocalEntry == true
+            val options = sync?.options ?: SyncOptions()
             val auth = JSONObject().put("kind", "auth").put("version", 1).put("name", device.take(40))
-                .put("scopes", sync?.scopes ?: 0)
                 .put("proof", proof(code ?: peer.key, hello.getString("nonce")))
                 .put("sites", JSONArray(sites.map { (hash, site) ->
                     JSONObject().put("hash", hash).put("search", site.offersSearch)
+                        .put("playback",play).put("interaction",hash in interactive)
+                        .apply { if (browse != null) put("browseCards",true) }
+                        .apply { if (hash in ranges) put("mediaRange",true) }
                 }))
+            options.authorize(auth, directional, progress)
+            if (localEntry) auth.put("phoneEntry",true)
             if (code != null) auth.put("key", peer.key)
             io.send(auth)
             pairing?.sent()
             val confirmed = io.receive()
             if (confirmed.text("kind") != "ready") throw IOException("绑定失败")
-            val mask = confirmed.optInt("scopes") and (sync?.scopes ?: 0) and 15
-            sync?.negotiated(mask)
+            val grant = options.agree(confirmed, directional, progress)
+            sync?.negotiated(grant)
             tls.soTimeout = 48_000
             ready()
-            loop(io, sync, mask)
+            loop(io, sync, grant, play, split, interactive, browse, ranges, localEntry)
         }
     }
-    private suspend fun loop(io: LinkFrames, sync: SyncEndpoint?, mask: Int) = coroutineScope {
+    private suspend fun loop(io: LinkFrames, sync: SyncEndpoint?, grant: SyncGrant,
+                             play: Boolean, split: Boolean, interactive: Set<String>, browse: LinkedBrowse?,
+                             ranges: Set<String>, localEntry: Boolean) = coroutineScope {
         var exchange: Job? = null
-        val changed = if (sync != null && mask != 0) launch {
+        var lastSync = 0L
+        val progress = if (sync != null && grant.history) launch {
+            try {
+                sync.progressChanges.collect {
+                    delay(180)
+                    sync.checkCurrent()
+                    val message = JSONObject().put("kind","syncNow")
+                    if (grant.progress) message.put("progress",true)
+                    io.send(message)
+                }
+            } catch (_: IOException) { close() }
+        } else null
+        val changed = if (sync != null && grant.enabled) launch {
             try {
                 var first = true
                 sync.changes.collect {
                     if (first) { first = false; return@collect }
                     delay(300)
+                    sync.checkCurrent()
                     io.send(JSONObject().put("kind", "syncNow"))
                 }
             } catch (_: IOException) { close() }
@@ -236,14 +275,23 @@ internal class LinkClient(
                     "pong" -> Unit
                     "sync" -> {
                         val id = frame.getLong("id")
-                        require(sync != null && mask != 0 && frame.getInt("scopes") == mask && id > 0 && exchange?.isActive != true)
+                        require(sync != null && grant.enabled && id > lastSync && exchange?.isActive != true)
+                        lastSync = id
                         exchange = launch {
-                            val response = try { sync.accept(frame, mask) }
-                                catch (ex: CancellationException) { throw ex }
+                            val response = try {
+                                grant.checkRequest(frame)
+                                sync.accept(frame)
+                            }
+                                catch (ex: CancellationException) { close(); throw ex }
                                 catch (_: Exception) { JSONObject().put("error", "sync") }
                             ensureActive()
                             try {
-                                io.send(response.put("id", id).put("kind", "synced").put("scopes", mask))
+                                sync.checkCurrent()
+                                if (!grant.legacy) response.put("syncDirection", grant.direction.bits)
+                            val recent = grant.progress && frame.opt("progress") == true
+                            if (recent) response.put("progress",true).put("clock",System.currentTimeMillis())
+                            io.send(response.put("id", id).put("kind", "synced")
+                                .put("scopes", if (recent) HISTORY else grant.scopes))
                                 ensureActive()
                                 if (!response.has("error")) sync.delivered()
                             } catch (_: Exception) { close() }
@@ -256,23 +304,111 @@ internal class LinkClient(
                         require(id > 0 && !pending.containsKey(id) && pending.size < 8)
                         val job = launch(start = CoroutineStart.LAZY) {
                             val result = JSONObject().put("kind", "result").put("id", id).put("hash", hash)
+                            var search = ""
+                            var video = ""
                             try {
                                 val site = sites[hash] ?: throw UserProblem("unsupported")
-                                val opts = frame.optJSONObject("filters") ?: JSONObject()
-                                val filters = opts.keys().asSequence().associateWith { opts.getString(it) }
-                                val req = CatalogRequest(frame.getString("op"), frame.getString("value"), frame.getInt("page"), filters)
-                                val page = withTimeout(22_000) { query(site, req) }
+                                val operation = frame.opt("op") as? String ?: throw UserProblem("unsupported")
+                                val value = frame.opt("value") as? String ?: throw UserProblem("unsupported")
+                                val opts = frame.optJSONObject("filters")
+                                if (opts == null && !frame.isNull("filters") || (opts?.length() ?: 0) > 32 ||
+                                    value.length > 8192 || value.any(Char::isISOControl)) throw UserProblem("unsupported")
+                                val fields = opts?.keys()?.asSequence()?.associateWith { key ->
+                                    val text = opts.opt(key) as? String ?: throw UserProblem("unsupported")
+                                    if (key.length !in 1..128 || text.length > 2048 ||
+                                        key.any(Char::isISOControl) || text.any(Char::isISOControl)) throw UserProblem("unsupported")
+                                    text
+                                }.orEmpty()
+                                val actions = interaction?.takeIf { hash in interactive && it.available(site) }
+                                val card = frame.opt("card") as? String
+                                if (frame.has("card") && (card == null || browse == null || operation != "detail"))
+                                    throw UserProblem("unsupported")
+                                // Only the phone's own one-use entry may wait for
+                                // a local tap. Ordinary actions retain their budget.
+                                val waiting = frame.opt("phoneEntry") == true
+                                if (waiting && (!localEntry || operation != "action" || actions == null) ||
+                                    operation == "action" && localEntry && actions != null &&
+                                    actions.awaitsPhone(site,value) != waiting) throw UserProblem("unsupported")
+                                val data = withTimeout(if (waiting) LinkedLocalEntry.LIFETIME + 3000 else 22_000L) {
+                                    when (operation) {
+                                        "action" -> (actions ?: throw UserProblem("interaction-permission")).execute(site,value,fields,localEntry)
+                                        "play" -> {
+                                            if (!play || fields.isNotEmpty()) throw UserProblem("unsupported")
+                                            if (hash in ranges && relay != null && playback != null)
+                                                playback.resolve(relay.catalog,site,value,split,relay,interaction)
+                                            else (resolve ?: throw UserProblem("unsupported"))(site,value,split)
+                                        }
+                                        "range" -> {
+                                            if (hash !in ranges || relay == null || frame.opt("page") != 1)
+                                                throw UserProblem("unsupported")
+                                            relay.read(site,value,fields)
+                                        }
+                                        else -> {
+                                            if (operation == "search" && !site.offersSearch) throw UserProblem("unsupported")
+                                            if (site.settingsDirectory && !site.offersSearch && operation != "home" && actions == null)
+                                                throw UserProblem("interaction-permission")
+                                            val number = frame.getInt("page")
+                                            val choice = browse?.select(site,operation,value,number,fields,card)
+                                            val req = choice?.request ?: CatalogRequest(operation,value,number,fields)
+                                            val listing = choice?.listing
+                                            if (req.op == "search" && operation == "search" && req.value == value)
+                                                search = value
+                                            if (req.op == "detail" && listing != null) video = listing.id
+                                            val page = if (listing == null) query(site,req)
+                                                else (selected ?: throw UserProblem("expired"))(site,req,listing)
+                                            ensureActive()
+                                            val episode: ((Film,Int,Int) -> String)? = playback?.takeIf { play }?.let {
+                                                handles -> { film,line,index -> handles.remember(site,film,line,index) } }
+                                            val action: ((Film) -> String?)? = actions?.let { controller -> { film -> controller.card(site,film) } }
+                                            if (browse != null && choice != null) browse.project(site,choice,page,episode,action)
+                                            else page.linkedCards(site,action != null)
+                                                .wire(req.op == "detail",site,req.op == "search",episode,action)
+                                        }
+                                    }
+                                }
                                 ensureActive()
-                                result.put("data", page.wire(req.op == "detail", site, req.op == "search"))
+                                result.put("data",data)
                             } catch (_: TimeoutCancellationException) { result.put("error", "timeout") }
                             catch (ex: CancellationException) { throw ex }
+                            catch (_: BiliVerificationNeeded) {
+                                ensureActive()
+                                val site = sites[hash]
+                                val op = frame.opt("op")
+                                if (op == "play" && site != null && playback != null) {
+                                    video = runCatching { playback.request(site,frame.getString("value")).film.id }.getOrDefault("")
+                                }
+                                val offered = site != null && op in setOf("home","category","search","detail","play") &&
+                                    verification?.invoke(site,search,video) == true
+                                result.put("error",if (offered) "bili-verification" else "bili-local")
+                            }
+                            catch (ex: BiliPermissionProblem) {
+                                result.put("error",if (ex.expired) "bili-expired" else "bili-denied")
+                            }
+                            catch (_: LinkedPlayback.MissingEpisode) { result.put("error","episode-expired") }
+                            catch (_: SitePlaybackInteractionException) { result.put("error", "interaction") }
+                            catch (ex: SiteCatalogInteractionException) {
+                                val actions = interaction?.takeIf { hash in interactive && sites[hash] === ex.site && it.available(ex.site) }
+                                val notice = actions?.let { runCatching { it.notice(ex.site,ex.payload) }.getOrNull() }
+                                if (notice != null && frame.opt("op") == "detail" && browse != null)
+                                    result.put("data",JSONObject().put("detailNotice",notice.getJSONArray("list").getJSONObject(0)))
+                                else if (notice != null && frame.opt("op") != "detail") result.put("data",notice)
+                                else result.put("error", "interaction")
+                            }
+                            catch (ex: UserProblem) { result.put("error",ex.message.takeIf { it in setOf("expired","media","interaction-permission","confirmation","phone","large") } ?: "unsupported") }
+                            catch (_: SocketTimeoutException) { result.put("error","timeout") }
+                            catch (_: IOException) { result.put("error","network") }
                             catch (_: Exception) { result.put("error", "unsupported") }
                             ensureActive()
                             try {
+                                result.optJSONObject("data")?.let { data ->
+                                    interaction?.validate(sites.getValue(hash), data, relay)
+                                }
+                                ensureActive()
                                 io.send(result)
-                            } catch (_: UserProblem) {
+                            } catch (problem: UserProblem) {
                                 result.remove("data")
-                                io.send(result.put("error", "large"))
+                                val reason = problem.message.takeIf { it in setOf("large","expired","phone") } ?: "expired"
+                                io.send(result.put("error", reason))
                             } catch (_: IOException) { close() }
                         }
                         pending[id] = job
@@ -287,6 +423,7 @@ internal class LinkClient(
             heartbeat.cancel()
             exchange?.cancel()
             changed?.cancel()
+            progress?.cancel()
             pending.values.forEach { it.cancel() }
         }
     }

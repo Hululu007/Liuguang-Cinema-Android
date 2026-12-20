@@ -87,7 +87,10 @@ internal object CatalogDecoder {
         val statuses = java.util.concurrent.ConcurrentLinkedQueue<Int>()
         val timeline = FlvClockProbe()
         val radio = IcyReadProbe()
-        val probe = cn.liuguang.cinema.player.ManifestProbe.forItem(playback)
+        var currentItem = playback
+        var probe = cn.liuguang.cinema.player.ManifestProbe.forItem(currentItem,catalog)
+        var document = "none"
+        var followed = false
         val redirects = java.util.concurrent.ConcurrentLinkedQueue<String>()
         val trace = okhttp3.Interceptor { chain ->
             val res = chain.proceed(chain.request())
@@ -230,12 +233,24 @@ internal object CatalogDecoder {
                         hasAudioOnly()) break
                     val error = player.playerError
                     if (error != null) {
-                        val seed = probe?.take(playback.episode.url,error.errorCode) ?: break
-                        val next = MediaNetwork.sourceForCatalog(playback.copy(manifest=seed),catalog,ranges=trace)
+                        val failure = cn.liuguang.cinema.player.MediaDocumentFailure.find(error)
+                        if (failure != null) {
+                            document = failure.kind.name
+                            if (followed || started) break
+                            currentItem = probe?.takePage(currentItem) ?: break
+                            followed = true
+                            probe = cn.liuguang.cinema.player.ManifestProbe.forItem(currentItem,catalog)
+                            shape.set("")
+                        } else {
+                            val seed = probe?.take(currentItem.episode.url,error.errorCode) ?: break
+                            currentItem = currentItem.copy(manifest=seed)
+                            probe = null
+                            replayed = true
+                        }
+                        val next = MediaNetwork.sourceForCatalog(currentItem,catalog,ranges=trace,probe=probe)
                         player.setMediaSource(DefaultMediaSourceFactory(next)
                             .setLoadErrorHandlingPolicy(StreamRetry(plan.weak)).createMediaSource(
-                            media.buildUpon().setMimeType(seed.mime).build()))
-                        replayed = true
+                            media.buildUpon().setUri(currentItem.episode.url).setMimeType(currentItem.manifestMime()).build()))
                         playingSince = -1L
                         advanced = 0L
                         lastFrameAt = -1L
@@ -267,7 +282,7 @@ internal object CatalogDecoder {
             val statusCode = generateSequence<Throwable>(player.playerError) { it.cause }.take(5)
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()?.responseCode ?: 0
-            Result("decode=$status frames=$frames audio=$audio pos=$advanced ms=$elapsed error=$error type=$causes ${shape.get()} failedHttp=$statusCode replayed=$replayed codes=${statuses.joinToString(",")} running=$moving timeline=$mediaElapsed stalls=$stalls waited=$interrupted jumps=$jumps dropped=${player.videoDecoderCounters?.droppedBufferCount ?: 0}${timeline.summary()} live=${playback.live} start=${initial} peak=$peakBuffer videoTail=$lastFrameAt audioTail=$lastAudioAt${radio.summary()} icyReserve=${(loadControl as? cn.liuguang.cinema.player.StreamLoadControl)?.radio == true} redirect=${redirects.joinToString(",")}",
+            Result("decode=$status frames=$frames audio=$audio pos=$advanced ms=$elapsed error=$error type=$causes ${shape.get()} failedHttp=$statusCode replayed=$replayed document=$document followed=$followed codes=${statuses.joinToString(",")} running=$moving timeline=$mediaElapsed stalls=$stalls waited=$interrupted jumps=$jumps dropped=${player.videoDecoderCounters?.droppedBufferCount ?: 0}${timeline.summary()} live=${playback.live} start=${initial} peak=$peakBuffer videoTail=$lastFrameAt audioTail=$lastAudioAt${radio.summary()} icyReserve=${(loadControl as? cn.liuguang.cinema.player.StreamLoadControl)?.radio == true} redirect=${redirects.joinToString(",")}",
                 status == "failed" && (statusCode == 404 || statusCode == 410 ||
                     statusCode == 0 && error in setOf("TIMEOUT","ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT")))
         } finally {

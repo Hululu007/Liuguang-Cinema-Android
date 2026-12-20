@@ -64,6 +64,7 @@ import kotlinx.coroutines.ensureActive
     val grid = remember(folder,version) {
         if (restored == null) LazyGridState() else LazyGridState(folder.index,folder.offset)
     }
+    val feed = rememberFeed(grid)
     DisposableEffect(folder,grid) {
         onDispose {
             folder.index = grid.firstVisibleItemIndex
@@ -104,7 +105,9 @@ import kotlinx.coroutines.ensureActive
     val focusIndex = remember(films,grid,active) {
         films.indexOfFirst { it.identity == folder.focus }.takeIf { it >= 0 } ?: grid.firstVisibleItemIndex.coerceAtMost(films.lastIndex)
     }
-    LaunchedEffect(active,layout.tv,focusIndex) {
+    // Restore on entry or first data only. Appending a page must not take
+    // focus from the toolbar or the currently focused row.
+    LaunchedEffect(active,layout.tv,grid,films.isEmpty()) {
         if (active && layout.tv && focusIndex >= 0) {
             if (grid.layoutInfo.visibleItemsInfo.none { it.index == focusIndex }) grid.scrollToItem(focusIndex)
             withFrameNanos { }
@@ -118,30 +121,34 @@ import kotlinx.coroutines.ensureActive
             Tool(Icons.Outlined.Refresh,"刷新目录") { if (!loading) { reload++; next=1 } }
         }
         if (loading) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyVerticalGrid(GridCells.Adaptive(if (directories) 236.dp else layout.minPoster),state=grid,
-            modifier=Modifier.fillMaxSize().testTag("folder-grid"),
-            contentPadding=PaddingValues(horizontal=layout.edge,vertical=12.dp),
-            horizontalArrangement=Arrangement.spacedBy(layout.gap),verticalArrangement=Arrangement.spacedBy(layout.gap)) {
-            itemsIndexed(films,key={ _,row -> row.identity }) { index, film ->
-                val item = (if (index == focusIndex) Modifier.focusRequester(focus) else Modifier)
-                    .onFocusChanged { if (it.hasFocus) folder.focus = film.identity }
-                val open = {
-                    folder.focus = film.identity
-                    model.open(cn.liuguang.cinema.data.DetailIdentity.selectFile(site,folder.entry,film))
-                }
-                val target = film.target(site)
-                if (target == CatalogTarget.Folder || target == CatalogTarget.Action) {
-                    Box(item.clip(radius).glass(radius,Optic.Card)) {
-                        Entry(film.name,film.remark,if(film.isCatalogFolder) Icons.Outlined.Folder else Icons.Outlined.Tune) { open() }
+        Box(Modifier.fillMaxSize()) {
+            LazyVerticalGrid(GridCells.Adaptive(if (directories) 236.dp else layout.minPoster),state=grid,
+                modifier=Modifier.fillMaxSize().testTag("folder-grid").then(feed.input),
+                contentPadding=PaddingValues(start=layout.edge,end=layout.edge,top=12.dp,bottom=feed.bottomInset(12.dp)),
+                horizontalArrangement=Arrangement.spacedBy(layout.gap),verticalArrangement=Arrangement.spacedBy(layout.gap)) {
+                itemsIndexed(films,key={ _,row -> row.identity }) { index, film ->
+                    val item = (if (index == focusIndex) Modifier.focusRequester(focus) else Modifier)
+                        .onFocusChanged { if (it.hasFocus) folder.focus = film.identity }
+                    val open = {
+                        folder.focus = film.identity
+                        model.open(cn.liuguang.cinema.data.DetailIdentity.selectFile(site,folder.entry,film))
                     }
-                } else Poster(film,item) { open() }
-            }
-            if (!loading) full("footer") {
-                when {
-                    error.isNotEmpty() -> Hint(error,"重试") { reload++; next=failedPage }
-                    films.isEmpty() -> Hint("这个目录暂时没有内容","刷新") { reload++; next=1 }
-                    (page?.pages ?: 0) > (page?.page ?: 0) -> Action("加载更多") { next=(page?.page ?: 0)+1 }
+                    val target = film.target(site)
+                    if (target == CatalogTarget.Folder || target == CatalogTarget.Action) {
+                        Box(item.clip(radius).glass(radius,Optic.Card)) {
+                            Entry(film.name,film.remark,if(film.isCatalogFolder) Icons.Outlined.Folder else Icons.Outlined.Tune) { open() }
+                        }
+                    } else Poster(film,item) { open() }
                 }
+                if (!loading && (error.isNotEmpty() || films.isEmpty())) full("footer") {
+                    if (error.isNotEmpty()) Hint(error,"重试") { reload++; next=failedPage }
+                    else Hint("这个目录暂时没有内容","刷新") { reload++; next=1 }
+                }
+            }
+            val continuation = page?.takeIf { it.pages > it.page && error.isEmpty() }?.page?.plus(1)
+            FeedNavigation(feed,continuation,loading,active && model.screen == Screen.Folder) {
+                if (model.folder === folder && model.screen == Screen.Folder && next == 0 && continuation != null)
+                    next = continuation
             }
         }
     }

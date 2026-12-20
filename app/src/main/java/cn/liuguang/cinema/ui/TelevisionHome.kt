@@ -25,11 +25,13 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.link.LinkService
+import cn.liuguang.cinema.player.PlaybackService
 import kotlinx.coroutines.delay
 
 import android.view.KeyEvent as NativeKey
 
-/** Up/down selects a shelf. Left/right never requests film details or another directory. */
+/** Up/down selects a shelf. Right can extend this shelf, never open a card. */
 @Composable internal fun TelevisionHome(model: CinemaModel) {
     val layout = LocalLayout.current
     if (!layout.rail) {
@@ -51,6 +53,14 @@ import android.view.KeyEvent as NativeKey
         else all
     }
     var history by rememberSaveable(site?.hash) { mutableStateOf(false) }
+    // The TV shelf opens history without visiting Library. Trigger once per
+    // visit, never in response to a received progress edit or a reordered card.
+    LaunchedEffect(history,model.screen,site?.hash) {
+        if (history && model.screen == Screen.Home && site != null && !model.store.flag("private")) {
+            if (LinkService.sendingProgress) PlaybackService.instance.value?.persist()
+            LinkService.requestProgress()
+        }
+    }
     val resume = history && recent.isNotEmpty()
     val current = if (resume) -1 else groups.indexOfFirst { it.id==page.category }.coerceAtLeast(0)
     val shelf = if (resume) "继续观看" else groups.getOrNull(current)?.name ?: "全部影片"
@@ -60,6 +70,7 @@ import android.view.KeyEvent as NativeKey
     val id = if(resume) "history" else "site:"+page.category
     val index = remember(films,anchors[id]) { films.indexOfFirst { it.identity == anchors[id] }.coerceAtLeast(0) }
     val state = key(site?.hash,current,page.filters) { rememberLazyListState(index) }
+    val feed = rememberFeed(state,horizontal = true)
     fun pick(pos:Int) {
         val chosen = films.getOrNull(pos) ?: return
         if (anchors[id] == chosen.identity) return
@@ -119,11 +130,14 @@ import android.view.KeyEvent as NativeKey
     BackHandler(!focus.inHeader && !menu && !filter && !model.picker && model.screen==Screen.Home) {
         focus.top()
     }
-    val keys = Modifier.onPreviewKeyEvent { event ->
+    val keys = Modifier.tvRelease(site?.hash,
+        enabled=model.screen==Screen.Home && !model.picker && !menu && !filter && site!=null) {
+        menu=true
+    }.onPreviewKeyEvent { event ->
         val native = event.nativeKeyEvent
         val code = native.keyCode
-        if (event.type != KeyEventType.KeyDown || model.screen!=Screen.Home || model.picker || menu || filter) false
-        else if(code==NativeKey.KEYCODE_MENU && site != null) { if(native.repeatCount==0) menu=true; true }
+        if (model.screen!=Screen.Home || model.picker || menu || filter) false
+        else if (event.type != KeyEventType.KeyDown) false
         else if(inShelf && code==NativeKey.KEYCODE_DPAD_LEFT && index==0) {
             if (native.repeatCount==0) groupFocus.requestFocus()
             true
@@ -159,11 +173,18 @@ import android.view.KeyEvent as NativeKey
             if (movie!=null) {
                 val size = if (full) Modifier.height((layout.height*.242f).coerceIn(123.dp,235.dp))
                     else Modifier.weight(1f)
-                TvShelf(model,films,index,state,request,size.fillMaxWidth().onFocusChanged { inShelf=it.hasFocus },
+                TvShelf(model,films,index,state,request,size.fillMaxWidth().onFocusChanged { inShelf=it.hasFocus }.then(feed.input),
                     ::pick, ::open)
             } else if (!full) Box(Modifier.weight(1f).padding(horizontal=edge)) { CatalogProblem(model) }
             if(page.loading && !resume) LinearProgressIndicator(Modifier.fillMaxWidth().height(3.dp))
             if(movie!=null && page.problem.isNotEmpty() && !resume) CatalogProblem(model)
+        }
+        FeedNavigation(feed,next = if (!resume && page.more && page.problem.isEmpty()) page.current.page + 1 else null,
+            loading = page.loading, enabled = model.screen == Screen.Home && !model.picker && !menu && !filter && !moving,
+            television = true, minimumItems = films.size, tvBack = !focus.inHeader,
+            onTop = { pick(0); focus.top() }) {
+            if (model.screen == Screen.Home && model.page === page && !model.picker && !resume && inShelf)
+                model.load(more = true)
         }
     }
     if (filter) FilterPanel(model,page.home.filtersFor(page.category)) { filter=false }

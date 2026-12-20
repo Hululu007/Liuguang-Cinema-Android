@@ -279,7 +279,7 @@ import kotlinx.coroutines.delay
         IconButton({
             if (retry) engine.retry()
             else if (playing) engine.player.pause()
-            else { if (engine.ended) engine.player.seekTo(0); engine.player.play() }
+            else { if (engine.ended) engine.seekFromUser(0); engine.player.play() }
         }) {
             Icon(if (retry) Icons.Outlined.Refresh else if (playing) Icons.Filled.Pause else Icons.Filled.PlayArrow,
                 if (retry) "重新播放" else if (playing) "暂停" else "播放", tint = light.mark)

@@ -3,6 +3,7 @@ package cn.liuguang.cinema
 import android.graphics.Bitmap
 import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.view.KeyEvent.*
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
@@ -11,6 +12,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.getOrNull
 import androidx.test.platform.app.InstrumentationRegistry
 import cn.liuguang.cinema.data.LayoutMode
+import cn.liuguang.cinema.data.CloudSettings
 import cn.liuguang.cinema.ui.SettingsDirectory
 import java.io.File
 import org.junit.Assert.*
@@ -83,7 +85,7 @@ class SettingsFlowDeviceTest {
         ui.waitUntil(5000) { ui.runOnUiThread { ui.activity.hasWindowFocus() } }
         runner.sendKeyDownUpSync(code)
         ui.waitForIdle()
-        if (code != KEYCODE_BACK) {
+        if (code != KEYCODE_BACK && args.getString("diagnostics")=="1") {
             val focused = ui.onAllNodes(isFocused()).fetchSemanticsNodes().firstOrNull()
             val tag = focused?.config?.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.TestTag)
             report("key=$code focused=$tag bounds=${focused?.boundsInRoot} owner=${ui.activity.hasWindowFocus()}")
@@ -91,6 +93,103 @@ class SettingsFlowDeviceTest {
     }
 
     private fun tag(page: Screen,id: String) = "topic-${page.name}-$id"
+
+    private fun returnToMine(mode: LayoutMode, page: Screen, selected: String) {
+        ui.waitForIdle()
+        fun ownsFocus(tag: String) = ui.onAllNodes(isFocused() and hasAnyAncestor(hasTestTag(tag)))
+            .fetchSemanticsNodes().isNotEmpty()
+        fun position(tag: String) = ui.onAllNodesWithTag(tag).fetchSemanticsNodes().singleOrNull()
+            ?.config?.getOrNull(androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange)?.value?.invoke()
+        val owner = if (mode==LayoutMode.Tv)
+            listOf("settings-topics","settings-list").firstOrNull(::ownsFocus) else null
+        val offset = owner?.let { checkNotNull(position(it)) } ?: 0f
+        try {
+            press(KEYCODE_BACK)
+            // Only a focused, scrolled TV pane may consume the first Back.
+            // Check both the movement and the focus before asking to exit.
+            if (owner != null && offset > 0f) {
+                ui.waitUntil(3500) { position(owner) == 0f && ownsFocus(owner) }
+                assertEquals(page,model.screen)
+                if (owner == "settings-topics") {
+                    val first = SettingsDirectory.topics(page).first().id
+                    ui.onNodeWithTag(tag(page,first)).assertIsDisplayed().assertIsFocused()
+                }
+                ui.onNodeWithTag(tag(page,selected)).assertIsSelected()
+                press(KEYCODE_BACK)
+            }
+            ui.waitUntil(5000) { model.screen == Screen.Mine }
+        } catch (e: Throwable) {
+            report("Settings Back page=$page screen=${model.screen} owner=$owner offset=$offset/${owner?.let { position(it) }}")
+            throw e
+        }
+    }
+
+    private fun chooseRelatedPlaybackSettings(mode: LayoutMode) {
+        val window = ui.activity.window.decorView
+        fun keyboard() = ui.runOnUiThread {
+            androidx.core.view.ViewCompat.getRootWindowInsets(window)
+                ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+        }
+        val input = ui.onNodeWithTag("settings-filter")
+        val list = ui.onNodeWithTag("settings-list")
+        val title = "常用播放设置"
+        val hit = ui.onNodeWithText(title)
+        fun bounds(matcher: SemanticsMatcher) =
+            ui.onAllNodes(matcher).fetchSemanticsNodes().singleOrNull()?.boundsInRoot
+        var stage = "focus"
+        var hadIme = false
+        try {
+            input.performScrollTo().assertIsDisplayed()
+            if (mode == LayoutMode.Tv) input.performSemanticsAction(SemanticsActions.RequestFocus)
+            else input.performClick()
+            input.assertIsFocused().performTextReplacement("弱网")
+            input.assertTextContains("弱网")
+            stage = "keyboard"
+            // Editor focus precedes the system keyboard, which may also be
+            // absent on a hardware-keyboard profile. Do not send a blind Back.
+            val start = SystemClock.elapsedRealtime()
+            ui.waitUntil(3600) { keyboard() || SystemClock.elapsedRealtime()-start >= 1800 }
+            hadIme = keyboard()
+            if (hadIme) {
+                press(KEYCODE_BACK)
+                ui.waitUntil(4000) { !keyboard() }
+            }
+            stage = "layout"
+            // isVisible can turn false before imePadding has finished animating.
+            var previous = bounds(hasTestTag("settings-list"))
+            var changed = SystemClock.elapsedRealtime()
+            ui.waitUntil(4500) {
+                val current = bounds(hasTestTag("settings-list"))
+                val now = SystemClock.elapsedRealtime()
+                if (current != previous || keyboard()) changed = now
+                previous = current
+                current != null && current.width > 0 && current.height > 0 && now-changed >= 180
+            }
+            input.assertTextContains("弱网")
+            stage = "reveal"
+            if (mode == LayoutMode.Tv) {
+                input.assertIsFocused()
+                press(KEYCODE_DPAD_DOWN)
+                ui.waitUntil(4000) { bounds(hasText(title) and isFocused()) != null }
+                hit.assertIsDisplayed().assertIsFocused()
+                stage = "confirm"
+                press(KEYCODE_DPAD_CENTER)
+            } else {
+                list.performScrollToNode(hasText(title))
+                hit.performScrollTo()
+                ui.waitForIdle()
+                hit.assertIsDisplayed().assertHasClickAction()
+                stage = "tap"
+                hit.performTouchInput { click() }
+            }
+            ui.waitUntil(5000) { ui.runOnUiThread { model.screen == Screen.PlayerSettings && model.settingsTarget == null } }
+            stage = "done"
+        } finally {
+            if (stage!="done") report("related stage=$stage ime=$hadIme/${keyboard()} " +
+                "list=${bounds(hasTestTag("settings-list"))} hit=${bounds(hasText(title))}")
+        }
+    }
+
     private fun open(page: Screen, group: String? = null) {
         ui.runOnIdle { model.openSetting(page,group) }
         ui.waitUntil(6000) { model.screen == page && model.settingsTarget == null }
@@ -124,6 +223,8 @@ class SettingsFlowDeviceTest {
         val screen = ui.activity.resources.configuration
         check(model.catalog.entries.value.isEmpty() && !model.store.flag("link.enabled"))
         val before = ui.runOnIdle { model.layoutMode to model.textScale }
+        val network = ui.runOnIdle { listOf(CloudSettings.THREADS,CloudSettings.CHUNK,CloudSettings.ACCEL)
+            .associateWith { model.store.string(it).ifBlank { null } } }
         val scale = if (args.getString("enlarge")=="1") 1.25f else 1f
         ui.runOnIdle {
             model.layoutMode = mode
@@ -182,8 +283,40 @@ class SettingsFlowDeviceTest {
                         listNode.performScrollToNode(hasText("预读参数"))
                         ui.onNodeWithText("并发连接数").assertDoesNotExist()
                         ui.onNodeWithText("预读参数").performScrollTo().performClick()
+                        fun choose(tag: String, label: String) {
+                            val row = ui.onNodeWithTag(tag)
+                            row.performScrollTo()
+                            val item = ui.onNode(hasText(label) and hasAnyAncestor(hasTestTag(tag)))
+                            // LazyRow may have composed a partially clipped last chip before the
+                            // scroll. Align the requested value and wait for the final placement
+                            // before injecting the same centre tap as a finger.
+                            val index = label.toIntOrNull()?.minus(1)
+                            if (index != null) row.performScrollToIndex(index) else row.performScrollToNode(hasText(label))
+                            ui.waitForIdle()
+                            item.performScrollTo()
+                            ui.waitForIdle()
+                            val bounds = item.fetchSemanticsNode().boundsInRoot
+                            ui.onAllNodesWithTag("feed-top").fetchSemanticsNodes().forEach { button ->
+                                assertFalse("Return-to-top covers $tag $label",button.boundsInRoot.overlaps(bounds))
+                            }
+                            item.assertIsDisplayed().performClick()
+                            ui.waitForIdle()
+                            item.assertIsSelected()
+                        }
+                        for (preset in CloudSettings.Preset.entries) {
+                            choose("cloud-presets",preset.title)
+                            assertEquals(preset,ui.runOnIdle { CloudSettings.read(model.store).preset })
+                            ui.onNodeWithText("并发连接数").assertDoesNotExist()
+                        }
+                        choose("cloud-presets","自定义")
                         ui.onNodeWithText("并发连接数").performScrollTo().assertIsDisplayed()
-                        ui.onNodeWithText("预读分块大小（MB）").performScrollTo().assertIsDisplayed()
+                        choose("cloud-connections",CloudSettings.MAX_THREADS.toString())
+                        ui.onNodeWithText("单块大小上限（MiB）").performScrollTo().assertIsDisplayed()
+                        choose("cloud-chunks",CloudSettings.MAX_CHUNK_MB.toString())
+                        val manual = ui.runOnIdle { CloudSettings.read(model.store) }
+                        assertEquals(CloudSettings.MAX_THREADS,manual.connections)
+                        assertEquals(CloudSettings.MAX_CHUNK_MB,manual.chunkMb)
+                        assertNull(manual.preset)
                         ui.onNodeWithText("启用预读加速").performScrollTo().performClick()
                         ui.onNodeWithText("预读参数").assertDoesNotExist()
                         ui.onNodeWithText("并发连接数").assertDoesNotExist()
@@ -193,17 +326,14 @@ class SettingsFlowDeviceTest {
                     count++
                 }
                 report("visited=$page total=$count")
-                press(KEYCODE_BACK)
-                ui.waitUntil(5000) { model.screen == Screen.Mine }
+                returnToMine(mode,page,groups.last().id)
             }
             open(Screen.PlayerSettings,"network")
             ui.onNodeWithTag(tag(Screen.PlayerSettings,"network")).assertIsSelected().assertIsDisplayed()
             ui.onNodeWithText("线路播放").assertIsDisplayed()
-            press(KEYCODE_BACK)
-            assertEquals(Screen.Mine,model.screen)
+            returnToMine(mode,Screen.PlayerSettings,"network")
             open(Screen.Settings,"daily")
-            ui.onNodeWithTag("settings-filter").performTextReplacement("弱网")
-            ui.onNodeWithText("常用播放设置").performScrollTo().performClick()
+            chooseRelatedPlaybackSettings(mode)
             ui.onNodeWithTag(tag(Screen.PlayerSettings,"common")).assertIsSelected()
             ui.onNodeWithTag("settings-list").performScrollToNode(hasText("弱网优化"))
             ui.onNodeWithText("弱网优化").performScrollTo().assertIsDisplayed()
@@ -211,6 +341,7 @@ class SettingsFlowDeviceTest {
         } finally {
             ui.runOnIdle {
                 model.go(Screen.Home)
+                network.forEach { (key,value) -> model.store.put(key,value) }
                 model.layoutMode = before.first
                 model.textScale = before.second
             }

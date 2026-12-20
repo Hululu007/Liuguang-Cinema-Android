@@ -281,7 +281,7 @@ internal fun episodeDisplayName(name: String, wide: Boolean = false): String {
         }
         if (issue.isNotBlank()) Hint(issue)
         if (!ready && issue.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-        if (ready) Column(Modifier.weight(1f,false).verticalScroll(rememberScrollState()),
+        if (ready) FeedColumn(Modifier.weight(1f,false),tvBack=false,
             verticalArrangement = Arrangement.spacedBy(7.dp)) {
             EpisodeShelf(model,state.film,state.line,state.index,selected,locked) { i ->
                 selected = if (i in selected) selected - i else selected + i

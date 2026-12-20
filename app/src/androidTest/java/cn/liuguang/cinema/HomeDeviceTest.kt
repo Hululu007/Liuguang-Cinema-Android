@@ -60,6 +60,15 @@ class HomeDeviceTest {
         ui.runOnIdle { model.importSource(box) }
         ready { selected?.key == "local-0" && page.current.films.size >= 12 && !page.loading }
     }
+    private fun swipeForward(tag: String) {
+        ui.onNodeWithTag(tag).performTouchInput {
+            down(percentOffset(.5f,.80f))
+            repeat(12) { moveTo(percentOffset(.5f,.80f - (it+1)*.05f),25) }
+            moveTo(percentOffset(.5f,.20f),160)
+            up()
+        }
+        ui.waitForIdle()
+    }
     private fun loadLive() {
         ui.runOnIdle { model.importSource(live,"""{"name":"直播仓","lives":[{"name":"频道","url":"http://10.0.2.2:41792/live.m3u"}]}""") }
         ready { !busy && catalog.entries.value.any { it.origin == live } && !page.loading }
@@ -183,6 +192,26 @@ class HomeDeviceTest {
         assertEquals(before + 1,counters().getInt("browse"))
         assertTrue(model.page.current.films.all { it.site == model.selected?.hash })
     }
+    private fun tapSearchTool(film: Film, action: String) {
+        val origin = checkNotNull(model.catalog.find(film.site)).name
+        val group = hasTestTag("search-tool")
+        // Grouping happens off the UI thread. A small screen may initially
+        // show only the summary. The two fixtures here have no merged rows.
+        val count = model.search.results.size
+        ui.waitUntil(8000) {
+            ui.onAllNodes(group or hasText("$count 部",substring=true)).fetchSemanticsNodes().isNotEmpty()
+        }
+        val tile = hasText(film.name) and hasAnyAncestor(group)
+        ui.onNodeWithTag("search-list").performScrollToNode(tile)
+        val node = ui.onNode(tile).assertIsDisplayed().assertHasClickAction()
+        assertEquals(action,node.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].label)
+        assertTrue(ui.onAllNodes(hasText("$action · $origin") and hasAnyAncestor(group)).fetchSemanticsNodes().isNotEmpty())
+        // A real film with the same display name is allowed to have its own Play button.
+        ui.onNode(hasContentDescription("播放" + film.name) and hasAnyAncestor(group)).assertDoesNotExist()
+        ui.onNodeWithTag("direct-sources").assertDoesNotExist()
+        node.performTouchInput { click() }
+    }
+
     @Test fun independentCommandsAndCategoryCardsKeepSearchAndDoNotOpenDetails() {
         val api = box.replace("box.json","cms/1")
         ui.runOnIdle {
@@ -198,18 +227,24 @@ class HomeDeviceTest {
         assertEquals(4,hits.distinctBy { it.identity }.size)
         assertEquals(2,hits.count { it.isCatalogAction })
         val command = hits.single { it.name=="显示提示" }
-        ui.runOnIdle { model.open(command) }
+        tapSearchTool(command,"打开选项")
         ready { spiderAction != null }
         ui.waitUntil(6000) { ui.onAllNodesWithText("来自模拟站点的提示").fetchSemanticsNodes().isNotEmpty() }
         ui.onNodeWithText("来自模拟站点的提示").assertIsDisplayed()
         ui.runOnIdle { model.dismissSpiderAction() }
         ready { screen==Screen.Search && spiderAction==null }
-        ui.runOnIdle { model.open(hits.single { it.name=="受限操作" }) }
+        tapSearchTool(hits.single { it.name=="受限操作" },"打开选项")
         ui.waitUntil(6000) { ui.onAllNodesWithText("该操作需要本站提供同源公开地址").fetchSemanticsNodes().isNotEmpty() }
         ui.runOnIdle { model.dismissSpiderAction() }
         ready { screen==Screen.Search && spiderAction==null }
         val folder = hits.single { it.isCatalogFolder }
-        ui.runOnIdle { model.open(folder) }
+        val film = hits.single { !it.isCatalogFolder && !it.isCatalogAction }
+        assertEquals(folder.id,film.id)
+        assertEquals(folder.name,film.name)
+        val play = hasContentDescription("播放" + film.name)
+        ui.onNodeWithTag("search-list").performScrollToNode(play)
+        ui.onNode(play).assertIsDisplayed().assertHasClickAction()
+        tapSearchTool(folder,"打开目录")
         ready { screen==Screen.Folder }
         ui.waitUntil(8000) { ui.onAllNodesWithText("子目录").fetchSemanticsNodes().isNotEmpty() }
         ui.runOnIdle { assertTrue(model.back()) }
@@ -234,12 +269,13 @@ class HomeDeviceTest {
         val count=counters().getInt("search")
         val hit=model.search.results.single()
         assertEquals("folder",hit.vodTag)
-        ui.runOnIdle { model.open(hit) }
+        tapSearchTool(hit,"打开目录")
         ready { screen==Screen.Folder }
         visible("子目录")
         ui.onNodeWithText("子目录").performClick()
         visible("星际环游")
-        ui.onNodeWithText("加载更多").performClick()
+        ui.onNodeWithText("加载更多").assertDoesNotExist()
+        swipeForward("folder-grid")
         visible("林间漫步")
         ui.onAllNodesWithText("星际环游").assertCountEquals(1)
         val before=counters().getInt("browse")
@@ -405,7 +441,8 @@ class HomeDeviceTest {
         ui.onNodeWithText("查看结果").performClick()
         ready { page.filters.size == 2 && page.current.films.isNotEmpty() && !page.loading }
         assertTrue(model.page.current.films.all { it.year == "2026" && it.area == "英国" })
-        ui.onNodeWithTag("vod-list").performScrollToIndex(12)
+        ui.onNodeWithTag("vod-list").performScrollToIndex(11)
+        if (model.page.current.films.size == 12) swipeForward("vod-list")
         ready { page.current.films.size > 12 && !page.loading }
         // Posters, lists and pinned filters have different item indices.
         val list = ui.onNodeWithTag("vod-list")
@@ -457,6 +494,37 @@ class HomeDeviceTest {
         ui.onNodeWithText("详细列表").assertIsSelected()
         ui.onNodeWithText("竖版海报").performClick()
     }
+    @Test fun sourceAndSettingsListsExposeTopOnlyAfterScrolling() {
+        assumeTrue(ui.activity.resources.configuration.screenWidthDp < 600)
+        loadFilms()
+        fun checkTop(tag: String, required: Boolean) {
+            val list = ui.onNodeWithTag(tag)
+            fun position() = list.fetchSemanticsNode().config[
+                androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange].value()
+            assertEquals(0f,position(),.001f)
+            ui.onNodeWithTag("feed-top").assertDoesNotExist()
+            list.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.ScrollBy) { it(0f,4000f) }
+            ui.waitForIdle()
+            if (required) assertTrue("expected $tag to scroll",position()>0f)
+            if (position()>0f) {
+                ui.onNodeWithTag("feed-top").assertIsDisplayed().assert(hasContentDescription("回到顶部")).performClick()
+                ui.waitForIdle()
+                assertEquals(0f,position(),.001f)
+            }
+            ui.onNodeWithTag("feed-top").assertDoesNotExist()
+        }
+        ui.runOnIdle { model.go(Screen.Sources) }
+        ready { screen == Screen.Sources }
+        ui.onNodeWithTag("source-manager").performScrollToNode(hasText("站点 6"))
+        ui.onNodeWithText("站点 6").performScrollTo().performClick()
+        ui.onNodeWithTag("source-manager").performScrollToIndex(0)
+        checkTop("source-manager",required=true)
+        ui.runOnIdle { model.openSetting(Screen.Settings,"daily") }
+        ready { screen == Screen.Settings && settingsTarget == null }
+        checkTop("settings-list",required=false)
+        assertEquals(Screen.Settings,model.screen)
+    }
+
     @Test fun manageRefreshAndRemoveWithSlowReply() {
         val initial = """{"name":"我的仓库","sites":[{"key":"local-1","name":"银幕","type":1,"api":"./cms/1?old=1"}]}"""
         ui.runOnIdle { model.importSource(dead,initial) }
@@ -623,17 +691,19 @@ class HomeDeviceTest {
         val before = counters().getInt("search")
         ui.runOnIdle { model.go(Screen.Search); model.searchFor("灯塔") }
         ready { search.results.size == 2 && !search.loading && search.next.size == 2 }
-        ui.onNodeWithText("加载更多结果").assertIsDisplayed()
+        ui.onNodeWithText("加载更多结果").assertDoesNotExist()
         assertEquals(2,counters().getInt("search")-before)
-        ui.onNodeWithText("加载更多结果").performClick()
+        swipeForward("search-list")
         ready { search.results.size == 4 && !search.loading }
         ui.onNodeWithText("海的尽头是灯塔 2").assertIsDisplayed()
         assertEquals(4,counters().getInt("search")-before)
-        ui.onNodeWithText("加载更多结果").performClick()
+        swipeForward("search-list")
         ready { search.results.size == 6 && !search.loading && search.next.isEmpty() }
         ui.onNodeWithText("加载更多结果").assertDoesNotExist()
+        swipeForward("search-list")
+        ready { !search.loading && search.results.size == 6 && search.next.isEmpty() }
         assertEquals(6,counters().getInt("search")-before)
-        report("Aggregate pagination requests=2+2+2, no empty probe")
+        report("Swipe pagination requests=2+2+2, no empty probe")
         ui.runOnIdle { model.clearSearch() }
     }
 

@@ -69,7 +69,7 @@ private val playbackRows = listOf(
     PlayerChoice("隧道模式","tunnel",false,"适用于支持隧道解码的 EXO 硬解设备。启用后使用 Surface，部分设备可能无法提供实时字幕音轨。"),
     PlayerChoice("AAC 优先","aac",false,"多条音轨可选时优先 AAC，仍可在播放器中手动选择其他轨道。"),
     PlayerChoice("缓冲时间","buffer",listOf("1 倍","2 倍","3 倍","4 倍"),listOf("1","2","3","4"),"2",
-        "EXO 调节目标缓冲时长，IJK 调节卡顿后的重新起播门槛。直播优先保持低延迟，点播可多缓冲。内存不足时自动限制用量。"),
+        "EXO 调节目标缓冲时长，IJK 调节卡顿后的重新起播门槛。WebDAV 并行预读时也会调整每块大小。倍数影响预读量，实际速度取决于服务器和网络。内存不足时自动限制用量。"),
     PlayerChoice("User-Agent","ua",emptyList(),emptyList(),"","仅用于媒体传输。来源指定的请求头优先，留空则恢复默认值。"),
     PlayerChoice("HDR 输出","color",listOf("跟随片源","HDR 优先"),listOf("auto","hdr"),"auto",
         "EXO 识别杜比视界、PQ 和 HLG 时使用 Surface。HDR 优先始终使用 Surface，直出能力取决于屏幕和解码器。"),

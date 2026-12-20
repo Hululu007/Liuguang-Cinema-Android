@@ -11,8 +11,8 @@ android {
         applicationId = 'cn.liuguang.cinema'
         minSdk = 26
         targetSdk = 37
-        versionCode = 30006
-        versionName = '3.0.6'
+        versionCode = 30200
+        versionName = '3.2.0'
         ndk { abiFilters 'armeabi-v7a', 'arm64-v8a', 'x86_64' }
         testInstrumentationRunner = 'androidx.test.runner.AndroidJUnitRunner'
     }
@@ -33,7 +33,9 @@ android {
             // Keep reusable guest inventory checks out of any account-bearing test install.
             def slots = ['login': ['.loginqa.debug', '流光影院·授权测试'],
                          'true': ['.qa.debug', '流光影院·回归测试'],
-                         'inventory': ['.inventoryqa.debug', '流光影院·站点测试']]
+                         'inventory': ['.inventoryqa.debug', '流光影院·站点测试'],
+                         'siteLink': ['.sitelinkqa.debug', '流光影院·联动测试'],
+                         'transport': ['.transportqa.debug', '流光影院·传输验收']]
             def slot = slots[profile] ?: ['.debug', '@string/app_name']
             applicationIdSuffix = slot[0]
             manifestPlaceholders.qaLabel = slot[1]
@@ -95,6 +97,10 @@ dependencies {
     implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.10.0'
     implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.10.0'
     implementation 'androidx.core:core-ktx:1.17.0'
+    // Keep the versions already supplied by the UI stack. Emoji font discovery
+    // is initialized explicitly after the bundled agreement has been accepted.
+    implementation 'androidx.emoji2:emoji2:1.4.0'
+    implementation 'androidx.startup:startup-runtime:1.1.1'
     implementation 'androidx.javascriptengine:javascriptengine:1.0.0'
     implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.2'
     implementation 'com.squareup.okhttp3:okhttp:4.12.0'

@@ -131,12 +131,19 @@ internal object CaptionSources {
         if (selected!=null) {
             if (selected !in item.driveSubtitles || !CaptionFiles.matches(item.film.name,selected.name))
                 throw UserProblem("字幕与当前文件不符")
-            val account=Account.read(store).singleOrNull { it.source==item.film.site } ?: throw UserProblem("网盘账号已切换")
+            val source = item.cloudSource.ifEmpty { item.film.site }
+            if (item.driveMedia?.usable(item) == false) throw UserProblem("网盘账号已切换")
+            val account=Account.read(store).singleOrNull { it.source==source } ?: throw UserProblem("网盘账号已切换")
             val resolved=Servers.play(account,selected,store)
-            val bytes=Net.read(resolved.episode.url,resolved.headers,CaptionFiles.LIMIT,
+            val bytes = if (resolved.driveMedia != null) Net.withinBudget(10_000) {
+                val req = okhttp3.Request.Builder().url(resolved.episode.url).build()
+                val call = MediaNetwork.driveClient(resolved).newCall(req)
+                with(Net) { call.fetch(CaptionFiles.LIMIT).second.bytes }
+            } else Net.read(resolved.episode.url,resolved.headers,CaptionFiles.LIMIT,
                 publicOnly=!account.type.server,timeoutSeconds=10,follow=!account.type.server).bytes
             ensureActive()
-            if (Account.read(store).none { it.source==account.source && it.sameIdentityAs(account) }) throw UserProblem("网盘账号已切换")
+            if (resolved.driveMedia?.usable(resolved) == false ||
+                Account.read(store).none { it.source==account.source && it.sameIdentityAs(account) }) throw UserProblem("网盘账号已切换")
             return@withContext CaptionFiles.decode(bytes)
         }
         val raw=track.value

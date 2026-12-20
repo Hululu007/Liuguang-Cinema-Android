@@ -91,6 +91,23 @@ class RouteRecoveryTest {
         assertEquals(1,count)
     }
 
+    @Test fun officialChallengeAndPermissionFailuresNeverFallThroughToSniffingOrAnotherLine() = runBlocking {
+        for (problem in listOf(BiliVerificationNeeded(), BiliPermissionProblem("登录已失效",expired=true),
+                BiliPermissionProblem("内容权限"))) {
+            var attempts = 0
+            try {
+                resolveSameEpisode(item,site,true,{}) {
+                    attempts++
+                    playbackAttempt<Unit> { throw problem }
+                    throw EmptyPlaybackAddress()
+                }
+                fail("A failed protected call must not supply an address")
+            } catch (actual: UserProblem) { assertSame(problem,actual) }
+            assertEquals(1,attempts)
+        }
+        assertNull(playbackAttempt<Unit> { throw IllegalArgumentException("bad envelope") })
+    }
+
     @Test fun aFailedResolvedLineNeverLoopsToAnEarlierEmptyLine() = runBlocking {
         val viaBackup = resolveSameEpisode(item,site,true,{}) { value ->
             if (value===item) throw EmptyPlaybackAddress()

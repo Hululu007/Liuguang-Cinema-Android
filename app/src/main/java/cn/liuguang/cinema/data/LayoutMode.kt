@@ -21,5 +21,10 @@ enum class LayoutMode(val title: String, val detail: String) {
 
     companion object {
         fun read(value: String) = entries.firstOrNull { it.name == value } ?: Auto
+
+        // Some Android boxes report NORMAL uiMode even while running Leanback.
+        // A large window or a paired keyboard alone is not evidence of a TV.
+        internal fun television(systemMode: Boolean, tvFeature: Boolean, noTouch: Boolean, dpad: Boolean) =
+            systemMode || tvFeature || noTouch && dpad
     }
 }

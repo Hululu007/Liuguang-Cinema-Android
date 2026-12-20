@@ -29,10 +29,12 @@ import androidx.lifecycle.viewModelScope
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.platform.AuthorizationService
+import cn.liuguang.cinema.platform.AuthorizationPhase
 import cn.liuguang.cinema.platform.NotificationChannels
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.SystemIntegration
 import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
 import java.io.IOException
 
 internal object CredentialsInput {
@@ -83,7 +85,7 @@ internal object CredentialsInput {
     website: (Account) -> Unit = {},
     active: Boolean = true,
     complete: (LoginStep) -> Unit
-) = key(site) {
+) = key(site,active) {
     val context = LocalContext.current
     val layout = LocalLayout.current
     var label by remember { mutableStateOf("") }
@@ -91,6 +93,8 @@ internal object CredentialsInput {
     var token by remember { mutableStateOf("") }
     var submit by remember { mutableIntStateOf(0) }
     var generation by remember { mutableIntStateOf(0) }
+    var pendingLogin by remember { mutableStateOf<PendingBiliLogin?>(null) }
+    var pendingRevision by remember { mutableLongStateOf(-1L) }
     var code by remember { mutableStateOf<LoginCode?>(null) }
     var status by remember { mutableStateOf("") }
     var issue by remember { mutableStateOf("") }
@@ -108,20 +112,34 @@ internal object CredentialsInput {
     var pendingSave by remember { mutableStateOf<LoginCode?>(null) }
     var pendingOpenClient by remember { mutableStateOf(false) }
     val installedPkg = remember(site,context,inForeground) { site.installedClient(context) }
+    val watch = remember(generation,manual) { AuthorizationService.Watch(context,site) }
     val session = remember(generation,manual) { LoginSession(site).apply {
-        onAliPhase = { phase -> AuthorizationService.trace(context,"ali_${phase.name}") }
+        onAliPhase = { phase ->
+            AuthorizationService.trace(context,"ali_${phase.name}")
+            when (phase) {
+                AliPhase.SCANNED, AliPhase.SCAN_PENDING -> watch.update(AuthorizationPhase.SCANNED)
+                AliPhase.CONFIRMED, AliPhase.DECODE, AliPhase.SIGNED_IN, AliPhase.RENEW,
+                AliPhase.RENEW_FALLBACK, AliPhase.ACCESS -> watch.update(AuthorizationPhase.EXCHANGING)
+                else -> Unit
+            }
+        }
     } }
     val host = LocalActivity.current
     val client = remember(host,session) { host?.let(::ClientAuthorization) }
-    val watch = remember(session) { AuthorizationService.Watch(context,site) }
     val guide = rememberPermissionGuide(session)
     val temporary = remember(session) { QrAlbum.Temporary(context) }
-    suspend fun monitorHandoff(): Boolean =
-        !model.store.flag("private") && watch.begin()
     var notificationPending by remember { mutableStateOf(false) }
     var pendingClient by remember(session) { mutableStateOf<Pair<LoginCode,Boolean>?>(null) }
     var reissue by remember { mutableStateOf<Boolean?>(null) }
     var dispatched by remember(session) { mutableStateOf(false) }
+    var albumDelivered by remember(session) { mutableStateOf(false) }
+    suspend fun monitorHandoff(album: Boolean = false): Boolean =
+        !model.store.flag("private") && watch.begin(when {
+            album && albumDelivered -> AuthorizationPhase.REPEAT
+            album -> AuthorizationPhase.ALBUM
+            else -> AuthorizationPhase.WAITING
+        },session.remaining())
+    val resumed = remember(session) { Channel<Unit>(Channel.CONFLATED) }
     val canOpenDirectly = remember(code,installedPkg,inForeground) {
         code?.directAvailable(context) == true
     }
@@ -168,23 +186,24 @@ internal object CredentialsInput {
         val attempt = generation
         scope.launch {
             try {
-                if (launchAfter) temporary.prepare(target,site.clientName) else QrAlbum.save(context,target,site.clientName)
+                if (launchAfter) temporary.prepare(target,site.clientName,reuse=true) else QrAlbum.save(context,target,site.clientName)
                 if (attempt != generation || code !== target || session.remaining() <= 0) return@launch
-                if (launchAfter && inForeground) monitorHandoff()
+                if (launchAfter && inForeground) monitorHandoff(album=true)
                 if (attempt != generation || code !== target || session.remaining() <= 0 || verifying) {
                     watch.close()
                     return@launch
                 }
                 if (launchAfter && inForeground && site.openScannerOrClient(context)) {
                     dispatched = true
+                    albumDelivered = true
                     returned = true
-                    saveMessage = "请在${site.clientName}点「扫一扫」，从最近或 LiuguangCinema 相册选择 ${temporary.stamp} 的二维码。"
+                    saveMessage = "请在${site.clientName}首页点「扫一扫」，从最近或 LiuguangCinema 相册选择 ${temporary.stamp} 的二维码。"
                 } else {
                     if (launchAfter) watch.close()
                     saveMessage = if (launchAfter) "未能打开${site.clientName}，请手动打开扫一扫并选取 ${temporary.stamp} 的图片。"
                         else "已保存到相册，可用${site.clientName}扫一扫选图授权"
                 }
-                hint = saveMessage
+                hint = ""
             } catch (ex: Exception) {
                 if (ex is CancellationException) throw ex
                 if (generation == attempt) issue = if (ex is SecurityException) "需要存储权限才能保存二维码到相册" else ex.forUser()
@@ -252,6 +271,8 @@ internal object CredentialsInput {
         }
     }
     fun clear() {
+        pendingLogin?.cancel()
+        pendingLogin = null
         watch.close()
         generation++
         FocusIslandNotifier.cancelAuthCompleteIsland(context)
@@ -262,8 +283,7 @@ internal object CredentialsInput {
     fun startClient(saveFirst: Boolean) {
         if (saving || verifying || pendingClient != null || notificationPending || reissue != null) return
         val challenge = code
-        if (dispatched || challenge == null || session.remaining() <= (if (saveFirst) 60_000 else 15_000)) {
-            // A second explicit tap after a failed handoff must never relaunch a consumed ticket.
+        if (challenge == null || renewChallenge(session.remaining(),dispatched,albumDelivered,saveFirst)) {
             clear()
             reissue = saveFirst
         } else requestClient(challenge,saveFirst)
@@ -286,7 +306,12 @@ internal object CredentialsInput {
             watch.close()
             client?.resumed()
             returned = false
+            // Wake the serial poller. Returning to the app alone is never a
+            // successful login, and does not consume or replace an album QR.
+            resumed.trySend(Unit)
             hint = if (connectedName.isNotBlank() && completed) "已连接 $connectedName"
+                else if (albumDelivered && code != null && session.remaining() > 0)
+                    "正在核对授权。需要再次扫码时，可继续使用当前二维码。"
                 else "正在核对授权结果。如果上次未成功，再点授权将生成新的二维码。"
             if (connectedName.isNotBlank() && completed) runCatching {
                 Toast.makeText(context.applicationContext, "已连接 $connectedName", Toast.LENGTH_SHORT).show()
@@ -298,7 +323,28 @@ internal object CredentialsInput {
         onDispose {
             temporary.close()
             watch.close()
-            if (!completed) FocusIslandNotifier.cancelAuthCompleteIsland(context)
+        }
+    }
+    pendingLogin?.let { candidate ->
+        key(candidate) {
+            val revision by model.store.siteAccountRevision.collectAsState()
+            DisposableEffect(candidate) { onDispose { candidate.cancel() } }
+            if (!active || revision != pendingRevision || model.store.flag("private")) {
+                LaunchedEffect(candidate) { candidate.cancel() }
+            } else {
+                val browser = remember(candidate) {
+                    VerificationBrowser("https://www.bilibili.com/",::biliTop,::biliFrame)
+                }
+                VerificationDialog("B 站登录验证",browser,"https://api.bilibili.com/",
+                    dismiss=candidate::cancel,
+                    verify={ raw,agent,current ->
+                        candidate.review(model.store.biliDirectory,raw,agent) {
+                            current() && pendingLogin === candidate && active && !model.store.flag("private") &&
+                                pendingRevision == model.store.siteAccountRevision.value
+                        }
+                    },
+                    resume=candidate::confirm)
+            }
         }
     }
     LaunchedEffect(session,code) {
@@ -313,15 +359,33 @@ internal object CredentialsInput {
         if (!active) return@LaunchedEffect
         val current = generation
         val loginRevision = model.store.loginRevision(site)
+        val accessRevision = model.store.siteAccountRevision.value
         fun checkPage() { if (generation != current) throw CancellationException() }
         suspend fun save(result: LoginStep) {
             checkPage()
             verifying = true; code = null; hint = ""; status = "正在验证账号"
+            watch.update(AuthorizationPhase.VERIFYING)
             if (site == LoginSite.ALI) session.onAliPhase(AliPhase.VERIFY)
             val verified = if (result is LoginStep.Drive) {
                 val fallbackName = result.account.name.ifBlank { site.label }
                 val account = Servers.verify(result.account.copy(name=label.trim().ifBlank { fallbackName }))
                 LoginStep.Drive(account)
+            } else if (result is LoginStep.BiliChallenge) {
+                val candidate = result.candidate
+                try {
+                    if (site != LoginSite.BILI || model.store.flag("private") ||
+                        model.store.siteAccountRevision.value != accessRevision) throw UserProblem("账号或授权已变化，请重新登录")
+                    pendingRevision = accessRevision
+                    pendingLogin = candidate
+                    status = "请在 B 站官方页面完成验证"
+                    candidate.await().also {
+                        if (pendingLogin !== candidate || model.store.siteAccountRevision.value != accessRevision ||
+                            model.store.flag("private")) throw UserProblem("账号或授权已变化，请重新登录")
+                    }
+                } finally {
+                    candidate.cancel()
+                    if (pendingLogin === candidate) pendingLogin = null
+                }
             } else result
             checkPage()
             val verifiedName = when (verified) {
@@ -330,7 +394,13 @@ internal object CredentialsInput {
                 else -> ""
             }
             if (site == LoginSite.ALI) session.onAliPhase(AliPhase.SAVE)
-            val saved = LocalAuthorization.commit(model.store,site,verified,loginRevision)
+            watch.update(AuthorizationPhase.SAVING)
+            val saved = LocalAuthorization.commit(model.store,site,verified,loginRevision,beforeSave={
+                checkPage()
+                if (result is LoginStep.BiliChallenge &&
+                    (model.store.flag("private") || model.store.siteAccountRevision.value != accessRevision))
+                    throw UserProblem("账号或授权已变化，请重新登录")
+            })
             if (site == LoginSite.ALI) session.onAliPhase(AliPhase.SAVED)
             checkPage()
             model.catalog.accountChanged(site)
@@ -338,13 +408,14 @@ internal object CredentialsInput {
             completed = true
             AuthorizationService.trace(context,if (inForeground) "verified_visible" else "verified_background")
             if (!inForeground) {
-                FocusIslandNotifier.showAuthCompleteIsland(context,model.store,site.clientName)
-                if (!model.store.flag("private")) SystemIntegration.vibrateAuthComplete(context)
-                // Only return automatically after the user explicitly left for a client.
-                if (returned) {
+                val delivered = watch.complete(allowIdle=!returned) {
+                    FocusIslandNotifier.showAuthCompleteIsland(context,model.store,site.clientName)
+                    if (!model.store.flag("private")) SystemIntegration.vibrateAuthComplete(context)
+                }
+                // A verified client can delegate to its own task. Keep the notification
+                // until the host is visible, regardless of whether Android accepts this.
+                if (returned && (delivered || model.store.flag("private"))) {
                     client?.confirmed()
-                    // A verified client can delegate to its own task. Keep the notification
-                    // until the host is visible, regardless of whether Android accepts this.
                     if (!inForeground) SystemIntegration.returnToApp(context,host)
                 }
             }
@@ -361,9 +432,10 @@ internal object CredentialsInput {
                             return@launch
                         }
                         status = "正在验证凭据"
-                        val result = if (site == LoginSite.BILI)
-                            LoginStep.Bili(BiliSessionCheck.verify(credential), credential)
-                        else LoginStep.Drive(Account(requireNotNull(site.provider), site.label, secret = credential))
+                        val result = if (site == LoginSite.BILI) {
+                            try { LoginStep.Bili(BiliSessionCheck.verify(credential), credential) }
+                            catch (_: BiliVerificationNeeded) { LoginStep.BiliChallenge(PendingBiliLogin(credential)) }
+                        } else LoginStep.Drive(Account(requireNotNull(site.provider), site.label, secret = credential))
                         save(result)
                     }
                     return@launch
@@ -378,21 +450,28 @@ internal object CredentialsInput {
                 var failures = 0
                 while (isActive) {
                     if (session.remaining() <= 0) codeExpired()
-                    delay((if (returned) 650L else 1200L) + failures * 1000L)
+                    withTimeoutOrNull((if (returned) 650L else 1200L) + failures * 1000L) { resumed.receive() }
                     checkPage()
                     if (session.remaining() <= 0) codeExpired()
                     val result = try { session.poll() } catch (error: IOException) {
                         checkPage()
                         if (++failures > 3) throw error
                         status = "网络波动，正在重试"
+                        watch.update(AuthorizationPhase.RETRYING)
                         continue
                     }
                     checkPage()
                     failures = 0
                     when (result) {
-                        LoginStep.Waiting -> status = if (session.checkingAliConfirmation)
-                            "正在等待阿里云盘确认" else "等待扫码"
-                        LoginStep.Scanned -> { hint = ""; status = "已扫码，请在客户端确认" }
+                        LoginStep.Waiting -> {
+                            status = if (session.checkingAliConfirmation) "正在等待阿里云盘确认" else "等待扫码"
+                            watch.update(AuthorizationPhase.WAITING)
+                        }
+                        LoginStep.Scanned -> {
+                            hint = ""
+                            status = "已扫码，请在客户端确认"
+                            watch.update(AuthorizationPhase.SCANNED)
+                        }
                         else -> { save(result); break }
                     }
                 }
@@ -408,7 +487,9 @@ internal object CredentialsInput {
                     reissue = null; code = null; hint = ""; status = ""; saveMessage = ""
                     issue = error.forUser()
                     if (!inForeground && dispatched && !completed) {
-                        FocusIslandNotifier.showAuthFailureIsland(context,model.store,site.clientName,error is LoginExpired)
+                        watch.complete {
+                            FocusIslandNotifier.showAuthFailureIsland(context,model.store,site.clientName,error is LoginExpired)
+                        }
                     }
                 }
             } finally {
@@ -465,22 +546,28 @@ internal object CredentialsInput {
                 if (site == LoginSite.ALI) TextButton({ launchBrowser(context,model,"https://www.alipan.com/developer") }) { Text("前往开放平台") }
                 if (site == LoginSite.BILI) TextButton({ launchBrowser(context,model,"https://www.bilibili.com/") }) { Text("前往哔哩哔哩") }
             } else {
-                val scannerOnly = site == LoginSite.ALI && !canOpenDirectly
+                val scannerOnly = installedPkg != null && !canOpenDirectly
+                val repeatScan = scannerOnly && albumDelivered && code != null && seconds > 0
                 val canRequest = !verifying && (code != null || issue.isNotBlank()) && !saving &&
                     pendingClient == null && !notificationPending && reissue == null
                 Text(when {
                     installedPkg == null -> "用另一台设备打开${site.clientName}扫一扫，扫描上方二维码。"
-                    scannerOnly -> "在阿里云盘点「扫一扫」，从相册选刚保存的二维码。确认后等待授权结果，失败时再次授权会生成新码。"
+                    scannerOnly -> "在${site.clientName}首页点「扫一扫」，从相册选当前二维码。若要求再扫一次，请返回此页核对。"
                     else -> "请在${site.clientName}确认。若授权页仍停留，点按完成通知即可返回，无需再次确认。"
                 },style=typography.bodyMedium)
                 fun scan() {
                     guide.explain(PermissionUse.Scanner) { startClient(saveFirst = true) }
                 }
-                Action("用${site.clientName}授权",Icons.AutoMirrored.Outlined.OpenInNew,true,
+                val label = when {
+                    repeatScan -> "继续用当前二维码扫码"
+                    scannerOnly -> "保存二维码并打开${site.clientName}首页"
+                    else -> "用${site.clientName}授权"
+                }
+                Action(label,Icons.AutoMirrored.Outlined.OpenInNew,true,
                     canRequest,Modifier.fillMaxWidth()) {
                     when {
                         site.installedClient(context) == null -> hint = "未找到已验证的客户端，请用另一台设备扫码。"
-                        canOpenDirectly || (code == null && site != LoginSite.ALI) -> startClient(saveFirst = false)
+                        canOpenDirectly -> startClient(saveFirst = false)
                         else -> scan()
                     }
                 }
@@ -537,8 +624,9 @@ internal object CredentialsInput {
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f),contentAlignment=Alignment.TopCenter) {
             val wide = maxWidth >= 648.dp && !manual
             val scroll = key(manual,wide) { rememberScrollState() }
-            Column(Modifier.widthIn(max=if (wide) 832.dp else 440.dp).fillMaxWidth().verticalScroll(scroll)
-                .imePadding().padding(horizontal=layout.edge,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(14.dp)) {
+            FeedColumn(Modifier.widthIn(max=if (wide) 832.dp else 440.dp).fillMaxWidth().imePadding(),scroll,
+                inside=Modifier.padding(horizontal=layout.edge,vertical=10.dp),tvBack=false,
+                verticalArrangement=Arrangement.spacedBy(14.dp)) {
                 if (wide) Row(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(22.dp),
                     verticalAlignment=Alignment.CenterVertically) {
                     ticket(Modifier.weight(1f)); actions(Modifier.weight(1.04f))

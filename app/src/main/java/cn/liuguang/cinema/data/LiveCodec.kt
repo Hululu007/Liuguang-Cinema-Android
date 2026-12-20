@@ -9,62 +9,39 @@ import java.time.format.DateTimeFormatter
 import java.util.zip.GZIPInputStream
 
 object LiveCodec {
-    private val pair = Regex("""([\w-]+)\s*=\s*"([^"]*)"""")
-    private fun String.attrs() = pair.findAll(this).associate { it.groupValues[1].lowercase() to it.groupValues[2] }
     data class Listing(val channels: List<Channel>, val guide: String)
-    fun parse(raw: String, origin: String = ""): Listing {
-        var group = "全部频道"
-        var info = emptyMap<String, String>()
-        var defaults = emptyMap<String, String>()
-        var name = ""
-        val rows = linkedMapOf<Pair<String, String>, Channel>()
-        fun add(title: String, value: String) {
-            val id = title.trim().take(160)
-            if (id.isEmpty() || rows.size > 20000) return
-            val urls = value.split('#').map { absolute(origin, it.substringBefore('$').trim()) }
-                .filter { it.web() || it.startsWith("rtsp://") }.distinct().take(32)
-            if (urls.isEmpty()) return
-            val titleGroup = (info["group-title"] ?: group).take(100)
-            val key = titleGroup to id
-            val current = rows[key]
-            rows[key] = if (current == null) Channel(titleGroup, id, urls, info["tvg-logo"].orEmpty(),
-                info["tvg-id"].orEmpty().ifBlank { info["tvg-name"].orEmpty() },
-                info["catchup-source"] ?: defaults["catchup-source"].orEmpty())
-            else current.copy(urls = (current.urls + urls).distinct().take(32))
-        }
-        raw.trimStart('\uFEFF').lineSequence().forEach { line ->
-            val text = line.trim()
-            when {
-                text.isEmpty() -> Unit
-                text.startsWith("#EXTM3U", true) -> defaults = text.attrs()
-                text.startsWith("#EXTINF:", true) -> {
-                    info = text.attrs()
-                    name = text.substringAfterLast(',', "").ifBlank { info["tvg-name"].orEmpty() }
-                }
-                text.startsWith("#EXTGRP:", true) -> group = text.substringAfter(':').trim()
-                text.startsWith("#") -> Unit
-                name.isNotEmpty() -> { add(name, text); info = emptyMap(); name = "" }
-                text.contains(',') -> {
-                    val title = text.substringBefore(',')
-                    val value = text.substringAfter(',').trim()
-                    if (value.startsWith("#genre#", true)) group = title.trim() else add(title, value)
-                }
-            }
-        }
-        if (rows.isEmpty()) throw UserProblem("没有读到可播放频道，请核对 M3U 或 TXT 列表")
-        return Listing(rows.values.toList(), absolute(origin, (defaults["x-tvg-url"] ?: defaults["url-tvg"]).orEmpty().substringBefore(',')))
+    fun parse(raw: String, origin: String = ""): Listing = LivePlaylist(origin).parse(raw)
+
+    internal fun requestHeaders(source: LiveSource): Map<String,String> {
+        if (source.publicOnly) return emptyMap()
+        val header = source.header as? org.json.JSONObject
+        val agent = source.ua.ifBlank {
+            val field = header?.keys()?.asSequence()?.firstOrNull { it.equals("User-Agent",true) }
+            if (field != null) (header?.opt(field) as? String).orEmpty() else ""
+        }.trim()
+        if (agent.length !in 1..512 || agent.any { it.code !in 32..126 } || agent.hasSiteMarker()) return emptyMap()
+        return mapOf("User-Agent" to agent)
     }
+
     suspend fun channels(source: LiveSource): Listing = withContext(Dispatchers.IO) {
-        val input = source.inline.ifBlank { Net.read(source.url, limit = 10_485_760, publicOnly = source.fromPeer).catalogText(10_485_760) }
-        val listing = parse(input, source.url)
-        if (!source.fromPeer) listing else {
+        val headers = requestHeaders(source)
+        val listing = if (source.inline.isBlank()) {
+            if (source.url.hasSiteMarker()) throw UserProblem("直播列表地址无效，请检查链接")
+            val result = Net.read(source.url,headers,limit = 10_485_760,publicOnly = source.publicOnly)
+            parse(result.catalogText(10_485_760),result.url)
+        } else parse(source.inline,source.baseUrl)
+        if (!source.publicOnly) {
+            if (headers.isEmpty()) listing else listing.copy(channels = listing.channels.map {
+                it.copy(userAgent = headers["User-Agent"].orEmpty())
+            })
+        } else {
             val safe = listing.channels.mapNotNull { channel ->
                 val urls = channel.urls.filter { Net.isPublicWeb(it) }
                 if (urls.isEmpty()) null else channel.copy(urls = urls, logo = channel.logo.takeIf(Net::isPublicWeb).orEmpty(),
-                    fromPeer = true)
+                    lineNames = channel.lineNames.filterKeys { it in urls },fromPeer = true)
             }
-            if (safe.isEmpty()) throw UserProblem("同步仓库里没有公开的直播地址")
-            listing.copy(channels = safe)
+            if (safe.isEmpty()) throw UserProblem("列表里没有公开的直播地址")
+            listing.copy(channels = safe,guide = listing.guide.takeIf(Net::isPublicWeb).orEmpty())
         }
     }
     private val offset = DateTimeFormatter.ofPattern("yyyyMMddHHmmss XX")
@@ -105,6 +82,7 @@ object LiveCodec {
         return entries.sortedBy { it.start }
     }
     suspend fun guideFrom(url: String, fromPeer: Boolean = false): List<Programme> = withContext(Dispatchers.IO) {
+        if (url.hasSiteMarker()) throw UserProblem("节目单地址无效，请检查链接")
         val bytes = Net.read(url, limit = 16 * 1024 * 1024,publicOnly = fromPeer).bytes
         val raw = if (bytes.size > 2 && bytes[0] == 31.toByte() && bytes[1] == 0x8b.toByte())
             GZIPInputStream(bytes.inputStream()).use { it.bounded(32 * 1024 * 1024) } else bytes
@@ -122,12 +100,13 @@ object LiveCodec {
         for ((key, value) in params) out = out.replace("\${$key}", value.toString()).replace("{$key}", value.toString())
         if (out.contains('{') || out == channel.replay) return null
         val full = if (out.startsWith("&") || out.startsWith("?")) channel.urls.first() + out else absolute(channel.urls.first(), out)
-        return full.takeIf { it.web() && (!channel.fromPeer || Net.isPublicWeb(it)) }
+        return full.takeIf { it.web() && !it.hasSiteMarker() && (!channel.fromPeer || Net.isPublicWeb(it)) }
     }
     fun playback(channel: Channel, index: Int = 0, broadcast: Broadcast? = null): Playback {
         val film = Film("live", channel.key, channel.name, channel.logo, remark = channel.group, publicOnly = channel.fromPeer, lines =
-            channel.urls.mapIndexed { i, url -> Line("线路 ${i + 1}", listOf(Episode(channel.name, url))) })
-        return Playback(film, line = index, live = true, publicOnly = channel.fromPeer, broadcast = broadcast, stationIndex = broadcast?.stations?.indexOf(channel) ?: -1)
+            channel.urls.mapIndexed { i, url -> Line(channel.lineName(i), listOf(Episode(channel.name, url))) })
+        val headers = if (!channel.fromPeer && channel.userAgent.isNotBlank()) mapOf("User-Agent" to channel.userAgent) else emptyMap()
+        return Playback(film, line = index, live = true, headers = headers, publicOnly = channel.fromPeer, broadcast = broadcast, stationIndex = broadcast?.stations?.indexOf(channel) ?: -1)
     }
     fun tune(current: Playback, target: Int): Playback? {
         if (!current.live || current.stations.isEmpty()) return null

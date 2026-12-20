@@ -99,8 +99,10 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
     val current = remember(store,revision) { CloudSettings.read(store) }
     val reduced = LocalLayout.current.reduce
     var expanded by rememberSaveable { mutableStateOf(!heading) }
+    var manual by rememberSaveable { mutableStateOf(false) }
+    val custom = manual || current.preset == null
     Panel {
-        Toggle("启用预读加速","为网盘直链提前缓冲。遇到限流或弱网时自动退回普通播放。",current.enabled) {
+        Toggle("启用预读加速","网盘和 WebDAV 直链可并行预读。服务器不支持分段或无法核对文件版本时，WebDAV 会顺序读取。",current.enabled) {
             store.put(CloudSettings.ACCEL,it)
         }
         if (current.enabled && heading) {
@@ -108,7 +110,7 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
                 .padding(horizontal=14.dp, vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
                 Column(Modifier.weight(1f)) {
                     Text("预读参数",style=typography.titleMedium)
-                    Text("${current.threads} 个连接 · 每块 ${current.chunkMb} MB",style=typography.bodySmall,color=palette.onSurfaceVariant)
+                    Text("${current.preset?.title ?: "自定义"} · ${current.threads} 个连接 · 每块最多 ${current.chunkMb} MiB",style=typography.bodySmall,color=palette.onSurfaceVariant)
                 }
                 Icon(if(expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,if(expanded) "收起" else "展开")
             }
@@ -121,13 +123,38 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
                 else androidx.compose.animation.shrinkVertically(shrinkTowards=Alignment.Top,animationSpec=androidx.compose.animation.core.tween(140))
         ) {
             Column(Modifier.fillMaxWidth().padding(horizontal=12.dp, vertical=8.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
-                Text("并发连接数",style=typography.titleMedium)
-                Tags((1..6).map { it.toString() },current.threads-1) { store.put(CloudSettings.THREADS,(it+1).toString()) }
-                Text("预读分块大小（MB）",style=typography.titleMedium)
-                Tags((1..8).map { it.toString() },current.chunkMb-1) { store.put(CloudSettings.CHUNK,(it+1).toString()) }
-                Text("默认使用 ${CloudSettings.DEFAULT_THREADS} 个连接，每块 ${CloudSettings.DEFAULT_CHUNK} MB。仅在本机生效。",
+                Text("预读策略",style=typography.titleMedium)
+                val profiles = CloudSettings.Preset.entries
+                Tags(profiles.map { it.title } + "自定义",
+                    if (custom) profiles.size else (current.preset?.ordinal ?: profiles.size),
+                    Modifier.testTag("cloud-presets")) { index ->
+                    manual = index == profiles.size
+                    profiles.getOrNull(index)?.let { CloudSettings.apply(store,it) }
+                }
+                val guidance = when {
+                    custom -> "连接数为 1 时顺序读取。"
+                    current.preset == CloudSettings.Preset.CONSERVATIVE -> "适合限制连接数的服务和流量有限的网络。"
+                    current.preset == CloudSettings.Preset.FAST -> "适合带宽充足的网络，可能增加流量或触发服务端限速。"
+                    else -> "默认策略，兼顾起播速度和连续播放。"
+                }
+                Text("${current.threads} 个连接 · 每块最多 ${current.chunkMb} MiB。$guidance",
+                    style=typography.bodySmall,color=palette.onSurfaceVariant)
+                if (custom) {
+                    Text("并发连接数",style=typography.titleMedium)
+                    Tags((1..CloudSettings.MAX_THREADS).map { it.toString() },current.threads-1,Modifier.testTag("cloud-connections")) {
+                        manual = true
+                        store.put(CloudSettings.THREADS,it+1)
+                    }
+                    Text("单块大小上限（MiB）",style=typography.titleMedium)
+                    Tags((1..CloudSettings.MAX_CHUNK_MB).map { it.toString() },current.chunkMb-1,Modifier.testTag("cloud-chunks")) {
+                        manual = true
+                        store.put(CloudSettings.CHUNK,it+1)
+                    }
+                }
+                Text("下次打开文件时生效。实际分块受网络、可用内存和服务器响应限制。WebDAV 还会参考缓冲倍数，播放信息中可查看读取方式。",
                     style=typography.bodySmall,color=palette.onSurfaceVariant)
                 TextButton({
+                    manual = false
                     CloudSettings.reset(store)
                     model.alert("已恢复默认网盘加速设置")
                 }) { Text("恢复默认") }
@@ -324,9 +351,11 @@ fun launchBrowser(context: Context, model: CinemaModel, link: String) {
         releases()
         Section("快捷操作")
         if (LocalLayout.current.tv) {
-            Text("点播时按下键选集。按菜单键，或在播放键上长按确定，调清晰度、倍速、解码和渲染。左右预览，确定跳转，返回取消。")
-            Text("数字键输入集数或频道号，左键退格，确认才切换。直播收起播放控件后，上下键换台。")
-            Text("片架上左右选片，上下换分类，菜单键浏览片架。仓库按钮按下键切换站点，长按确定刷新。")
+            Text("点播时，从播放键按下选集，按左到字幕，再按右到弹幕。按菜单键，或在播放键上长按确定，可调清晰度、倍速、解码和渲染。")
+            Text("从播放键按上到进度条，左右预览，长按加速。松开后上下微调，确定跳转，返回取消。")
+            Text("直播收起播放控件后，上下键换台。可在选集或频道列表中用方向键和确定键切换。")
+            Text("片架上左右选片，上下换分类，按菜单浏览片架。向下浏览列表或向右浏览片架时自动续页。按返回先关闭弹层，再回到列表开头。主页键由系统处理。")
+            Text("仓库按钮按下键切换站点。进入仓库列表后按菜单键打开管理页，选择刷新按钮更新仓库。带数字键的遥控器也可直接输入集数或频道号，左键退格，确定后切换。")
         } else Text("双击画面两侧快退或快进。空格播放与暂停，P 选集，A 切换比例，D 切换弹幕，M 静音，I 查看媒体信息。")
         documents()
     }

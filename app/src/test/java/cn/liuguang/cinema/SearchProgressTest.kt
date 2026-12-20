@@ -12,6 +12,85 @@ class SearchProgressTest {
     private fun row(site: Site, id: String="id", year: String="2025", title: String="风起", genre: String="电影") =
         Film(site.hash,id,title,year=year,genre=genre,area="中国大陆")
 
+    @Test fun scriptPagingRequiresTheSameSubmittedTermScopeSelectionAndAccount() {
+        val selected = mutableSetOf(a.hash,b.hash)
+        val batch = SearchSubmission("风起",CUSTOM_SCOPE,selected,9)
+        assertTrue(batch.matches("风起",CUSTOM_SCOPE,selected,9))
+        selected += c.hash
+        assertFalse(batch.matches("风起",CUSTOM_SCOPE,selected,9))
+        selected -= c.hash
+        assertFalse(batch.matches("风",CUSTOM_SCOPE,selected,9))
+        assertFalse(batch.matches("风起",a.hash,selected,9))
+        assertFalse(batch.matches("风起",CUSTOM_SCOPE,selected,10))
+        batch.retire()
+        assertFalse(batch.matches("风起",CUSTOM_SCOPE,selected,9))
+    }
+
+    @Test fun verificationPinsOneRowPreservingSuccessfulResultsAcrossAFilteredRetry() = runBlocking {
+        val first = row(a,"a")
+        var state = SearchState("风起",results=listOf(first))
+        val calls = mutableListOf<Pair<String,Int>>()
+        val batch = SearchBatch(this,state,listOf(b,c),mutableMapOf(),2,query={ site,page,retry ->
+            calls += site.hash to page
+            if (!retry) throw BiliVerificationNeeded()
+            CatalogPage(films=listOf(row(site,"b")))
+        },publish={ state=it },clock={ 1L })
+        try {
+            batch.start(false,mapOf(b.hash to 2,c.hash to 3))
+            withTimeout(2000) { while (state.loading) yield() }
+            assertNull(SearchVerification.pending(state,a.hash))
+            val pending = requireNotNull(SearchVerification.pending(state))
+            assertEquals(b.hash,pending.site)
+            assertEquals("风起",pending.query)
+            assertFalse(pending.current(state,"另一个词"))
+            val copied = state.sites.mapValues { it.value.copy() }
+            assertFalse(pending.current(state.copy(sites=copied),"风起"))
+            val other = requireNotNull(SearchVerification.pending(state,c.hash))
+            assertTrue(pending.current(state,"风起"))
+            assertTrue(batch.retry(b))
+            withTimeout(2000) { while (state.loading) yield() }
+            assertFalse(pending.current(state,"风起"))
+            assertTrue(other.current(state,"风起"))
+            assertEquals(listOf(2,2),calls.filter { it.first == b.hash }.map { it.second })
+            assertEquals(1,calls.count { it.first == c.hash })
+            assertSame(first,state.results.first())
+            assertEquals(2,state.results.size)
+        } finally { batch.cancel() }
+    }
+
+    @Test fun officialVerificationExpiredAndDeniedRemainDistinctWithoutExceptionText() = runBlocking {
+        val privateText = "private-response-123"
+        val variants = listOf(
+            BiliVerificationNeeded() to SearchPhase.Verify,
+            BiliPermissionProblem(privateText,true) to SearchPhase.Expired,
+            BiliPermissionProblem(privateText) to SearchPhase.Forbidden,
+            UserProblem(privateText) to SearchPhase.Failed)
+        for ((failure,phase) in variants) {
+            var state = SearchState("风起")
+            var calls = 0
+            val batch = SearchBatch(this,state,listOf(a),mutableMapOf(),1,
+                query={ site,page,refresh ->
+                    calls++
+                    assertEquals(2,page)
+                    if (!refresh) throw failure
+                    CatalogPage(films=listOf(row(site)))
+                },publish={ state=it },clock={100L})
+            try {
+                batch.start(false,mapOf(a.hash to 2))
+                withTimeout(2000) { while (state.loading) yield() }
+                assertEquals(phase,state.sites[a.hash]?.phase)
+                assertFalse(privateText in state.problem)
+                assertTrue(state.problem.isNotBlank())
+                assertEquals(1,calls)
+                assertTrue(batch.retry(a))
+                withTimeout(2000) { while (state.loading) yield() }
+                assertEquals(SearchPhase.Complete,state.sites[a.hash]?.phase)
+                assertEquals(2,calls)
+                assertEquals(0,state.errors)
+            } finally { batch.cancel() }
+        }
+    }
+
     @Test fun coldDirectoryGetsOneBoundedRetryAndNeverRefetchesCompletedSites() = runBlocking {
         val cold = Site("repo D","d","慢目录",3,"csp_TestDirectory")
         val calls = mutableListOf<Pair<String,Boolean>>()
@@ -128,7 +207,10 @@ class SearchProgressTest {
         batch.start(false,emptyMap())
         withTimeout(2000) { started.await() }
         val baseline = output
+        assertTrue(batch.active)
         batch.cancel()
+        assertFalse(batch.active)
+        assertFalse(batch.retry(a))
         gate.complete(Unit)
         repeat(3) { yield() }
         assertEquals(baseline,output)

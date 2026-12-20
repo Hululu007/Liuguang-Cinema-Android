@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Serial,
-    [ValidateSet('cast','normal','baseline','burst','auto','scarce','weak','redirect','masked','reject')][string[]]$Case=@('cast','normal','burst','auto','scarce'),
+    [ValidateSet('cast','normal','baseline','burst','auto','scarce','weak','fixed','redirect','masked','reject')][string[]]$Case=@('cast','normal','burst','auto','scarce'),
     [string]$Adb='adb',
     [string]$Media
 )
@@ -18,7 +18,7 @@ $pkg=if ($Case -contains 'reject') {
 $runner="$pkg.test/androidx.test.runner.AndroidJUnitRunner"
 if ($Serial -notmatch '^[a-zA-Z0-9._:-]+$' -or (& $adbPath -s $Serial get-state) -ne 'device') { throw 'An online adb device is required' }
 if (!(& $adbPath -s $Serial shell pm list instrumentation | Select-String -SimpleMatch $runner)) { throw 'Install the isolated QA APK and its instrumentation first' }
-$standard=@{reject='rejectedQualityKeepsPlaying'; weak='adaptiveWeakNetwork'; redirect='oneTimeManifestRedirectPreservesTheRelativeSegmentBase'; masked='playlistUnderMp4DoesNotEnterTheProgressiveCache'}
+$standard=@{fixed='fixedRenditionContinuity'; reject='rejectedQualityKeepsPlaying'; weak='adaptiveWeakNetwork'; redirect='oneTimeManifestRedirectPreservesTheRelativeSegmentBase'; masked='playlistUnderMp4DoesNotEnterTheProgressiveCache'}
 $ordinary=$standard.ContainsKey($Case[0])
 if ($Case | Where-Object {$standard.ContainsKey($_) -ne $ordinary}) {throw 'Run ordinary and HFR fixture sets separately'}
 $group=if ($ordinary) {'media'} else {'hfr'}
@@ -53,7 +53,7 @@ try {
         $abr=[int]($mode -in 'auto','scarce')
         $report="$scratch/test.txt"
         $argsList=@('-s',$Serial,'shell','am','instrument','-w','-r','-e','physicalQa','1','-e','qualityFaults',[int]($mode -eq 'reject'),'-e','media','1','-e','hfr','1',
-            '-e','network',$network,'-e','guard',$guard,'-e','abr',$abr,'-e','class',"'cn.liuguang.cinema.PlayerDeviceTest#$method'",$runner)
+            '-e','diagnoseStall',[int]($mode -in 'weak','fixed'),'-e','network',$network,'-e','guard',$guard,'-e','abr',$abr,'-e','class',"'cn.liuguang.cinema.PlayerDeviceTest#$method'",$runner)
         $test=Start-Process $adbPath -WindowStyle Hidden -PassThru -ArgumentList $argsList -RedirectStandardOutput $report -RedirectStandardError "$scratch/test.err"
         for ($k=0;$k -lt 50 -and !$test.HasExited;$k++) {
             if (Select-String -LiteralPath $report -Pattern 'foreground-ready|INSTRUMENTATION_CODE' -Quiet) { break }
@@ -68,7 +68,13 @@ try {
         $output=Get-Content -LiteralPath $report
         $output | Select-String -Pattern '^QA (cast|hfr|ABR|Decoder|Clock|HLS untyped|reject)|^OK |^INSTRUMENTATION_STATUS: stack=|^Tests run:|^FAILURES' |
             ForEach-Object { $_.Line.Substring(0,[Math]::Min(220,$_.Line.Length)) }
-        if ($test.ExitCode -or !($output -match '^OK \(1 test\)') -or !($output -match '^QA (cast overlay|hfr summary|ABR summary|HLS untyped redirect|reject rollback=true)')) { $failures += $mode }
+        $verified=if ($mode -eq 'fixed') {
+            @($output -match '^QA Clock fixed=(240|480|720) ').Count -eq 3
+        } else { [bool]($output -match '^QA (cast overlay|hfr summary|ABR summary|HLS untyped redirect|reject rollback=true)') }
+        if ($test.ExitCode -or !($output -match '^OK \(1 test\)') -or !$verified -or
+            $output -match '^INSTRUMENTATION_STATUS_CODE: -[1234]' -or !($output -match '^INSTRUMENTATION_CODE: -1$')) {
+            $failures += $mode
+        }
     }
     if ($failures.Count) { throw "Playback checks failed for $($failures -join ', ')" }
 } finally {

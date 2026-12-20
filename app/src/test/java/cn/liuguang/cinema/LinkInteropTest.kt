@@ -9,12 +9,72 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.util.Base64
 import kotlinx.coroutines.*
+import org.json.JSONArray
+import org.json.JSONObject
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.Assert.*
 
 /** Optional integration with the real Windows regression host. No production account or media is needed. */
 class LinkInteropTest {
+    @Test fun categoryAndDirectionGrantsCannotBeBroadenedOrDowngraded() {
+        assertEquals(SyncOptions(ALL), SyncOptions.decode("15"))
+        assertEquals(SyncOptions(), SyncOptions.decode(""))
+        val both = SyncOptions(HISTORY or FAVORITES)
+        val old = JSONObject().put("scopes",HISTORY)
+        assertEquals(SyncGrant(HISTORY,SyncDirection.BOTH,true), both.agree(old,false))
+        for (direction in SyncDirection.choices) {
+            val options = both.copy(direction = direction)
+            assertEquals(options,SyncOptions.decode(options.encode()))
+            val auth = JSONObject()
+            options.authorize(auth,true)
+            assertEquals(direction.bits,auth.getInt("syncDirection"))
+            assertEquals(options.scopes,auth.getInt("scopes"))
+            if (direction != SyncDirection.BOTH) {
+                val legacy = JSONObject()
+                options.authorize(legacy,false)
+                assertEquals(0,legacy.getInt("scopes"))
+                assertFalse(legacy.has("syncDirection"))
+                assertFalse(options.agree(old,false).enabled)
+                assertNull("A downgraded build must see no grant",options.encode().toIntOrNull())
+            }
+            for (other in SyncDirection.choices) {
+                val ready = JSONObject().put("scopes",HISTORY).put("syncDirection",other.bits)
+                val grant = options.agree(ready,true)
+                val permitted = direction.bits and other.bits == other.bits
+                assertEquals(permitted,grant.enabled)
+                assertEquals(permitted && other.bits and 1 != 0,grant.send)
+                assertEquals(permitted && other.bits and 2 != 0,grant.receive)
+                assertEquals(if (permitted) HISTORY else 0,grant.scopes)
+            }
+        }
+        for (bad in listOf("v2:4:15","v2:0:15","v2:2:16","-1","16","v2:1:", "foo"))
+            assertEquals(0,SyncOptions.decode(bad).scopes)
+        for (invalid in listOf(-1,0,4,7,"3",true))
+            assertFalse(both.agree(JSONObject().put("scopes",HISTORY).put("syncDirection",invalid),true).enabled)
+        assertFalse(both.agree(JSONObject().put("scopes",ALL).put("syncDirection",3),true).enabled)
+        assertFalse(both.agree(old,true).enabled)
+    }
+
+    @Test fun directionalRequestsRejectReverseRowsAndUnauthorizedSnapshots() {
+        val send = SyncGrant(HISTORY,SyncDirection.PHONE_TO_COMPUTER,false)
+        val receive = SyncGrant(HISTORY,SyncDirection.COMPUTER_TO_PHONE,false)
+        val frame = JSONObject().put("scopes",HISTORY).put("syncDirection",1).put("rows",JSONArray())
+        send.checkRequest(frame)
+        frame.getJSONArray("rows").put(JSONObject())
+        assertThrows(IllegalArgumentException::class.java) { send.checkRequest(frame) }
+        frame.put("syncDirection",2)
+        assertThrows(IllegalArgumentException::class.java) { receive.checkRequest(frame) }
+        receive.checkRequest(frame.put("skipReplyRows",true))
+        assertThrows(IllegalArgumentException::class.java) { receive.checkRequest(frame.put("skipReplyRows","true")) }
+        assertThrows(IllegalArgumentException::class.java) { receive.checkRequest(frame.put("skipReplyRows",true).put("syncDirection",3)) }
+        frame.remove("syncDirection")
+        assertThrows(IllegalArgumentException::class.java) { receive.checkRequest(frame) }
+        val legacy = SyncGrant(HISTORY,SyncDirection.BOTH,true)
+        legacy.checkRequest(frame)
+        assertThrows(IllegalArgumentException::class.java) { legacy.checkRequest(frame.put("scopes",ALL)) }
+    }
+
     @Test fun singleBluetoothPairingMatchesPairedComputerAndSdpRetryPolicy() {
         assertTrue(BluetoothRoute.SDP_WAIT_MS in 1..4_500L)
         assertTrue(BluetoothRoute.CONNECT_TIMEOUT_MS in 1_000..30_000L)
@@ -80,8 +140,17 @@ class LinkInteropTest {
         val tail = batchRows(large, first.nextCursor)
         assertEquals(first.remaining, tail.rows.size + tail.remaining)
         assertTrue(tail.rows.none { it in first.rows })
-        for (id in listOf("https://example.org/work","file:///private","../private","token=secret","."))
+        for (id in listOf("https://example.org/work","file:///private","../private","token=secret",".",
+            "lgc-phone:previous","lgc-action:previous","lgc-id:previous","SESSDATA=fixture","BDUSS=fixture"))
             assertFalse(SyncRow(HISTORY,id,1,site,"作品").valid(ALL,2))
+        val bookmark = SyncRow(FAVORITES,"work:42",1,site,"作品")
+        assertTrue(bookmark.valid(FAVORITES,2))
+        assertFalse(bookmark.copy(episode="第1集").valid(ALL,2))
+        assertFalse(bookmark.copy(position=12).valid(ALL,2))
+        assertFalse(bookmark.copy(value="private").valid(ALL,2))
+        assertFalse(bookmark.copy(title="Cookie: fixture").valid(ALL,2))
+        assertFalse(rows.first().copy(site=site).valid(ALL,2))
+        assertEquals(bookmark,SyncRow.read(bookmark.copy(line="1",episode="2",position=100,duration=200).json()))
     }
 
     @Test fun blockingBluetoothTimeoutAndCancellationCloseBeforeJoining() = runBlocking {
@@ -204,7 +273,12 @@ class LinkInteropTest {
                     when (req.op) {
                         "home" -> CatalogPage(listOf(Category("cinema","电影")), listOf(movie))
                         "category" -> CatalogPage(films = listOf(movie.copy(id = req.value + "-" + req.filters["year"] + "-" + req.page)))
-                        "search" -> CatalogPage(films = listOf(movie.copy(name = req.value)))
+                        "search" -> when (req.value) {
+                            "验证流程","本机验证" -> throw BiliVerificationNeeded()
+                            "过期流程" -> throw BiliPermissionProblem("fixture-private",expired=true)
+                            "权限流程" -> throw BiliPermissionProblem("fixture-private")
+                            else -> CatalogPage(films = listOf(movie.copy(name = req.value)))
+                        }
                         "detail" -> CatalogPage(films = listOf(movie.copy(id = req.value, lines = listOf("main","backup").map { path ->
                             Line(path, (1..2).map { Episode("第" + it + "集", "https://media.example.org/" + path + "/" + it + ".mp4") })
                         })))
@@ -214,10 +288,40 @@ class LinkInteropTest {
                 val pending = PendingPairing(invitation.code)
                 repeat(2) { index ->
                     if (index == 1) delay(500)
-                    val client = LinkClient(peer, mapOf(site.hash to site), java.net.Socket("127.0.0.1", LinkClient.PORT), query)
+                    val direction = if (index == 0) SyncDirection.PHONE_TO_COMPUTER else SyncDirection.COMPUTER_TO_PHONE
+                    val exchanged = java.util.concurrent.atomic.AtomicBoolean()
+                    val sync = object : SyncEndpoint {
+                        override val options = SyncOptions(HISTORY or FAVORITES,direction)
+                        override val changes = kotlinx.coroutines.flow.MutableStateFlow(0L)
+                        override fun negotiated(agreement: SyncGrant) {
+                            assertEquals(SyncGrant(HISTORY,direction,false,true), agreement)
+                        }
+                        override fun checkCurrent() = Unit
+                        override fun delivered() = Unit
+                        override suspend fun accept(request: JSONObject): JSONObject {
+                            val rows = request.getJSONArray("rows").objects().map(SyncRow::read)
+                            val reply = JSONArray()
+                            if (index == 0) {
+                                assertTrue(rows.isEmpty())
+                                assertFalse(request.getBoolean("skipReplyRows"))
+                                reply.put(SyncRow(HISTORY,"42",System.currentTimeMillis(),site.hash,"星光",
+                                    "main","第1集",41412,100000).json())
+                            } else {
+                                assertTrue(request.getBoolean("skipReplyRows"))
+                                assertTrue(rows.all { it.scope == HISTORY })
+                                assertTrue(rows.any { it.id == "pc-17" && it.position == 24120L })
+                                assertTrue(rows.any { it.id == "42" && it.position == 41412L })
+                            }
+                            exchanged.set(true)
+                            return JSONObject().put("rows",reply).put("applied",0).put("deferred",0)
+                        }
+                    }
+                    val client = LinkClient(peer, mapOf(site.hash to site), java.net.Socket("127.0.0.1", LinkClient.PORT),
+                        verification = { origin, term, video -> origin === site && term == "验证流程" && video.isEmpty() }, query = query)
                     try {
-                        client.use { it.run(pending, "QA") { connected++ } }
+                        client.use { it.run(pending, "QA",sync) { connected++ } }
                     } catch (_: java.io.IOException) { assertEquals(index + 1, connected) }
+                    assertTrue("Both sessions must complete their own one-way data exchange", exchanged.get())
                 }
                 assertEquals(2, connected)
             }

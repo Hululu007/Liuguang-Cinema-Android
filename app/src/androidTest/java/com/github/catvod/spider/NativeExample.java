@@ -16,6 +16,7 @@ public final class NativeExample extends Spider {
         }
     }
     @Override public String homeContent(boolean filters) {
+        if (!Init.nativeOwner) throw new IllegalStateException("Wrapper unavailable during bootstrap");
         checkLibrary();
         return "{\"list\":[{\"vod_id\":\"native-test\",\"vod_name\":\"本地库\"}]}";
     }

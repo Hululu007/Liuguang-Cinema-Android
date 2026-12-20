@@ -15,8 +15,6 @@ import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.*
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.InputMode
-import androidx.compose.ui.input.key.*
-import android.view.KeyEvent as NativeKey
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -79,15 +77,10 @@ internal val LocalTvFocus = staticCompositionLocalOf<TvFocus?> { null }
         }
     }
     Row(Modifier.fillMaxWidth().then(insets).heightIn(min=layout.tvBarHeight)
-        .onFocusChanged { focus.inHeader = it.hasFocus }.onPreviewKeyEvent {
-            if ((!home && model.screen!=Screen.Channel) || it.nativeKeyEvent.keyCode!=NativeKey.KEYCODE_MENU || model.picker) false
-            else {
-                if (it.type==KeyEventType.KeyUp && !it.nativeKeyEvent.isCanceled) {
-                    if (!home) focus.channelMenu=true
-                    else if(model.selected!=null) focus.shelfMenu=true else model.go(Screen.Sources)
-                }
-                true
-            }
+        .onFocusChanged { focus.inHeader = it.hasFocus }
+        .tvRelease(model.screen,enabled=(home || model.screen==Screen.Channel) && !model.picker) {
+            if (!home) focus.channelMenu=true
+            else if(model.selected!=null) focus.shelfMenu=true else model.go(Screen.Sources)
         }.focusGroup().testTag("tv-navigation"),
         verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(if(spacious) 14.dp else 6.dp)) {
         Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(9.dp)) {

@@ -91,11 +91,12 @@ object WidgetSnapshot {
             percent, samePlaying, true, status)
     }
 
-    fun hubState(linkEnabled: Boolean, status: String): HubSnapshot {
+    fun hubState(linkEnabled: Boolean, status: String, privateMode: Boolean = false): HubSnapshot {
         val clean = status.trim().ifBlank { "尚未连接电脑" }
         if (!linkEnabled) return HubSnapshot(false, "站点联动已关闭", "已关闭")
         val connected = clean.startsWith("已连接")
-        return HubSnapshot(connected, clean, if (connected) "已连接" else if (clean.contains("等待扫码")) "等待扫码" else "未连接")
+        val summary = if (connected) "已连接" else if (clean.contains("等待扫码")) "等待扫码" else "未连接"
+        return HubSnapshot(connected, if (privateMode) "站点联动 · $summary" else clean, summary)
     }
 }
 
@@ -177,8 +178,8 @@ object CinemaWidgets {
     fun continueSnapshot(context: Context): ContinueSnapshot = continueSnapshotWith(context, captureLivePlayback())
 
     private fun continueSnapshotWith(context: Context, live: LivePlaybackMark): ContinueSnapshot {
-        runCatching { CinemaData.initialize(context.applicationContext ?: context) }
-        val store = runCatching { CinemaData.vault }.getOrNull() ?: return WidgetSnapshot.emptyContinue()
+        if (!cn.liuguang.cinema.platform.LegalAccess.allowed(context)) return WidgetSnapshot.emptyContinue()
+        val store = runCatching { CinemaData.localVault(context) }.getOrNull() ?: return WidgetSnapshot.emptyContinue()
         if (store.flag("private")) return WidgetSnapshot.emptyContinue()
         val history = runCatching { store.array("history") }.getOrNull() ?: return WidgetSnapshot.emptyContinue()
         val progress = runCatching { store.json("progress") }.getOrNull() ?: JSONObject()
@@ -194,10 +195,11 @@ object CinemaWidgets {
     }
 
     fun hubSnapshot(context: Context): HubSnapshot {
-        runCatching { CinemaData.initialize(context.applicationContext ?: context) }
-        val enabled = runCatching { CinemaData.vault.flag("link.enabled") }.getOrDefault(false)
-        val status = runCatching { LinkService.status.value }.getOrDefault("")
-        return WidgetSnapshot.hubState(enabled, status)
+        if (!cn.liuguang.cinema.platform.LegalAccess.allowed(context)) return WidgetSnapshot.hubState(false,"")
+        return runCatching {
+            val store = CinemaData.localVault(context)
+            WidgetSnapshot.hubState(store.flag("link.enabled"), LinkService.status.value, store.flag("private"))
+        }.getOrElse { WidgetSnapshot.hubState(false,"") }
     }
 
     fun continueViews(context: Context, widgetId: Int, snapshot: ContinueSnapshot): RemoteViews {
@@ -212,6 +214,13 @@ object CinemaWidgets {
             views.setTextViewText(R.id.widgetContinueStatus, snapshot.statusText)
             views.setProgressBar(R.id.widgetContinueProgress, 100, snapshot.percent, false)
             views.setTextViewText(R.id.widgetContinuePercent, "${snapshot.percent}%")
+        } else {
+            // RemoteViews.reapply can keep old values in a hidden subtree.
+            views.setTextViewText(R.id.widgetContinueTitle, "")
+            views.setTextViewText(R.id.widgetContinueEpisode, "")
+            views.setTextViewText(R.id.widgetContinueStatus, "")
+            views.setTextViewText(R.id.widgetContinuePercent, "")
+            views.setProgressBar(R.id.widgetContinueProgress, 100, 0, false)
         }
         return views
     }

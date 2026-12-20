@@ -72,6 +72,22 @@ class LinkGuardTest {
         assertEquals(0,RebufferReserve(plan.copy(live=true)).required(0,true,1f))
     }
 
+    @Test fun onlySlowCurrentTransfersMayExtendTheFirstBufferOnce() {
+        val startup = StartupReserve()
+        assertFalse(startup.ready(1000,slow,8_000_000,1f,1_200_000))
+        assertFalse(startup.ready(2000,null,800_000,1f,3_500_000))
+        assertTrue(startup.ready(2500,slow,800_000,1f,3_600_000))
+        assertTrue(startup.ready(3000,slow,8_000_000,1f,1_000_000))
+        for (reading in listOf(null,unknown,fast,slow.copy(stale=true),slow.copy(bps=Double.NaN))) {
+            val normal = StartupReserve()
+            assertTrue(normal.ready(0,reading,8_000_000,1f,1_000_000))
+            assertTrue(normal.ready(1000,slow,8_000_000,1f,1_000_000))
+        }
+        val bounded = StartupReserve()
+        assertFalse(bounded.ready(0,slow,2_000_000,2f,4_000_000))
+        assertTrue(bounded.ready(5000,slow,2_000_000,2f,4_000_000))
+    }
+
     @Test fun transferClockCombinesParallelReadsExcludesIdleAndExpires() {
         val window = TransferWindow()
         window.bytes(100,8000)

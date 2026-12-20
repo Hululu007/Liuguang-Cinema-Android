@@ -111,9 +111,11 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
             if (message == value) model.store.errors.value = ""
         }
     }
-    val keyShortcuts = Modifier.onPreviewKeyEvent {
+    // Restoring on DOWN would send its UP to the newly restored player.
+    val keyShortcuts = Modifier.tvRelease(model.playback,enabled=inline && !player) {
+        model.returnToPlayer()
+    }.onPreviewKeyEvent {
         if (it.type != KeyEventType.KeyDown || player) false else when {
-            inline && it.key==Key.Menu -> { model.returnToPlayer(); true }
             layout.tv && model.screen == Screen.Search && it.key in listOf(Key.Search,Key.Escape) -> false
             (it.isCtrlPressed && it.key in listOf(Key.K, Key.F)) || it.key == Key.Search -> { model.go(Screen.Search); true }
             it.key == Key.F5 && model.screen == Screen.Home -> { model.load(); true }
@@ -421,7 +423,7 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
             key(film.identity) { WallpaperPreview(model,film) }
         }
         if (model.ready && !activity.inPip && !player) model.directoryRequest?.let { DirectoryReview(model,it) }
-        if (model.ready && !activity.inPip && !player) model.biliVerification?.let { BiliVerificationSheet(model, it) }
+        if (model.ready && !activity.inPip) model.biliVerification?.let { BiliVerificationSheet(model, it) }
         if (model.ready && !activity.inPip) model.spiderAction?.let { SpiderActionSheet(model, it) }
         if (model.ready && !activity.inPip) model.biliPrompt?.let { prompt ->
             key(prompt) { BiliAuthorization(model,prompt,activity) }

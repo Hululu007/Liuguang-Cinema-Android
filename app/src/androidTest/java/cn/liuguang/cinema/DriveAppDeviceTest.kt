@@ -14,8 +14,6 @@ import org.junit.Rule
 import org.junit.Test
 
 class DriveAppDeviceTest {
-    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
-
     @Test fun restrictedLaunchTargetsAndCleanIntents() {
         val links = mapOf(LoginSite.ALI to "https://passport.aliyundrive.com/qrcodeCheck.htm?lgToken=test",
             LoginSite.QUARK to "https://su.quark.cn/4_eMHBJ?client_id=386&token=test",
@@ -27,6 +25,12 @@ class DriveAppDeviceTest {
             val challenge = LoginCode.create(site,url,"test")
             for (expected in site.clients()) {
                 assertTrue(expected.publishers.all { it.matches(Regex("[a-f0-9]{64}")) })
+                if (site == LoginSite.BAIDU || site == LoginSite.UC) {
+                    assertTrue(site.destinations(url).isEmpty())
+                    assertEquals(Handoff.UNSUPPORTED,challenge.deliver({ it == expected },
+                        { fail("scanner challenges must stay on the phone"); null }) { fail("unsafe direct launch") })
+                    continue
+                }
                 var sent: Intent? = null
                 val result = challenge.deliver({ it == expected },{ request ->
                     request.putExtra("ignore","discard").setData(Uri.parse("content://test/tmp"))
@@ -53,6 +57,13 @@ class DriveAppDeviceTest {
             }
         }
     }
+
+}
+
+// Compose scenarios need a foreground emulator. Do not launch an activity to
+// check the routing contract on a physical target.
+class DriveAppPageDeviceTest {
+    @get:Rule val ui = createAndroidComposeRule<MainActivity>()
 
     @Test fun allDrivePagesCancelWithoutSavingAnAccount() {
         assumeTrue(BuildConfig.DEBUG && Build.FINGERPRINT.contains("sdk"))

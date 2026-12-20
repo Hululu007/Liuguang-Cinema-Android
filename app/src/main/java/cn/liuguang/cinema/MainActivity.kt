@@ -12,9 +12,11 @@ import androidx.activity.enableEdgeToEdge
 import cn.liuguang.cinema.platform.drawToEdges
 import androidx.activity.SystemBarStyle
 import androidx.activity.viewModels
+import androidx.emoji2.text.EmojiCompatInitializer
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.startup.AppInitializer
 import kotlinx.coroutines.launch
 import androidx.compose.runtime.*
 import androidx.compose.ui.graphics.luminance
@@ -26,12 +28,20 @@ import cn.liuguang.cinema.link.LinkService
 import cn.liuguang.cinema.platform.CinemaShare
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.NotificationChannels
+import cn.liuguang.cinema.platform.LegalAccess
 import cn.liuguang.cinema.player.PlaybackService
 import cn.liuguang.cinema.ui.*
 import cn.liuguang.cinema.widget.CinemaWidgets
 
 class MainActivity : ComponentActivity() {
-    val model by viewModels<CinemaModel>()
+    private var online = false
+    private val activeModel by viewModels<CinemaModel>()
+    val model: CinemaModel get() {
+        check(online) { "请先在本机阅读并同意用户协议" }
+        return activeModel
+    }
+    private var pendingLocal by mutableStateOf<android.net.Uri?>(null)
+    private var freshLaunch = false
     var inPip by mutableStateOf(false)
         private set
     var multiWindow by mutableStateOf(false)
@@ -42,16 +52,49 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        CinemaData.initialize(this)
-        NotificationChannels.ensure(this)
-        runCatching { CinemaWidgets.updateAll(this) }
         // Keep the actual navigation area transparent on API 26–28 too. Both icon
         // tones are owned by the active surface below, independent of system dark mode.
         val clearBar = SystemBarStyle.auto(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
         enableEdgeToEdge(statusBarStyle = clearBar, navigationBarStyle = clearBar)
         multiWindow = isInMultiWindowMode
         window.drawToEdges()
-        if (savedInstanceState == null) handle(intent)
+        freshLaunch = savedInstanceState == null && !fromHistory(intent)
+        if (LegalAccess.allowed(this)) openCinema(freshLaunch)
+        else {
+            // The launcher can keep the last RemoteViews across an upgrade.
+            // Replace it now, before the next scheduled widget refresh.
+            runCatching { CinemaWidgets.updateAll(this) }
+            FocusIslandNotifier.cancelAuthCompleteIsland(this)
+            pendingLocal = localView(intent)
+            setContent {
+                FirstReading(pendingLocal,::finish) { direct -> openCinema(direct && freshLaunch) }
+            }
+        }
+    }
+
+    private fun fromHistory(request: Intent?) =
+        ((request?.flags ?: 0) and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0
+
+    private fun localView(request: Intent?) = offlineDocument(request?.takeIf { it.action == Intent.ACTION_VIEW }?.data)
+
+    private fun openCinema(handleIntent: Boolean) {
+        if (online || isFinishing || isDestroyed || !LegalAccess.allowed(this)) return
+        online = true
+        // A decision made in offline settings must not re-run an abandoned
+        // VIEW, SEND, widget or link action. Keep only a direct, fresh launch.
+        val launch = if (handleIntent) intent else null
+        if (!handleIntent) setIntent(Intent(this,MainActivity::class.java))
+        pendingLocal = null
+        freshLaunch = false
+        // The default initializer may ask a system provider for a downloadable
+        // font. App Startup runs it once, including when accepted after launch.
+        AppInitializer.getInstance(applicationContext).initializeComponent(EmojiCompatInitializer::class.java)
+        CinemaData.initialize(this)
+        NotificationChannels.ensure(this)
+        runCatching { CinemaWidgets.updateAll(this) }
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) resumeLink()
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) resumeCinema()
+        if (launch != null) handle(launch)
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.RESUMED) {
                 launch { model.refreshWhenIdle() }
@@ -101,6 +144,9 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
+        if (online) resumeLink()
+    }
+    private fun resumeLink() {
         runCatching { LinkService.resume(this) }.onFailure { model.alert("请在联动页重新开启设备连接") }
     }
     // Read only from the UI thread by idle composition jobs. Never consume input.
@@ -126,18 +172,26 @@ class MainActivity : ComponentActivity() {
     override fun onResume() {
         touching = false
         super.onResume()
+        if (online) resumeCinema()
+    }
+    private fun resumeCinema() {
         cn.liuguang.cinema.catalog.DirectoryForeground.resume(this)
         FocusIslandNotifier.cancelAuthCompleteIsland(this)
         runCatching { CinemaWidgets.updateAll(this) }
     }
     override fun onPause() {
-        cn.liuguang.cinema.catalog.DirectoryForeground.pause(this)
+        if (online) cn.liuguang.cinema.catalog.DirectoryForeground.pause(this)
         super.onPause()
     }
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        handle(intent)
+        if (online) {
+            if (!fromHistory(intent)) handle(intent)
+        } else {
+            freshLaunch = !fromHistory(intent)
+            pendingLocal = localView(intent)
+        }
     }
     private fun handle(request: Intent?) {
         when (request?.action) {
@@ -185,11 +239,11 @@ class MainActivity : ComponentActivity() {
     }
 
     fun unbindVideo(view: View?) { if (videoView === view) bindVideo(null) }
-    private fun allowAutoPip() = model.screen == Screen.Player && model.store.string("backgroundMode","pip") == "pip" &&
-        model.outgoingShare == null && model.biliPrompt == null && !returningFromFiles && !multiWindow && PlaybackService.instance.value?.player?.isPlaying == true && model.playback?.audio == false
+    private fun allowAutoPip() = online && model.screen == Screen.Player && model.store.string("backgroundMode","pip") == "pip" &&
+        model.outgoingShare == null && model.biliPrompt == null && model.biliVerification == null && !returningFromFiles && !multiWindow && PlaybackService.instance.value?.player?.isPlaying == true && model.playback?.audio == false
 
     private fun pipParameters(force: Boolean): PictureInPictureParams? {
-        if (!pipSupported || inPip || isFinishing) return null
+        if (!online || !pipSupported || inPip || isFinishing) return null
         val area = android.graphics.Rect().takeIf { videoView?.getGlobalVisibleRect(it) == true && !it.isEmpty }
         val auto = allowAutoPip() && area != null
         val size = PlaybackService.instance.value?.player?.videoSize
@@ -213,7 +267,7 @@ class MainActivity : ComponentActivity() {
             runCatching { pipParameters(false)?.let { setPictureInPictureParams(it) } }
     }
     fun pip(userInitiated: Boolean = true) {
-        if (inPip || isFinishing) return
+        if (!online || inPip || isFinishing) return
         val entered=runCatching {
             val params = pipParameters(true) ?: return@runCatching false
             enterPictureInPictureMode(params)
@@ -238,14 +292,14 @@ class MainActivity : ComponentActivity() {
         if (!inPip) { lastPipRatio = 0; refreshPip() }
     }
     override fun onStop() {
-        PlaybackService.instance.value?.let {
+        if (online) PlaybackService.instance.value?.let {
             it.persist()
             if (!isChangingConfigurations && !inPip && it.current?.audio != true && model.store.string("backgroundMode") != "audio") it.player.pause()
         }
         super.onStop()
     }
     override fun onDestroy() {
-        if (isFinishing && model.playback?.audio != true && model.store.string("backgroundMode") != "audio")
+        if (online && isFinishing && model.playback?.audio != true && model.store.string("backgroundMode") != "audio")
             PlaybackService.instance.value?.end()
         super.onDestroy()
     }

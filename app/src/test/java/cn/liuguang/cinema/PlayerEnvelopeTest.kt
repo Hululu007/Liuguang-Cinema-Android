@@ -91,6 +91,67 @@ class PlayerEnvelopeTest {
         assertTrue(parser.choices.isEmpty())
     }
 
+    @Test fun pairedEmptyUrlAndQualityRowsRemainInTheSameSuccessfulEnvelope() {
+        val rows = JSONArray().put(JSONArray().put("蓝光").put("/hi.mp4"))
+            .put(JSONObject().put("title","流畅").put("url","/lo.m3u8")
+                .put("headers",JSONObject().put("X-Row","lo")))
+            .put(JSONArray().put("内网").put("http://127.0.0.1/video.mp4"))
+            .put(JSONArray().put("含糊").put("/no.mp4").put("extra"))
+        for (empty in listOf(JSONObject(),JSONArray(),"[]","{}")) {
+            val doc = JSONObject().put("url",empty).put("urls",rows.toString())
+            val result = read(doc)
+            assertEquals(listOf("蓝光","流畅"),result.choices.map { it.name })
+            assertFalse(result.emptyAddress)
+            assertNull(result.choiceHeaders[result.parseUrl]?.get("X-Row"))
+            assertEquals("lo",result.choiceHeaders[result.choices.last().url]?.get("X-Row"))
+            for ((key,value) in listOf("code" to 403,"permission" to false,"msg" to "需要验证","success" to false))
+                assertTrue(read(JSONObject(doc.toString()).put(key,value)).choices.isEmpty())
+            assertTrue(read(JSONObject().put("code",403).put("result",doc)).choices.isEmpty())
+            assertTrue(read(JSONObject().put("urls",rows).put("data",JSONObject().put("url",empty))).choices.isEmpty())
+        }
+        for (unusable in listOf("http://127.0.0.1/a.mp4","/login","file:///tmp/movie.mp4","/oauth/login"))
+            assertTrue(read(JSONObject().put("url",unusable).put("urls",rows)).choices.isEmpty())
+    }
+
+    @Test fun playerWrappersKeepSelectionAliasesAndParserIntent() {
+        for (key in listOf("v","url","play_url","playUrl")) {
+            val values = JSONObject().put("position",1).put("values",JSONArray()
+                .put(JSONObject().put("n","流畅").put(key,"/lo.mp4"))
+                .put(JSONObject().put("n","高清").put(key,"/hi.mp4")))
+            val doc = JSONObject().put("url",values)
+            assertEquals("高清",read(doc).choices.first().name)
+            val marked = JSONObject().put("url",values.put("jx",1))
+            assertTrue(read(marked).jx)
+            assertThrows(UserProblem::class.java) { EpisodeAddress.result(site,play,origin,marked.toString()) }
+        }
+        val prefix = read(JSONObject().put("url","").put("playUrl","https://parse.example/?url="))
+        assertTrue(prefix.choices.isEmpty())
+        assertFalse(prefix.emptyAddress)
+    }
+
+    @Test fun metadataMenusAndDeniedRowsCannotBecomeQualities() {
+        val dictionary = JSONObject().put("message","/hint.mp4").put("poster","/thumb.mp4")
+            .put("subtitle","/track.mp4").put("header",JSONObject().put("url","/header.mp4"))
+            .put("高清","/movie.mp4")
+        assertEquals("高清",read(JSONObject().put("url",dictionary)).choices.single().name)
+        val blocked = JSONArray().put(JSONObject().put("type","menu").put("url","/a.mp4"))
+            .put(JSONObject().put("action","open").put("url","/b.mp4"))
+            .put(JSONObject().put("code",403).put("url","/c.mp4"))
+        assertTrue(read(JSONObject().put("urls",blocked)).choices.isEmpty())
+    }
+
+    @Test fun onlyHtmlParserResponsesMaySupplyEmbeddedMedia() {
+        fun fallback(input: String) = parserPageMedia(input,origin,emptyList(),true)
+        val link = "https://media.example/movie.m3u8"
+        for (name in listOf("msg","header","subtitle","image","error","description"))
+            assertNull(fallback(JSONObject().put(name,link).toString()))
+        assertNull(fallback(JSONArray().put(JSONObject().put("image",link)).toString()))
+        assertNull(fallback("<input type='password'><video src='$link'>"))
+        assertNull(fallback("<video src='http://127.0.0.1/private.m3u8'>"))
+        assertNull(fallback("<video src='$link?lg_site=test'>"))
+        assertEquals(link,fallback(" \n<video src='$link'></video>"))
+    }
+
     @Test fun unwrappingCannotElevateLocalUrlsOrMisreadArbitraryTextAsVideo() {
         val links = listOf("http://127.0.0.1:9978/other","http://192.168.1.1/a.mp4","file:///test",
             "/oauth/login","/wrong.html","/poster.png","javascript:bad")

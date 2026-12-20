@@ -44,6 +44,27 @@ class TelevisionDeviceTest {
         } finally { image.recycle() }
     }
     private fun key(code:Int) { runner.sendKeyDownUpSync(code); ui.waitForIdle() }
+    private fun imeVisible() = ui.runOnUiThread {
+        androidx.core.view.ViewCompat.getRootWindowInsets(ui.activity.window.decorView)
+            ?.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()) == true
+    }
+    private fun awaitImeOrHardware(): Boolean {
+        // Input focus precedes the system IME. A hardware keyboard may
+        // deliberately leave the system IME off for the whole edit.
+        val start = android.os.SystemClock.elapsedRealtime()
+        ui.waitUntil(3600) { imeVisible() || android.os.SystemClock.elapsedRealtime()-start >= 1800 }
+        return imeVisible()
+    }
+    // InputDispatcher may ignore unmatched releases. Reach the app entry
+    // directly to exercise the event left over after changing a window.
+    private fun orphanRelease(code:Int) {
+        ui.runOnIdle {
+            val stamp = android.os.SystemClock.uptimeMillis()
+            ui.activity.dispatchKeyEvent(android.view.KeyEvent(stamp-250,stamp,ACTION_UP,code,0,
+                0,-1,0,0,android.view.InputDevice.SOURCE_DPAD))
+        }
+        ui.waitForIdle()
+    }
     private fun holdOk() {
         val start = android.os.SystemClock.uptimeMillis()
         fun press(action: Int, count: Int) = runner.sendKeySync(android.view.KeyEvent(start,android.os.SystemClock.uptimeMillis(),action,
@@ -117,17 +138,36 @@ class TelevisionDeviceTest {
         setup()
         enterSearch()
         try {
+            fun dismissEditor(phase: String,settle: Boolean) {
+                val ime = if (settle) awaitImeOrHardware() else imeVisible()
+                key(KEYCODE_BACK)
+                try {
+                    ui.waitUntil(5000) {
+                        !imeVisible() && ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty() &&
+                            ui.onAllNodes(hasTestTag("tv-search-input") and isFocused()).fetchSemanticsNodes().size == 1
+                    }
+                    assertEquals(Screen.Search,model.screen)
+                    ui.onNodeWithTag("tv-nine").assertIsDisplayed()
+                    focus("片名、演员或导演")
+                    assertEquals("灯塔",model.query)
+                } catch (e: Throwable) {
+                    val fields = ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().size
+                    report("Search Back phase=$phase ime=$ime/${imeVisible()} editors=$fields screen=${model.screen}")
+                    throw e
+                }
+            }
             focus("片名、演员或导演")
             ui.onNode(hasSetTextAction()).assertDoesNotExist()
+            val before=counts().getInt("search")
             key(KEYCODE_DPAD_CENTER)
             ui.onNode(hasSetTextAction()).assertIsFocused().performTextInput("灯塔")
             wait { model.query=="灯塔" }
+            dismissEditor("immediate",settle=false)
+            key(KEYCODE_DPAD_CENTER)
+            ui.onNode(hasSetTextAction()).assertIsFocused().assertTextContains("灯塔")
             photo("typing")
-            key(KEYCODE_BACK)
-            ui.waitUntil(5000) { ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty() }
-            focus("片名、演员或导演")
-            assertEquals("灯塔",model.query)
-            val before=counts().getInt("search")
+            dismissEditor("settled",settle=true)
+            assertEquals(before,counts().getInt("search"))
             key(KEYCODE_DPAD_CENTER)
             ui.onNode(hasSetTextAction()).assertIsFocused().performImeAction()
             wait { !model.search.loading && model.search.results.size==2 }
@@ -157,6 +197,13 @@ class TelevisionDeviceTest {
             key(KEYCODE_DPAD_CENTER)
             wait { !model.search.loading && model.search.results.size==2 }
             focus("海的尽头是灯塔")
+            key(KEYCODE_DPAD_LEFT)
+            focus("全部站点")
+            key(KEYCODE_DPAD_LEFT)
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
+            key(KEYCODE_DPAD_CENTER)
+            ui.onNode(hasSetTextAction()).assertIsFocused()
+            dismissEditor("unchanged-result",settle=true)
             assertEquals(calls,counts().getInt("search"))
             key(KEYCODE_BACK)
             wait { model.screen==Screen.Home }
@@ -355,6 +402,9 @@ class TelevisionDeviceTest {
         enterSearch()
         val before=counts().getInt("search")
         try {
+            orphanRelease(KEYCODE_MENU)
+            ui.onNodeWithText("搜索范围").assertDoesNotExist()
+            ui.onNodeWithTag("tv-search-input").assertIsFocused()
             key(KEYCODE_MENU)
             ui.onNodeWithText("搜索范围").assertIsDisplayed()
             ui.waitUntil(5000) { ui.onAllNodes(hasContentDescription("关闭") and isFocused()).fetchSemanticsNodes().isNotEmpty() }
@@ -407,6 +457,33 @@ class TelevisionDeviceTest {
         } catch (e: Throwable) { photo("mixed-error"); throw e }
     }
 
+    @Test fun folderSearchIgnoresPlayAndOpensOnlyOnOk() {
+        setup()
+        val site = model.catalog.sites().single { it.key=="local-1" }
+        val before = counts().getInt("detail")
+        ui.runOnIdle { model.go(Screen.Search); model.searchFor("目录测试",site.hash) }
+        wait { model.screen==Screen.Search && !model.search.loading && model.search.results.singleOrNull()?.isCatalogFolder==true }
+        ui.waitUntil(6000) { ui.onAllNodesWithTag("tv-search-result").fetchSemanticsNodes().isNotEmpty() }
+        val tile = ui.onNodeWithTag("tv-search-result").assertIsDisplayed().assertHasClickAction()
+        assertEquals("打开目录",tile.fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].label)
+        ui.onNodeWithText("打开目录 · " + site.name).assertIsDisplayed()
+        tile.performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        tile.assertIsFocused()
+        key(KEYCODE_MEDIA_PLAY)
+        assertEquals(Screen.Search,model.screen)
+        tile.assertIsFocused()
+        assertNull(model.spiderAction)
+        key(KEYCODE_DPAD_CENTER)
+        wait { model.screen==Screen.Folder }
+        ui.waitUntil(8000) { ui.onAllNodesWithText("子目录").fetchSemanticsNodes().isNotEmpty() }
+        ui.onNodeWithText("子目录").assertIsDisplayed()
+        key(KEYCODE_BACK)
+        wait { model.screen==Screen.Search }
+        ui.onNodeWithTag("tv-search-result").assertIsFocused()
+        assertEquals(before,counts().getInt("detail"))
+        report("Search folder ignored media play. OK opened the directory and Back restored its result")
+    }
+
     @Test fun searchUsingRemote() {
         setup()
         ui.runOnIdle {
@@ -426,6 +503,11 @@ class TelevisionDeviceTest {
             photo("results")
             val calls=counts().getInt("search")
             assertEquals(2,calls-before)
+            orphanRelease(KEYCODE_MENU)
+            orphanRelease(KEYCODE_MEDIA_PLAY)
+            ui.onNodeWithTag("search-choices").assertDoesNotExist()
+            assertEquals(Screen.Search,model.screen)
+            focus("海的尽头是灯塔")
             key(KEYCODE_MENU)
             ui.onNodeWithTag("search-choices").assertIsDisplayed()
             key(KEYCODE_BACK)
@@ -486,11 +568,15 @@ class TelevisionDeviceTest {
         ui.onNodeWithTag("nav-Channel").assertIsSelected().assertIsFocused()
         ui.onNodeWithTag("channel-page").assertIsDisplayed()
         assertEquals(1,model.stack.size)
+        orphanRelease(KEYCODE_MENU)
+        ui.onNodeWithText("添加放映室").assertDoesNotExist()
         key(KEYCODE_MENU)
         checkChannelMenu()
         ui.onNodeWithTag("nav-Channel").assertIsFocused()
         key(KEYCODE_DPAD_DOWN)
         focus("管理频道")
+        orphanRelease(KEYCODE_MENU)
+        ui.onNodeWithText("添加放映室").assertDoesNotExist()
         key(KEYCODE_MENU)
         checkChannelMenu()
         focus("管理频道")
@@ -590,9 +676,27 @@ class TelevisionDeviceTest {
         wait { model.screen==Screen.Mine }
         focus("外观")
         photo("room")
+        key(KEYCODE_DPAD_UP)
+        focus("查找设置")
+        key(KEYCODE_DPAD_CENTER)
+        ui.onNode(hasSetTextAction()).assertIsFocused()
+        val ime = awaitImeOrHardware()
+        key(KEYCODE_BACK)
+        if (ime) {
+            ui.waitUntil(3500) { !imeVisible() }
+            ui.waitForIdle()
+            if (ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isNotEmpty()) {
+                assertEquals(Screen.Mine,model.screen)
+                key(KEYCODE_BACK)
+            }
+        }
+        ui.waitUntil(4000) { ui.onAllNodes(hasSetTextAction()).fetchSemanticsNodes().isEmpty() }
+        ui.onNode(hasSetTextAction()).assertDoesNotExist()
+        focus("查找设置")
+        assertEquals(Screen.Mine,model.screen)
         key(KEYCODE_BACK)
         focus("我的")
-        report("Settings -> Back to appearance -> Back to tab")
+        report("Settings -> appearance -> search settings, IME=$ime -> Back to search button -> Back to tab")
     }
 
     @Test fun remoteHelpAndLicenses() {
@@ -653,6 +757,15 @@ class TelevisionDeviceTest {
         photo("legal")
         key(KEYCODE_BACK)
         focus("第三方许可原文")
+        val about = ui.onNodeWithTag("tv-about-list")
+        fun aboutPosition() = about.fetchSemanticsNode().config[
+            androidx.compose.ui.semantics.SemanticsProperties.VerticalScrollAxisRange].value()
+        if (aboutPosition() > 0f) {
+            key(KEYCODE_BACK)
+            focus("检查更新")
+            assertEquals(Screen.About,model.screen)
+            assertEquals(0f,aboutPosition(),.001f)
+        }
         key(KEYCODE_BACK)
         wait { model.screen==Screen.Mine }
         focus("关于流光影院")
@@ -662,6 +775,7 @@ class TelevisionDeviceTest {
     @Test fun rightEdgeAndBack() {
         setup()
         val firstPage = model.page.current.films
+        val before = counts()
         val screen = ui.activity.resources.displayMetrics.widthPixels
         fun withinScreen(label: String) {
             val node = ui.onNode(isFocused()).fetchSemanticsNode()
@@ -670,11 +784,32 @@ class TelevisionDeviceTest {
             assertTrue("$label bounds=$bounds actual=$width screen=$screen",
                 bounds.width>=width*.97f && bounds.left>=screen*.025f && bounds.right<=screen*.975f)
         }
+        // An accessibility focus request or restored layout can place the
+        // highlight on the last few items without a single right-arrow press.
+        ui.onNodeWithTag("tv-shelf-row").performScrollToIndex(9)
+        ui.onNode(hasText(firstPage[9].name) and hasAnyAncestor(hasTestTag("tv-shelf-row")))
+            .performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.RequestFocus)
+        ui.mainClock.advanceTimeBy(500)
+        ui.waitForIdle()
+        focus(firstPage[9].name)
+        assertEquals(before.getInt("browse"),counts().getInt("browse"))
+        assertEquals(1,model.page.current.page)
+        key(KEYCODE_BACK)
+        focus("点播")
+        key(KEYCODE_DPAD_DOWN)
+        key(KEYCODE_DPAD_DOWN)
+        focus(firstPage.first().name)
         repeat(9) { i ->
             key(KEYCODE_DPAD_RIGHT)
             focus(firstPage[i+1].name)
             withinScreen("card ${i+2}")
         }
+        wait { !model.page.loading && model.page.current.page == 2 }
+        assertTrue(model.page.current.films.size > firstPage.size)
+        assertEquals(firstPage,model.page.current.films.take(firstPage.size))
+        val appended = counts()
+        assertEquals(before.getInt("browse")+1,appended.getInt("browse"))
+        for (name in listOf("search","detail","play")) assertEquals(before.getInt(name),appended.getInt(name))
         photo("shelf")
         key(KEYCODE_DPAD_CENTER)
         wait { model.detail?.loading==false && model.screen==Screen.Detail }
@@ -690,17 +825,31 @@ class TelevisionDeviceTest {
         wait { model.screen==Screen.Home }
         focus(firstPage[9].name)
         withinScreen("Restored")
+        key(KEYCODE_BACK)
+        focus("点播")
+        assertEquals(Screen.Home,model.screen)
+        key(KEYCODE_DPAD_DOWN)
+        focus("立即播放")
+        key(KEYCODE_DPAD_DOWN)
+        focus(firstPage.first().name)
+        assertEquals(appended.getInt("browse"),counts().getInt("browse"))
         report("Width=$screen. Scrolled to card 10, episode 13 of 1000, returned uncut")
     }
     @Test fun repositoryControl() {
         setup()
         key(KEYCODE_BACK)
         focus("点播")
+        orphanRelease(KEYCODE_MENU)
+        ui.onNodeWithText("浏览片架").assertDoesNotExist()
+        focus("点播")
         key(KEYCODE_MENU)
         ui.onNodeWithText("浏览片架").assertIsDisplayed()
         key(KEYCODE_BACK)
         focus("点播")
         repeat(5) { key(KEYCODE_DPAD_RIGHT) }
+        focus("切换仓库或站点")
+        orphanRelease(KEYCODE_DPAD_DOWN)
+        ui.onNodeWithTag("large-source").assertDoesNotExist()
         focus("切换仓库或站点")
         photo("source")
         val before = counts()
@@ -723,6 +872,12 @@ class TelevisionDeviceTest {
         key(KEYCODE_DPAD_DOWN)
         pickerFocus("银幕精选")
         photo("repositories")
+        repeat(4) { key(KEYCODE_DPAD_DOWN) }
+        pickerFocus("无图站点")
+        key(KEYCODE_DPAD_LEFT)
+        pickerFocus(model.catalog.entries.value.first().name)
+        key(KEYCODE_DPAD_RIGHT)
+        pickerFocus("无图站点")
         assertSame(original,model.selected)
         assertEquals(pages,counts().getInt("browse"))
         key(KEYCODE_BACK)
@@ -751,9 +906,15 @@ class TelevisionDeviceTest {
             key(KEYCODE_DPAD_DOWN)
             wait { model.page.category=="1" && !model.page.loading }
             focus(model.page.current.films.first().name)
+            val loaded = counts().getInt("browse")
             key(KEYCODE_DPAD_UP)
             wait { model.page.category=="" && !model.page.loading }
-            assertSame(initial,model.page.current)
+            val restored = model.page.current
+            val after = counts().getInt("browse")
+            // Never stringify a complete catalog, its filters or its media addresses on failure.
+            assertTrue("Home instance changed, page=${initial.page}/${restored.page} " +
+                "cards=${initial.films.size}/${restored.films.size} extraReads=${after-loaded}",initial === restored)
+            assertEquals("Returning to a loaded shelf must not fetch again",loaded,after)
             focus(initial.films[1].name)
             key(KEYCODE_DPAD_CENTER)
             wait { model.screen==Screen.Detail && model.detail?.loading==false }

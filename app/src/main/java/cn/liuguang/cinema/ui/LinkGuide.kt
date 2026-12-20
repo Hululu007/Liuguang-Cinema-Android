@@ -5,6 +5,7 @@ import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.LocalActivity
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.*
@@ -31,6 +32,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.*
 import androidx.lifecycle.compose.LifecycleResumeEffect
 import cn.liuguang.cinema.*
+import cn.liuguang.cinema.catalog.DirectoryForeground
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.link.*
 import com.journeyapps.barcodescanner.ScanContract
@@ -148,6 +150,26 @@ private val LinkPath.prompt get() = when (this) {
     }
 }
 
+@Composable internal fun LocalEntryPrompt(model: CinemaModel, entries: LinkedLocalEntry) {
+    val local by entries.pending.collectAsState()
+    val activity = LocalActivity.current
+    local?.let { item ->
+        Hint("电脑请求查看「"+item.site+"」的「"+item.title+"」。查看后仍需你在手机确认，原生窗口和输入内容只留在手机。","查看本站操作") {
+            val active = DirectoryForeground.available() && activity?.isInPictureInPictureMode == false &&
+                model.ready && model.spiderAction == null && model.managingSite == null && model.biliVerification == null
+            val opened = entries.take(item,active) { request ->
+                if (model.catalog.find(request.site.hash) !== request.site) false
+                else {
+                    model.openSpiderAction(request.site,request.title,request.payload)
+                    true
+                }
+            }
+            if (!opened) model.alert(if (active) "请求已过期，请在电脑重新打开本站" else "请回到手机前台并先关闭其他操作")
+        }
+        TextButton({ entries.decline(item) }) { Text("拒绝本次接力") }
+    }
+}
+
 @Composable private fun PairingTools(
     path: PathChoice, peer: Peer?, enabled: Boolean, connected: Boolean, status: String, model: CinemaModel,
     select: (PathChoice) -> Unit, confirm: (Invitation) -> Unit
@@ -249,6 +271,21 @@ private val LinkPath.prompt get() = when (this) {
             },Modifier.padding(top=4.dp),style=typography.bodyMedium,
                 color = if (connected) LocalPositive.current else palette.onSurfaceVariant)
             if (peer != null && connected) {
+                LocalEntryPrompt(model,LinkService.localEntry)
+                val review = LinkService.review
+                val pendingReview by review.pending.collectAsState()
+                pendingReview?.let { item ->
+                    Hint("电脑请求的内容需要在此手机完成 B 站验证。验证后请在电脑重试，账号和验证凭据留在手机上。","前往验证") {
+                        if (!review.current(item)) {
+                            review.remove(item)
+                            model.alert("请求已过期，请在电脑重新发起")
+                        } else model.startBiliVerification(item.query,item.video,
+                            valid={ review.current(item) },changes=review.pending) {
+                            review.remove(item)
+                            model.alert("验证已通过，请在电脑重试原操作")
+                        }
+                    }
+                }
                 val sharedCount = remember(model.catalog.generation.collectAsState().value) { model.catalog.sharedSites().size }
                 Row(
                     Modifier.fillMaxWidth().padding(top = 10.dp),
@@ -389,9 +426,12 @@ private val LinkPath.prompt get() = when (this) {
     val generation by model.catalog.generation.collectAsState()
     val status by LinkService.status.collectAsState()
     val syncStatus by LinkService.syncStatus.collectAsState()
-    val mask = remember(revision) { store.string("link.scopes").toIntOrNull() ?: 0 }
+    val activeScopes by LinkService.activeSyncScopes.collectAsState()
+    val syncOptions = remember(revision) { DeviceSync.selected(store) }
+    val mask = syncOptions.scopes
     val enabled = remember(revision) { store.flag("link.enabled") }
     val peer = remember(revision) { Peer.read(store.json("link.peer")) }
+    var proposed by remember(peer?.pin, syncOptions) { mutableStateOf<SyncDirection?>(null) }
     val repositories by model.catalog.entries.collectAsState()
     val sites = remember(generation, repositories, revision) { model.catalog.sites().filter(model.catalog::authorized) }
     var pending by remember { mutableStateOf<Invitation?>(null) }
@@ -415,19 +455,27 @@ private val LinkPath.prompt get() = when (this) {
     }
     fun LazyListScope.syncControls() {
         item {
-            Section("双向同步", action = if (connected && mask != 0) "立即同步" else "") { store.syncChanges.value++ }
-            Text(if (peer == null) "只同步双方开启的项目。账号、密码和本地文件留在本机。" else syncStatus,
+            Section("数据同步", action = if (connected && activeScopes != 0) "立即同步" else "") { LinkService.requestSync() }
+            Text(if (peer == null) "账号、密码和本地文件留在本机。" else syncStatus,
                 Modifier.padding(bottom = 10.dp), style = typography.bodySmall,color = palette.onSurfaceVariant)
             Panel {
+                Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    val directions = SyncDirection.choices
+                    ChoiceRow("本机允许的同步方向", directions.map { it.title }, directions.indexOf(syncOptions.direction)) { index ->
+                        val target = directions[index]
+                        if (mask == 0) DeviceSync.update(store) { it.copy(direction = target) } else proposed = target
+                    }
+                    Text(syncOptions.direction.hint + "只按两端共同允许的方向和类别同步。偏好逐项保留较新的值。站点读取和解析不受影响。",
+                        style = typography.bodySmall, color = palette.onSurfaceVariant)
+                }
                 listOf(
                     Triple(REPOS, "仓库", "分批补齐公共叶子订阅；集合入口需分别导入，保留本机授权"),
-                    Triple(HISTORY, "播放记录", if (store.flag("private")) "无痕模式下暂停同步" else "按最近观看时间合并分集与进度"),
+                    Triple(HISTORY, "播放记录", if (store.flag("private")) "无痕模式下暂停同步" else "播放或打开记录时自动同步分集和进度，不改变正在播放的位置"),
                     Triple(FAVORITES, "收藏", "合并点播收藏，删除只影响本机"),
                     Triple(PREFERENCES, "通用偏好", "外观、搜索、播放、字幕、弹幕与屏蔽规则、片头片尾和选集顺序。账号、权限与本机路径不会传输")
                 ).forEach { (bit, label, hint) ->
                     Toggle(label, hint, mask and bit != 0) { checked ->
-                        val latest = store.string("link.scopes").toIntOrNull() ?: 0
-                        store.put("link.scopes", if (checked) latest or bit else latest and bit.inv())
+                        DeviceSync.update(store) { it.copy(scopes = if (checked) it.scopes or bit else it.scopes and bit.inv()) }
                     }
                 }
             }
@@ -465,13 +513,22 @@ private val LinkPath.prompt get() = when (this) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val wide = maxWidth >= 750.dp
             Row(Modifier.fillMaxSize().padding(horizontal = layout.edge), horizontalArrangement = Arrangement.spacedBy(layout.gap)) {
-                if (wide) Column(Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(bottom = navPad + 20.dp)) { controls() }
-                LazyColumn(Modifier.weight(1f),contentPadding = PaddingValues(bottom = navPad + 24.dp),
+                if (wide) FeedColumn(Modifier.weight(1f),inside=Modifier.padding(bottom = navPad + 20.dp),
+                    enabled=model.screen == Screen.Link) { controls() }
+                FeedList(Modifier.weight(1f),enabled=model.screen == Screen.Link,bottom=navPad + 12.dp,
+                    contentPadding = PaddingValues(bottom = navPad + 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     if (!wide) item { controls() }
                     syncControls()
                 }
             }
+        }
+    }
+    proposed?.let { target ->
+        Confirm("改为「${target.title}」？", "当前为「${syncOptions.direction.title}」。应用后，${target.hint}连接会自动重新协商。",
+            "应用方向", { proposed = null }) {
+            proposed = null
+            DeviceSync.update(store) { it.copy(direction = target) }
         }
     }
     pending?.let { request ->
@@ -481,7 +538,11 @@ private val LinkPath.prompt get() = when (this) {
             LinkPath.USB -> "数据线 · USB 直连"
             else -> "局域网 · " + target.host
         }
-        Confirm("绑定 ${target.name}？", "$via\n\n请核对电脑上的证书指纹\n${target.pin.chunked(8).joinToString(" ")}\n\n确认后开启联动。这台电脑可查询已允许的站点，并同步双方开启的项目。",
+        val sharing = if (mask == 0) "未开启数据同步。" else buildString {
+            append("本机允许「${syncOptions.direction.title}」，仅同步双方共同开启的项目。")
+            if (mask and HISTORY != 0) append("将自动同步播放记录和进度。无痕期间暂停，可在数据同步中关闭。")
+        }
+        Confirm("绑定 ${target.name}？", "$via\n\n请核对电脑上的证书指纹\n${target.pin.chunked(8).joinToString(" ")}\n\n确认后这台电脑可查询已允许的站点。$sharing",
             "确认绑定", { pending = null }) {
             pending = null
             if (request.peer.path==LinkPath.LAN && !LocalNetwork.allowed(context)) {

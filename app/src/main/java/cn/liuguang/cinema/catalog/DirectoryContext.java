@@ -7,7 +7,9 @@ import android.content.Context;
 import android.content.SharedPreferences;
 import android.os.Handler;
 import android.os.Looper;
+import cn.liuguang.cinema.data.SiteAccounts;
 import java.io.File;
+import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -26,15 +28,38 @@ import java.util.WeakHashMap;
 final class DirectoryContext extends Application {
     private final Map<String, Preferences> stores = new HashMap<>();
     private final boolean isolated;
+    private final ThreadLocal<DirectoryOptions.Edits> edits = new ThreadLocal<>();
+    void editSettings(DirectoryOptions.Edits changes) {
+        if (changes == null || isolated) edits.remove();
+        else edits.set(changes);
+    }
+    private DirectoryOptions.Edits currentEdits() {
+        DirectoryOptions.Edits changes = edits.get();
+        return changes != null ? changes : DirectoryWindow.currentEdits(this);
+    }
+    synchronized void restoreSettings(String raw) {
+        if (isolated || raw == null || raw.isEmpty()) return;
+        Map<String, Map<String,Object>> restored = DirectoryOptions.restore(raw);
+        stores.clear();
+        restored.forEach((namespace,values) -> {
+            Preferences prefs = new Preferences(namespace);
+            prefs.data.putAll(values);
+            stores.put(namespace,prefs);
+        });
+    }
     private final ThreadLocal<IReadPublic> cookieBridge = new ThreadLocal<>();
     void setCookieBridge(IReadPublic network) {
         if (network == null || isolated) cookieBridge.remove();
         else cookieBridge.set(network);
     }
-    private String mapped(String key, boolean write, String value) {
+    boolean hasCookieBridge() { return cookieBridge.get() != null; }
+    private IReadPublic currentCookieBridge() {
         IReadPublic bridge = cookieBridge.get();
-        if (bridge == null || key == null || key.length() > 32 ||
-                !key.toLowerCase(java.util.Locale.ROOT).contains("cookie")) return null;
+        return bridge != null ? bridge : DirectoryWindow.currentCookieBridge(this);
+    }
+    private String mapped(String key, boolean write, String value) {
+        IReadPublic bridge = currentCookieBridge();
+        if (bridge == null || key == null || key.length() > 48) return null;
         // Never send oversized writes across Binder. Preserve unrelated
         // private keys even when their names happen to contain "cookie".
         if (value != null && value.length() > 4096) return mapped(key, false, null) == null ? null : "";
@@ -74,10 +99,12 @@ final class DirectoryContext extends Application {
     }
     private void dispatch(Activity activity, java.util.function.Consumer<ActivityLifecycleCallbacks> call) {
         if (activity != currentWindow) return;
-        for (ActivityLifecycleCallbacks observer : observers) {
-            try { call.accept(observer); }
-            catch (RuntimeException | LinkageError ignored) { /* A component cannot abort host cleanup. */ }
-        }
+        DirectoryWindow.dispatchNetwork(this, activity, () -> {
+            for (ActivityLifecycleCallbacks observer : observers) {
+                try { call.accept(observer); }
+                catch (RuntimeException | LinkageError ignored) { /* A component cannot abort host cleanup. */ }
+            }
+        });
     }
     void attachWindow(Activity activity, Bundle state) {
         if (isolated) return;
@@ -95,11 +122,10 @@ final class DirectoryContext extends Application {
 
     synchronized void setArchiveKey(String key) {
         if (isolated || key == null || key.isEmpty()) return;
-        String safe = key.replaceAll("[^A-Za-z0-9_-]", "");
-        if (safe.isEmpty()) return;
-        if (safe.length() > 64) safe = safe.substring(0, 64);
-        if (safe.equals(archiveKey)) return;
-        archiveKey = safe;
+        if (!key.matches("[a-f0-9]{64}")) throw new IllegalArgumentException();
+        if (key.equals(archiveKey)) return;
+        if (archiveKey != null) throw new IllegalStateException();
+        archiveKey = key;
         persistent = true;
         scratchRoot = null;
     }
@@ -124,10 +150,11 @@ final class DirectoryContext extends Application {
     }
     private static boolean archiveFile(String name) {
         String lower = name.toLowerCase(java.util.Locale.ROOT);
-        return lower.endsWith(".so") || lower.endsWith(".dex") || lower.endsWith(".jar");
+        return lower.endsWith(".so") || lower.matches(".*\\.so(?:\\.[0-9]{1,4}){1,3}") ||
+                lower.endsWith(".dex") || lower.endsWith(".jar");
     }
     private static void lockdown(File file) {
-        if (file == null || !file.exists()) return;
+        if (file == null || Files.isSymbolicLink(file.toPath()) || !file.exists()) return;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) for (File child : children) lockdown(child);
@@ -137,7 +164,7 @@ final class DirectoryContext extends Application {
         }
     }
     private static void normalizeDirs(File file) {
-        if (file == null || !file.exists() || !file.isDirectory()) return;
+        if (file == null || Files.isSymbolicLink(file.toPath()) || !file.isDirectory()) return;
         File[] children = file.listFiles();
         if (children != null) for (File child : children) {
             if (child.isDirectory()) normalizeDirs(child);
@@ -158,6 +185,17 @@ final class DirectoryContext extends Application {
         normalizeDirs(scratchRoot);
     }
 
+    private static File privateDirectory(File parent, String child) {
+        if (child.isEmpty() || child.equals(".") || child.equals("..") ||
+                child.indexOf('/') >= 0 || child.indexOf('\\') >= 0 || child.indexOf('\0') >= 0)
+            throw new IllegalArgumentException();
+        File dir = new File(parent,child);
+        if (Files.isSymbolicLink(dir.toPath()) || (!dir.isDirectory() && !dir.mkdir() && !dir.isDirectory()))
+            throw new SecurityException("Directory storage unavailable");
+        chmodOwnerOnly(dir, true);
+        return dir;
+    }
+
     private synchronized File scratchDir(String child) {
         if (isolated) return null;
         if (scratchRoot == null) {
@@ -166,24 +204,21 @@ final class DirectoryContext extends Application {
             if (base == null) {
                 try { base = super.getCacheDir(); } catch (Throwable ignored) {}
             }
-            if (base == null) return null;
-            File parent = new File(base, "spider-work");
-            if (!parent.exists()) parent.mkdirs();
+            if (base == null) throw new SecurityException("Directory storage unavailable");
+            File parent = privateDirectory(base, "spider-work");
             String name = archiveKey != null
                 ? archiveKey
                 : UUID.randomUUID().toString().replace("-", "").substring(0, 16);
-            scratchRoot = new File(parent, name);
-            scratchRoot.mkdirs();
-            chmodOwnerOnly(parent, true);
-            chmodOwnerOnly(scratchRoot, true);
+            scratchRoot = privateDirectory(parent, name);
         }
-        File dir = new File(scratchRoot, child);
-        if (!dir.exists()) dir.mkdirs();
-        chmodOwnerOnly(dir, true);
-        return dir;
+        if (Files.isSymbolicLink(scratchRoot.toPath())) throw new SecurityException();
+        return privateDirectory(scratchRoot,child);
     }
 
     synchronized void cleanupScratch() {
+        stores.clear();
+        observers.clear();
+        currentWindow = null;
         if (persistent) return;
         File dir = scratchRoot;
         scratchRoot = null;
@@ -191,7 +226,9 @@ final class DirectoryContext extends Application {
     }
 
     private static void deleteTree(File file) {
-        if (file == null || !file.exists()) return;
+        if (file == null) return;
+        if (Files.isSymbolicLink(file.toPath())) { file.delete(); return; }
+        if (!file.exists()) return;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) {
@@ -222,6 +259,25 @@ final class DirectoryContext extends Application {
         return dir != null ? dir : super.getExternalCacheDir();
     }
 
+    @Override public File getNoBackupFilesDir() {
+        File dir = scratchDir("no_backup");
+        return dir != null ? dir : super.getNoBackupFilesDir();
+    }
+
+    @Override public File getDir(String name, int mode) {
+        if (mode != MODE_PRIVATE || name == null) throw new SecurityException();
+        File dir = scratchDir("app_" + name);
+        return dir != null ? dir : super.getDir(name, mode);
+    }
+
+    @Override public File[] getExternalFilesDirs(String type) {
+        return isolated ? super.getExternalFilesDirs(type) : new File[]{getExternalFilesDir(type)};
+    }
+
+    @Override public File[] getExternalCacheDirs() {
+        return isolated ? super.getExternalCacheDirs() : new File[]{getExternalCacheDir()};
+    }
+
     @Override public File getExternalFilesDir(String type) {
         String safe = (type == null || type.isEmpty() || type.contains("/") || type.contains("\\") || type.contains(".."))
             ? "ext_files" : "ext_files_" + type;
@@ -233,7 +289,7 @@ final class DirectoryContext extends Application {
         if (mode != MODE_PRIVATE && mode != MODE_MULTI_PROCESS) throw new SecurityException();
         if (name == null || name.length() > 256 || (!stores.containsKey(name) && stores.size() >= 32))
             throw new IllegalArgumentException();
-        return stores.computeIfAbsent(name, ignored -> new Preferences());
+        return stores.computeIfAbsent(name, Preferences::new);
     }
     @Override public synchronized boolean deleteSharedPreferences(String name) {
         Preferences prefs = stores.remove(name);
@@ -242,11 +298,25 @@ final class DirectoryContext extends Application {
     }
 
     private final class Preferences implements SharedPreferences {
+        private final String namespace;
+        Preferences(String namespace) { this.namespace = namespace; }
+        private String mapped(String key, boolean write, String value) {
+            return DirectoryContext.this.mapped(SiteAccounts.preferenceKey(namespace,key),write,value);
+        }
         private Map<String, Object> data = new HashMap<>();
         private final Set<OnSharedPreferenceChangeListener> listeners = Collections.newSetFromMap(new WeakHashMap<>());
         @Override public synchronized Map<String, ?> getAll() {
             Map<String, Object> out = new HashMap<>(data);
-            if (cookieBridge.get() != null) out.keySet().removeIf(key -> mapped(key,false,null) != null);
+            if (currentCookieBridge() != null) {
+                Set<String> keys = new HashSet<>(out.keySet());
+                Collections.addAll(keys, "quark_cookie", "uc_cookie", "baidu_cookie", "bili_cookie", "bilibili_cookie",
+                        "ali_access_token", "cookie", "access_token", "SESSDATA", "BDUSS", "__puus", "__pus");
+                for (String key : keys) {
+                    String value = mapped(key, false, null);
+                    if (value == null) continue;
+                    if (value.isEmpty()) out.remove(key); else out.put(key, value);
+                }
+            }
             return out;
         }
         @Override public synchronized boolean contains(String key) {
@@ -318,6 +388,8 @@ final class DirectoryContext extends Application {
                     changed = new HashSet<>(data.keySet());
                     changed.addAll(next.keySet());
                     changed.removeIf(key -> Objects.equals(data.get(key),next.get(key)));
+                    DirectoryOptions.Edits changes = currentEdits();
+                    if (changes != null) changes.record(namespace,clear,pending,changed);
                     data = next;
                     clear = false;
                     pending.clear();

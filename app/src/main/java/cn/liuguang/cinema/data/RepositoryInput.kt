@@ -118,20 +118,27 @@ internal object RepositoryInput {
 
     fun document(value: String, origin: String): JSONObject {
         val raw = value.trimStart('\uFEFF',' ','\n','\r','\t')
-        if (raw.startsWith("#EXTM3U",true) || raw.lineSequence().take(4).any {
-            !raw.startsWith("{") && !raw.startsWith("[") && it.substringAfter(',',"").trim().startsWith("#genre#",true)
-        }) {
-            LiveCodec.parse(raw,origin)
+        fun liveList(text: String): JSONObject {
+            LiveCodec.parse(text,origin)
             return JSONObject().put("lives",JSONArray().put(JSONObject().put("name",origin.label())
-                .put("url",origin.takeIf(String::web).orEmpty()).put("inline",raw)))
+                .put("url",origin.takeIf(String::web).orEmpty()).put("inline",text)))
         }
+        if (LivePlaylist.isText(raw)) return liveList(raw)
         val content = clean(RepositoryTransport.unpack(raw.trimEnd()) ?: raw)
-        if (content.trimStart().startsWith("[")) return SubscriptionManifest.array(JSONArray(content),origin)
+        if (content.trimStart().startsWith("[")) {
+            val rows = JSONArray(content)
+            return if (LivePlaylist.isChannels(rows)) liveList(content) else SubscriptionManifest.array(rows,origin)
+        }
         val doc = JSONObject(content)
         val nested = doc.optJSONObject("data")
         val source = if (nested != null && !doc.has("sites") && !doc.has("lives") && collectionKeys.none(doc::has)
             && doc.text("msg").isBlank() && doc.optInt("code",1) >= 0) nested else doc
-        return SubscriptionManifest.normalize(source,origin)
+        if (!source.has("sites") && !source.has("lives") && !source.has("api") && collectionKeys.none(source::has)
+            && source.text("msg").isBlank() && source.optInt("code",1) >= 0 &&
+            (source.has("channels") || source.has("groups") ||
+                listOf("data","list").any { key -> source.optJSONArray(key)?.let { LivePlaylist.isChannels(it) } == true }))
+            return liveList(source.toString())
+        return SubscriptionManifest.normalize(source,origin,if (source !== doc) UzVideoSource.restriction(doc) else null)
     }
 
     fun children(origin: String, doc: JSONObject): List<Pair<String,String>> {

@@ -1,4 +1,5 @@
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
     <uses-permission android:name="android.permission.INTERNET" />
     <!-- Only a verified self-update, and only on explicit user request. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
@@ -55,11 +56,18 @@
             <data android:mimeType="audio/*" />
         </intent>
     </queries>
-    <application android:label="@string/app_name" android:theme="@style/Theme.Cinema"
+    <application android:name=".CinemaApplication" android:label="@string/app_name" android:theme="@style/Theme.Cinema"
         android:allowBackup="false" android:fullBackupContent="false" android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="true" android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/cinema_launcher" android:banner="@drawable/tv_banner"
         android:supportsRtl="true">
+        <!-- Keep lifecycle and profile startup. Only the downloadable emoji
+             font provider must wait for the user's online decision. -->
+        <provider android:name="androidx.startup.InitializationProvider"
+            android:authorities="${applicationId}.androidx-startup"
+            android:exported="false" tools:node="merge">
+            <meta-data android:name="androidx.emoji2.text.EmojiCompatInitializer" tools:node="remove" />
+        </provider>
         <provider android:name=".platform.CoverShareProvider" android:authorities="${applicationId}.covers"
             android:exported="false" android:grantUriPermissions="true">
             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/cover_files" />

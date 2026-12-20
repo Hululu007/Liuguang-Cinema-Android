@@ -77,12 +77,12 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     val trust = site?.requiresDirectory == true && !model.catalog.authorized(site)
     if (page.problem.isNotBlank()) {
         val context = androidx.compose.ui.platform.LocalContext.current
-        val verify = site?.bili == true && page.problem == BiliDirectory.verification
+        val verify = model.canVerifyHome(site,page)
         val label = if (trust) "启用本站" else if (verify) "到 B 站验证" else "重试"
         val retry: () -> Unit = {
             when {
                 trust -> model.prepareDirectories(target=site)
-                verify -> model.startBiliVerification(page.category) { model.load(page.category, page.filters, more = page.more) }
+                verify -> model.verifyHome(site,page)
                 else -> model.load(more = page.more)
             }
         }
@@ -160,21 +160,14 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     }
 }
 
-// A short recovered page can fit a whole tablet. Keep the next page reachable without a gesture.
-internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
-    if (page.recovered && page.more && !page.loading && page.problem.isBlank()) full("recovered-next") {
-        Box(Modifier.fillMaxWidth().padding(vertical = 12.dp), contentAlignment = Alignment.Center) {
-            Action("加载下一页", Icons.Outlined.ExpandMore) {
-                if (model.screen == Screen.Home && model.page === page && !model.picker) model.load(more = true)
-            }
-        }
-    }
-}
-
-@Composable internal fun NextCatalog(model: CinemaModel, state: LazyGridState, posters: Int) {
+@Composable internal fun BoxScope.NextCatalog(model: CinemaModel, state: LazyGridState, feed: FeedScroll, posters: Int) {
     val page = model.page
-    NextPage(state,model.showing(Screen.Home) && !model.picker && page.more && !page.loading && page.problem.isBlank(),
-        awaitScroll = page.recovered, rows = posters) {
+    FeedNavigation(feed, next = if (page.more && page.problem.isBlank()) page.current.page + 1 else null,
+        loading = page.loading, enabled = model.screen == Screen.Home && !model.picker,
+        // One automatic fill at most. A short response to the user's first
+        // swipe after recovery must not start another request by itself.
+        bottom = phoneDockClearance, fill = !LocalLayout.current.tv && !page.recovered && page.current.page == 1,
+        minimumItems = posters) {
         if (model.screen == Screen.Home && model.page === page && !model.picker) model.load(more = true)
     }
     val reduce = LocalLayout.current.reduce
@@ -208,7 +201,7 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
         compactText || view == CatalogLayout.Wide -> 1
         else -> 2
     }
-    NextCatalog(model,state,films.size)
+    val feed = rememberFeed(state)
     // Keep filters reachable during a long portrait scroll. Short landscape windows
     // need that row back for the list, so they scroll it together with the films.
     val pinTabs = site != null && !horizontal && layout.height >= 530.dp
@@ -225,52 +218,56 @@ internal fun LazyGridScope.recoveredPage(model: CinemaModel, page: PageState) {
         }
         if (pinTabs) Box(Modifier.padding(horizontal=margin)) { tabs() }
         if (page.loading && films.isEmpty()) LinearProgressIndicator(Modifier.fillMaxWidth())
-        LazyVerticalGrid(GridCells.Fixed(count),state = state,
-            modifier = Modifier.fillMaxSize().testTag("vod-list"),
-            contentPadding = PaddingValues(start = margin,end = margin,bottom = phoneDockClearance),
-            verticalArrangement = Arrangement.spacedBy(10.dp),horizontalArrangement = Arrangement.spacedBy(9.dp)) {
-            if (site == null) {
-                val live = repositories.onlyLive()
-                full("welcome") {
-                    Arrival(model,Modifier.fillMaxWidth().heightIn(min = if(horizontal) 174.dp else 216.dp)
-                        .clip(largeRadius).testTag(if (live) "vod-live-only" else "vod-empty"),
-                        live,layout.width < 332.dp || density.fontScale > 1.11f)
-                }
-                full("shortcut") { LaunchTools(model) }
-                if (recent.isNotEmpty()) full("resume") { ResumeRail(model,recent) }
-                full("computer") { LinkCard(model) }
-            } else {
-                if (!pinTabs) full("tabs") { tabs() }
-                val landing = page.category.isBlank() && !site.toolPage(films)
-                val banner = landing && films.size > 2 && !horizontal && !films.first().target(site).tool
-                val last = if (landing && model.store.flag("resume",true)) recent.firstOrNull { candidate ->
-                    (!banner || candidate.identity!=films.first().identity) &&
-                        model.store.resume(candidate).let { it.position>0 && !it.finished }
-                } else null
-                if (last!=null) full("last") {
-                    val film = last
-                    val seen = model.store.resume(film)
-                    Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).focusRing().clip(radius)
-                        .glass(radius,Optic.Card).clickable { model.open(film,playNow = true) }.padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Icon(Icons.Outlined.PlayCircle,"继续播放",tint = palette.secondary)
-                        Text(film.name,Modifier.weight(1f),style = typography.titleMedium,maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text(formatTime(seen.position),style = typography.labelMedium,color = palette.onSurfaceVariant)
+        Box(Modifier.fillMaxSize()) {
+            LazyVerticalGrid(GridCells.Fixed(count),state = state,
+                modifier = Modifier.fillMaxSize().testTag("vod-list").then(feed.input),
+                contentPadding = PaddingValues(start = margin,end = margin,
+                    bottom = feed.bottomInset(phoneDockClearance,phoneDockClearance)),
+                verticalArrangement = Arrangement.spacedBy(10.dp),horizontalArrangement = Arrangement.spacedBy(9.dp)) {
+                if (site == null) {
+                    val live = repositories.onlyLive()
+                    full("welcome") {
+                        Arrival(model,Modifier.fillMaxWidth().heightIn(min = if(horizontal) 174.dp else 216.dp)
+                            .clip(largeRadius).testTag(if (live) "vod-live-only" else "vod-empty"),
+                            live,layout.width < 332.dp || density.fontScale > 1.11f)
                     }
-                }
-                if (banner) full("featured") { FilmBanner(model,films.first(),compact = true) }
-                if (page.problem.isNotBlank() || films.isEmpty()) full("status") { CatalogProblem(model) }
-                items(films.drop(if (banner) 1 else 0),key = { it.identity }) { film ->
-                    CatalogPoster(model,film,layout = if (compactText && view == CatalogLayout.Poster) CatalogLayout.List else view)
-                }
-                recoveredPage(model, page)
-                if (page.loading && films.isNotEmpty()) full("next") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
-                full("tools") {
-                    Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Action("刷新",Icons.Outlined.Refresh) { model.load() }
+                    full("shortcut") { LaunchTools(model) }
+                    if (recent.isNotEmpty()) full("resume") { ResumeRail(model,recent) }
+                    full("computer") { LinkCard(model) }
+                } else {
+                    if (!pinTabs) full("tabs") { tabs() }
+                    val landing = page.category.isBlank() && !site.toolPage(films)
+                    val banner = landing && films.size > 2 && !horizontal && !films.first().target(site).tool
+                    val last = if (landing && model.store.flag("resume",true)) recent.firstOrNull { candidate ->
+                        (!banner || candidate.identity!=films.first().identity) &&
+                            model.store.resume(candidate).let { it.position>0 && !it.finished }
+                    } else null
+                    if (last!=null) full("last") {
+                        val film = last
+                        val seen = model.store.resume(film)
+                        Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).focusRing().clip(radius)
+                            .glass(radius,Optic.Card).clickable { model.open(film,playNow = true) }.padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Icon(Icons.Outlined.PlayCircle,"继续播放",tint = palette.secondary)
+                            Text(film.name,Modifier.weight(1f),style = typography.titleMedium,maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(formatTime(seen.position),style = typography.labelMedium,color = palette.onSurfaceVariant)
+                        }
+                    }
+                    if (banner) full("featured") { FilmBanner(model,films.first(),compact = true) }
+                    if (!page.more && page.problem.isNotBlank() || films.isEmpty()) full("status") { CatalogProblem(model) }
+                    items(films.drop(if (banner) 1 else 0),key = { it.identity }) { film ->
+                        CatalogPoster(model,film,layout = if (compactText && view == CatalogLayout.Poster) CatalogLayout.List else view)
+                    }
+                    if (page.more && page.problem.isNotBlank() && films.isNotEmpty()) full("append-error") { CatalogProblem(model) }
+                    if (page.loading && films.isNotEmpty()) full("next") { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    full("tools") {
+                        Row(Modifier.horizontalScroll(rememberScrollState()),horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Action("刷新",Icons.Outlined.Refresh) { model.load() }
+                        }
                     }
                 }
             }
+            NextCatalog(model,state,feed,films.size)
         }
     }
 }

@@ -14,6 +14,8 @@ internal fun interface LoginTransport {
 
 private val client by lazy { Net.publicClient.newBuilder().retryOnConnectionFailure(false).build() }
 internal val officialLogin = LoginTransport { request ->
+    if (request.method == "GET" && request.url.toString() == BiliClient.api + "/x/web-interface/nav")
+        return@LoginTransport false to BiliApi.read(request.url.toString(),request.headers.toMap(),768*1024,18)
     val call = client.newCall(request)
     call.timeout().timeout(if (request.url.encodedPath == "/channel/unicast") 12 else 18, TimeUnit.SECONDS)
     call.fetch(768 * 1024)
@@ -45,6 +47,8 @@ internal class LoginHttp(private val site: LoginSite, private val transport: Log
         }
         if (cookies.size > 120) throw UserProblem("登录服务响应异常")
     }
+
+    fun clear() = cookies.clear()
 
     fun acceptBaiduSession(json: JSONObject?) {
         require(site == LoginSite.BAIDU)

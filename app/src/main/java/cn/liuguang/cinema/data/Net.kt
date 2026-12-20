@@ -4,8 +4,10 @@ import java.io.InputStream
 import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.InetAddress
+import java.net.ProtocolException
 import java.net.SocketTimeoutException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
@@ -13,6 +15,36 @@ import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.*
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
+
+/** A disabled connection retry alone does not prevent an HTTP follow-up
+ * (for example 503 with Retry-After: 0). Mark bodies one-shot so OkHttp can
+ * return the original response. Also guard bodyless actions at the wire.
+ * The counter belongs to each call, never to a client or reusable Request. */
+private class Transmission {
+    val started = AtomicBoolean()
+}
+
+internal fun OkHttpClient.Builder.singleTransmission(): OkHttpClient.Builder =
+    retryOnConnectionFailure(false).followRedirects(false).followSslRedirects(false)
+        .addInterceptor { chain ->
+            val input = chain.request()
+            val request = input.newBuilder().tag(Transmission::class.java,Transmission())
+            val body = input.body
+            if (body != null && !body.isOneShot()) request.method(input.method,object : RequestBody() {
+                override fun contentType() = body.contentType()
+                override fun contentLength() = body.contentLength()
+                override fun writeTo(sink: BufferedSink) = body.writeTo(sink)
+                override fun isDuplex() = body.isDuplex()
+                override fun isOneShot() = true
+            })
+            chain.proceed(request.build())
+        }.addNetworkInterceptor { chain ->
+            val request = chain.request()
+            if (request.tag(Transmission::class.java)?.started?.compareAndSet(false,true) != true)
+                throw ProtocolException("已停止重复提交，请核对原站状态")
+            chain.proceed(request)
+        }
 
 fun InputStream.bounded(limit: Int): ByteArray {
     val buffer = ByteArray(32 * 1024)
@@ -101,8 +133,9 @@ object Net {
         return response
     }
 
-    private val noRetryPublic by lazy { publicClient.newBuilder().retryOnConnectionFailure(false).build() }
-    private val noRetryPublicEndpoint by lazy { publicEndpointClient.newBuilder().retryOnConnectionFailure(false).build() }
+    private val noRetry by lazy { base.newBuilder().singleTransmission().build() }
+    private val noRetryPublic by lazy { publicClient.newBuilder().singleTransmission().build() }
+    private val noRetryPublicEndpoint by lazy { publicEndpointClient.newBuilder().singleTransmission().build() }
     fun isPublicWeb(url: String) = url.web() && runCatching { publicTarget(url.toHttpUrl()) }.getOrDefault(false)
     fun isPublicEndpoint(url: String) = url.web() && runCatching { publicEndpoint(url.toHttpUrl()) }.getOrDefault(false)
     fun publicEndpoint(address: HttpUrl): Boolean {
@@ -164,10 +197,12 @@ object Net {
      * Returns the real status code and headers instead of collapsing every response to 200. */
     suspend fun exchange(url: String, method: String = "GET", headers: Map<String, String> = emptyMap(),
                          body: ByteArray? = null, limit: Int = 2 * 1024 * 1024, publicOnly: Boolean = false,
-                         timeoutSeconds: Long = 12, follow: Boolean = true, allowAnyPort: Boolean = false): WebResult =
+                         timeoutSeconds: Long = 12, follow: Boolean = true, allowAnyPort: Boolean = false,
+                         singleAttempt: Boolean = false): WebResult =
         withinBudget(timeoutSeconds.coerceIn(1, 30) * 1000) {
         if (!url.web()) throw UserProblem("请填写完整的 http 或 https 地址")
         val verb = method.uppercase().let { if (it in setOf("GET", "POST", "PUT", "HEAD", "PATCH", "DELETE")) it else throw UserProblem("不支持的请求方式") }
+        val once = singleAttempt || verb !in setOf("GET","HEAD")
         var target = url.toHttpUrl()
         var scoped = headers
         var currentMethod = verb
@@ -188,8 +223,11 @@ object Net {
                 if (currentMethod == "HEAD") head() else method(currentMethod, payload)
             }.build()
             val call = (when {
+                publicOnly && allowAnyPort && once -> noRetryPublicEndpoint
+                publicOnly && once -> noRetryPublic
                 publicOnly && allowAnyPort -> publicEndpointClient
                 publicOnly -> publicClient
+                once -> noRetry
                 else -> base
             }).newCall(request)
             call.timeout().timeout(timeoutSeconds.coerceIn(1, 30), TimeUnit.SECONDS)
@@ -197,6 +235,10 @@ object Net {
             val redirect = result.code in setOf(301, 302, 303, 307, 308) && result.headers["Location"] != null
             if (!redirect || !follow) return@withinBudget result
             val next = result.headers["Location"]!!.let { target.resolve(it) } ?: throw UserProblem("跳转地址无效")
+            val sameOrigin = next.host == target.host && next.port == target.port && next.scheme == target.scheme
+            // 307/308 repeat the original request, including any form data.
+            // Never resubmit a one-shot operation or forward its body cross-origin.
+            if (result.code in setOf(307,308) && currentMethod !in setOf("GET","HEAD")) return@withinBudget result
             val relaxedRedirect = !publicOnly
             if (next.username.isNotEmpty() || next.password.isNotEmpty() ||
                 (target.isHttps && !next.isHttps && !relaxedRedirect))
@@ -206,7 +248,7 @@ object Net {
                 currentMethod = "GET"
                 currentBody = null
             }
-            if (next.host != target.host || target.port != next.port || target.scheme != next.scheme)
+            if (!sameOrigin)
                 scoped = scoped.filterKeys { it.equals("user-agent", true) || it.equals("accept", true) || it.equals("referer", true) }
             target = next
         }

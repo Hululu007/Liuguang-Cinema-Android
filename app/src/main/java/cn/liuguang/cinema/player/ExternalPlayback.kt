@@ -21,6 +21,7 @@ internal object ExternalPlayback {
 
     fun allowed(item: Playback): Boolean {
         if (item.cast != null || item.cacheId.isNotBlank() || item.headers.isNotEmpty() ||
+            item.siteMedia != null || item.driveMedia != null || item.cloudSource.isNotEmpty() ||
             item.film.site.startsWith("server:") || item.film.site.startsWith("ephemeral:") ||
             item.film.site == "bili" || item.film.site == "download") return false
         val raw = item.episode.url

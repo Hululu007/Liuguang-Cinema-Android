@@ -2,6 +2,13 @@ package cn.liuguang.cinema
 
 import android.os.Bundle
 import android.os.SystemClock
+import android.view.InputDevice
+import android.view.MotionEvent
+import androidx.compose.ui.platform.ViewRootForTest
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.exoplayer.offline.Download
@@ -89,7 +96,7 @@ class PlayerDeviceTest {
             }
             if (InstrumentationRegistry.getArguments().getString("physicalQa") == "1") {
                 check(context.packageName == "cn.liuguang.cinema.qa.debug" ||
-                    context.packageName == "cn.liuguang.cinema.inventoryqa.debug" &&
+                    context.packageName in setOf("cn.liuguang.cinema.inventoryqa.debug","cn.liuguang.cinema.transportqa.debug") &&
                         Account.read(store).isEmpty() && store.string("bili.session").isBlank() && !store.flag("link.enabled"))
                 report("foreground-request")
                 context.startActivity(android.content.Intent(context,MainActivity::class.java)
@@ -115,6 +122,59 @@ class PlayerDeviceTest {
         }
     }
 
+    @Test fun davBuffersAndSeeks() = runPlayer {
+        val prefs = PlaybackTestSettings()
+        val reserves = mutableListOf<Long>()
+        try {
+            for ((accelerate, multiple) in listOf(false to 1, true to 1, true to 4)) {
+                prefs.set(store, "buffer" to multiple, CloudSettings.ACCEL to accelerate,
+                    CloudSettings.THREADS to 3, CloudSettings.CHUNK to 2)
+                val account = Account(Provider.DAV,"本机播放验证",uri("cinema.mp4","dav").substringBeforeLast('/'),"cinema","qa")
+                val file = Servers.folder(account).items.single()
+                assertTrue(file.size > 20L * 1024 * 1024)
+                val play = Servers.play(account,file,store)
+                val before = SystemClock.elapsedRealtime()
+                start(play)
+                await("DAV first frame") {
+                    service.playing && (service.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0) > 0
+                }
+                val first = SystemClock.elapsedRealtime() - before
+                assertEquals(multiple,service.options.multiplier)
+                assertEquals(BufferPlan.choose(context,service.options,false).min,service.plan.min)
+                await("DAV continuous",20000) {
+                    player.currentPosition > 6200 && (service.exo?.audioDecoderCounters?.renderedOutputBufferCount ?: 0) > 100
+                }
+                val reserve = player.totalBufferedDuration
+                val stalls = service.stalls
+                reserves += reserve
+                val mode = service.davReadAhead
+                val startSeek = SystemClock.elapsedRealtime()
+                val frames = requireNotNull(service.exo?.videoDecoderCounters).renderedOutputBufferCount
+                player.seekTo(97_000)
+                await("DAV seek",15000) {
+                    service.playing && player.currentPosition >= 97_300 &&
+                        (service.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0) > frames + 3
+                }
+                val seek = SystemClock.elapsedRealtime()-startSeek
+                val stats = org.json.JSONObject(Net.read(account.url+"/stats",
+                    mapOf("Authorization" to okhttp3.Credentials.basic(account.login,account.secret)),limit=4096).text())
+                val peak = stats.getInt("peak")
+                val slices = stats.getInt("slices")
+                report("dav accelerated=$accelerate multiple=$multiple firstMs=$first seekMs=$seek reserveMs=$reserve " +
+                    "stalls=$stalls connections=$peak slices=$slices bytes=${stats.getLong("bytes")} video=$frames")
+                if (accelerate) {
+                    assertTrue(mode.contains("并行"))
+                    assertTrue(peak >= 2 && slices >= 5)
+                } else {
+                    assertEquals("直接读取",mode)
+                    assertEquals(0,slices)
+                }
+            }
+            assertTrue("Higher DAV target did not extend the playable window: $reserves",reserves[2] > reserves[1] + 3000L)
+        } finally { prefs.restore() }
+    }
+
+    @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
     @Test fun inAppVideoAndPerEpisodeComments() = runPlayer {
         val model=activity.model
         fun find(root: android.view.View, type: Class<*>): android.view.View? {
@@ -138,26 +198,72 @@ class PlayerDeviceTest {
             image.recycle()
             return amount
         }
-        suspend fun click(description:String) {
-            val ui=runner.uiAutomation
-            fun press(n:android.view.accessibility.AccessibilityNodeInfo):Boolean {
-                if (n.packageName!=context.packageName) return false
-                if (n.contentDescription?.toString()==description && n.isVisibleToUser) {
-                    var p:android.view.accessibility.AccessibilityNodeInfo?=n
-                    while (p!=null && p.packageName==context.packageName) {
-                        if (p.isClickable) return p.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
-                        p=p.parent
+        val labels=listOf("返回播放页","重试小窗播放","暂停小窗","继续小窗播放","关闭小窗并结束播放")
+        val tags=setOf("inline-restore","inline-toggle","inline-close")
+        fun bits(visible:Set<String>)=labels.joinToString("") { if (it in visible) "1" else "0" }
+        fun controls():List<SemanticsNode> {
+            val host=find(activity.window.decorView,ViewRootForTest::class.java) as? ViewRootForTest ?: return emptyList()
+            val result=mutableListOf<SemanticsNode>()
+            fun collect(node:SemanticsNode) {
+                val config=node.config
+                if (config.getOrNull(SemanticsProperties.TestTag) in tags &&
+                    SemanticsActions.OnClick in config && SemanticsProperties.Disabled !in config &&
+                    !node.boundsInWindow.isEmpty) result.add(node)
+                else node.children.forEach(::collect)
+            }
+            collect(host.semanticsOwner.rootSemanticsNode)
+            return result
+        }
+        fun SemanticsNode.name()=config.getOrNull(SemanticsProperties.ContentDescription)?.singleOrNull()
+        suspend fun diagnose() {
+            // Compare the virtual accessibility tree with the live Compose tree.
+            // findAccessibilityNodeInfosByText does not search the same properties.
+            val observed=withContext(Dispatchers.IO) {
+                val root=runner.uiAutomation.rootInActiveWindow ?: return@withContext "absent"
+                if (root.packageName?.toString()!=context.packageName) return@withContext "background"
+                val cached=mutableSetOf<String>()
+                val refreshed=mutableSetOf<String>()
+                fun scan(node:android.view.accessibility.AccessibilityNodeInfo) {
+                    if (node.packageName?.toString()!=context.packageName) return
+                    val label=node.contentDescription?.toString()
+                    if (label!=null && label in labels) {
+                        if (node.isClickable && node.isVisibleToUser) cached.add(label)
+                        if (node.refresh() && node.isClickable && node.isVisibleToUser)
+                            node.contentDescription?.toString()?.let(refreshed::add)
                     }
+                    for (i in 0 until node.childCount) node.getChild(i)?.let(::scan)
                 }
-                return (0 until n.childCount).any { n.getChild(it)?.let(::press)==true }
+                scan(root)
+                "${bits(cached)} refreshed=${bits(refreshed)}"
             }
-            val success=withContext(Dispatchers.IO) {
-                withTimeoutOrNull(6000) {
-                    while (ui.rootInActiveWindow?.let(::press)!=true) delay(120)
-                    true
-                }
+            report("inline accessibility=$observed compose=${bits(controls().mapNotNull { it.name() }.toSet())} " +
+                "focus=${activity.hasWindowFocus()} pip=${activity.inPip} screen=${model.screen.name} " +
+                "inline=${model.playingVisible} requested=${PlaybackService.instance.value?.player?.playWhenReady}")
+        }
+        suspend fun click(id:String,description:String) {
+            // Use the same real-time window coordinates and touch path as NavigationDeviceTest.
+            // Never activate a parent, a stale pause button, or the player API directly.
+            fun target()=controls().singleOrNull {
+                it.config.getOrNull(SemanticsProperties.TestTag)=="inline-$id" && it.name()==description
+            }?.boundsInWindow?.center
+            val ready=withTimeoutOrNull(6000) {
+                while (!activity.hasWindowFocus() || target()==null) delay(60)
+                true
             }
-            assertTrue(description,success==true)
+            if (ready!=true || id=="toggle") diagnose()
+            assertTrue(description,ready==true)
+            val point=requireNotNull(target()) { description }
+            val window=activity.window.decorView
+            check(activity.hasWindowFocus() && point.x in 0f..window.width.toFloat() && point.y in 0f..window.height.toFloat())
+            val down=SystemClock.uptimeMillis()
+            fun touch(action:Int) {
+                val event=MotionEvent.obtain(down,SystemClock.uptimeMillis(),action,point.x,point.y,0)
+                event.source=InputDevice.SOURCE_TOUCHSCREEN
+                try { assertTrue(description,activity.dispatchTouchEvent(event)) } finally { event.recycle() }
+            }
+            touch(MotionEvent.ACTION_DOWN)
+            delay(62)
+            touch(MotionEvent.ACTION_UP)
         }
         val before=listOf("danmaku","dm.auto","dm.special","dm.source","player.inline").associateWith { store.string(it) }
         try {
@@ -184,11 +290,17 @@ class PlayerDeviceTest {
             await("settings mini") { model.screen==Screen.PlayerSettings && video()===full && full.width in 1 until width && comments()==null }
             await("mini clock") { active.currentPosition>pos+800 && service.exo!!.videoDecoderCounters!!.renderedOutputBufferCount>frames+2 }
             val small=full.width
-            click("暂停小窗")
-            await("mini pause") { !active.playWhenReady }
-            click("继续小窗播放")
-            await("mini resume") { active.isPlaying }
-            click("返回播放页")
+            click("toggle","暂停小窗")
+            await("mini pause") { !active.playWhenReady && !active.isPlaying }
+            val paused=active.currentPosition
+            val pausedFrames=service.exo!!.videoDecoderCounters!!.renderedOutputBufferCount
+            click("toggle","继续小窗播放")
+            await("mini resume") {
+                active.isPlaying && active.currentPosition>paused &&
+                    service.exo!!.videoDecoderCounters!!.renderedOutputBufferCount>pausedFrames
+            }
+            assertTrue(model.screen==Screen.PlayerSettings && video()===full && full.width==small)
+            click("restore","返回播放页")
             await("return to same player") { model.screen==Screen.Player && video()===full && full.width==width && ink()>5 }
             assertSame(active,service.player)
             assertEquals(1,model.stack.count { it==Screen.Player })
@@ -203,7 +315,7 @@ class PlayerDeviceTest {
             await("second special rendered",5000) { ink()>5 }
             activity.onBackPressedDispatcher.onBackPressed()
             await("back to mini",5000) { model.screen!=Screen.Player && video()!=null && active.playWhenReady }
-            click("关闭小窗并结束播放")
+            click("close","关闭小窗并结束播放")
             await("inline closed") { model.playback==null && video()==null && PlaybackService.instance.value?.current==null }
             assertFalse(Screen.Player in model.stack)
             store.put("player.inline",false)
@@ -213,6 +325,8 @@ class PlayerDeviceTest {
             await("mini disabled") { video()==null && PlaybackService.instance.value?.player?.playWhenReady!=true }
             model.back()
             await("player still available") { model.screen==Screen.Player && video()!=null }
+            model.endVideo()
+            await("opt-out closed") { Screen.Player !in model.stack && video()==null && PlaybackService.instance.value?.current==null }
             report("inline close=true disabled=true specialOnSecond=true")
         } finally { before.forEach { (key,value) -> store.put(key,value) } }
     }
@@ -939,10 +1053,66 @@ class PlayerDeviceTest {
         }
     }
 
+    // Keep stack sampling off the UI thread. Only emit class/method names for
+    // synthetic QA media when a UI heartbeat is missing for at least a second.
+    private suspend fun diagnoseStall(enabled: Boolean, block: suspend (java.util.concurrent.atomic.AtomicLong) -> Unit) = coroutineScope {
+        val heartbeat = java.util.concurrent.atomic.AtomicLong(SystemClock.elapsedRealtime())
+        val main = android.os.Looper.getMainLooper().thread
+        val watch = if (enabled) launch(Dispatchers.Default) {
+            var left = 5
+            while (isActive && left > 0) {
+                delay(1000)
+                val gap = SystemClock.elapsedRealtime() - heartbeat.get()
+                if (gap < 1100) continue
+                left--
+                for ((thread,frames) in Thread.getAllStackTraces()) {
+                    if (thread !== main && !thread.name.startsWith("ExoPlayer:Playback")) continue
+                    val role = if (thread === main) "UI" else "EXO"
+                    val trace = frames.take(8).joinToString(" ") { it.className.substringAfterLast('.') + "." + it.methodName + "/" + it.lineNumber }
+                    report("Clock gap=$gap role=$role state=${thread.state} $trace")
+                }
+            }
+        } else null
+        try { block(heartbeat) } finally { watch?.cancelAndJoin() }
+    }
+
+    @Test fun fixedRenditionContinuity() = runPlayer {
+        val args = InstrumentationRegistry.getArguments()
+        assumeTrue(args.getString("diagnoseStall") == "1")
+        if (args.getString("render") == "texture") store.put("render","texture")
+        val failed = mutableListOf<Int>()
+        for (height in listOf(240,480,720)) {
+            start(movie("v$height.m3u8"))
+            rendered("HLS fixed $height",800,30000)
+            val active = requireNotNull(service.exo)
+            val anchor = active.currentPosition
+            val start = SystemClock.elapsedRealtime()
+            var longest = 0L
+            diagnoseStall(true) { heartbeat ->
+                while (SystemClock.elapsedRealtime()-start < 14_000 && service.exo === active &&
+                    active.currentPosition - anchor < 11_000 && service.failure.isEmpty()) {
+                    delay(250)
+                    val now = SystemClock.elapsedRealtime()
+                    longest = maxOf(longest,now - heartbeat.getAndSet(now))
+                }
+            }
+            val same = service.exo === active
+            val elapsed = SystemClock.elapsedRealtime()-start
+            val advanced = if (same) active.currentPosition - anchor else 0
+            val frames = if (same) active.videoDecoderCounters?.renderedOutputBufferCount ?: 0 else 0
+            val audio = if (same) active.audioDecoderCounters?.renderedOutputBufferCount ?: 0 else 0
+            report("Clock fixed=$height surface=${service.videoSurface} same=$same elapsed=$elapsed advanced=$advanced gap=$longest frames=$frames audio=$audio stalls=${service.stalls}")
+            if (!same || service.failure.isNotEmpty() || service.stalls != 0 || advanced < 10_500 ||
+                elapsed - advanced > 1000 || frames < 230 || audio < 448) failed += height
+        }
+        assertTrue("Discontinuous fixed renditions $failed", failed.isEmpty())
+    }
+
     @Test fun adaptiveWeakNetwork() = runPlayer {
         store.put("weak","true")
         val args = InstrumentationRegistry.getArguments()
         val mode = args.getString("mode","shape")
+        if (args.getString("render") == "texture") store.put("render","texture")
         store.put("decoder",args.getString("decoder","hardware"))
         store.put("routes",args.getString("routes","auto"))
         start(movie("master.m3u8",mode))
@@ -954,26 +1124,29 @@ class PlayerDeviceTest {
         var decoder = service.decoderName
         var completed = 0
         var rendered = 0
-        while ((SystemClock.elapsedRealtime()-started) < 74000 && player.currentPosition < 73000 && service.failure.isEmpty()) {
-            if (service.decoderName != decoder) {
-                report("Decoder $decoder to ${service.decoderName} at=${player.currentPosition} ${service.explanation}")
-                completed += rendered
-                decoder = service.decoderName
-                rendered = 0
+        diagnoseStall(args.getString("diagnoseStall") == "1") { heartbeat ->
+            while ((SystemClock.elapsedRealtime()-started) < 74000 && player.currentPosition < 73000 && service.failure.isEmpty()) {
+                if (service.decoderName != decoder) {
+                    report("Decoder $decoder to ${service.decoderName} at=${player.currentPosition} ${service.explanation}")
+                    completed += rendered
+                    decoder = service.decoderName
+                    rendered = 0
+                }
+                rendered = maxOf(rendered,service.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0)
+                val seconds = (SystemClock.elapsedRealtime()-started) / 1000
+                if (seconds / 5 != previous || phase != player.playbackState) {
+                    previous = seconds / 5
+                    phase = player.playbackState
+                    report("Clock $seconds s position=${player.currentPosition} buffer=${player.totalBufferedDuration} state=$phase play=${player.isPlaying} frames=${service.exo?.videoDecoderCounters?.renderedOutputBufferCount} missed=${service.exo?.videoDecoderCounters?.droppedBufferCount} audio=${service.exo?.audioDecoderCounters?.renderedOutputBufferCount}")
+                }
+                val height = service.exo?.videoFormat?.height ?: 0
+                if (height != 0 && variants.lastOrNull() != height) {
+                    report("ABR at=${player.currentPosition} height=$height bandwidth=${service.estimate} buffer=${player.totalBufferedDuration} stalls=${service.stalls}")
+                    variants += height
+                }
+                heartbeat.set(SystemClock.elapsedRealtime())
+                delay(250)
             }
-            rendered = maxOf(rendered,service.exo?.videoDecoderCounters?.renderedOutputBufferCount ?: 0)
-            val seconds = (SystemClock.elapsedRealtime()-started) / 1000
-            if (seconds / 5 != previous || phase != player.playbackState) {
-                previous = seconds / 5
-                phase = player.playbackState
-                report("Clock $seconds s position=${player.currentPosition} buffer=${player.totalBufferedDuration} state=$phase play=${player.isPlaying} frames=${service.exo?.videoDecoderCounters?.renderedOutputBufferCount} missed=${service.exo?.videoDecoderCounters?.droppedBufferCount} audio=${service.exo?.audioDecoderCounters?.renderedOutputBufferCount}")
-            }
-            val height = service.exo?.videoFormat?.height ?: 0
-            if (height != 0 && variants.lastOrNull() != height) {
-                report("ABR at=${player.currentPosition} height=$height bandwidth=${service.estimate} buffer=${player.totalBufferedDuration} stalls=${service.stalls}")
-                variants += height
-            }
-            delay(250)
         }
         report("ABR summary $variants position=${player.currentPosition} stalls=${service.stalls} audio=${service.exo?.audioDecoderCounters?.renderedOutputBufferCount} error=${service.failure}")
         assertTrue(service.failure.isEmpty())

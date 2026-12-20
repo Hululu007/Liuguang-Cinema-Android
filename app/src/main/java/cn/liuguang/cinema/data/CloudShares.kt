@@ -281,8 +281,10 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
                 val target = if (id.isBlank()) "root" to 1 else "dir" to path
                 val url = urlParams(baidu("share/list"),"uk" to owner,"shareid" to share,target,
                     "order" to "name","desc" to 0,"showempty" to 0,"num" to 200,"page" to page)
-                rows = json(url,referer + ("Cookie" to baiduCookie)).getJSONArray("list").objects()
-                next = if (page < 100 && rows.size == 200) (page+1).toString() else ""
+                val result = json(url,referer + ("Cookie" to baiduCookie))
+                val list = result.getJSONArray("list")
+                rows = list.objects()
+                next = if (page < 100) Servers.numberedDrivePage(result,page,list.length(),200) else ""
             }
             else -> error("Unexpected provider")
         }
@@ -359,17 +361,39 @@ internal class ShareBrowser(private val link: CloudShare, private val account: A
         val create = FormBody.Builder().add("path",target).add("isdir","1").add("block_list","[]").build()
         val folder = JSONObject(send(baidu("api/create"),credentials,create).text())
         if (folder.optInt("errno",-1) !in listOf(0,-8)) throw UserProblem("请先在个人网盘中创建「流光影院」目录")
-        val items = urlParams(baidu("api/list"),"dir" to target,"order" to "time","desc" to 1,"page" to 1,"num" to 200)
-        suspend fun matches() = json(items,credentials).getJSONArray("list").objects().filter { it.text("server_filename") == file.name }
-        if (matches().isNotEmpty()) throw UserProblem("目标目录内已有同名文件，请在个人网盘查看")
+        suspend fun findSaved(afterSubmit: Boolean): JSONObject? {
+            val seen = hashSetOf<String>()
+            var match: JSONObject? = null
+            fun incomplete(): Nothing = throw UserProblem("目标目录未能完整核对，请在个人网盘查看")
+            for (page in 1..25) {
+                val items = urlParams(baidu("api/list"),"dir" to target,"order" to "name","desc" to 0,
+                    "page" to page,"num" to 200)
+                val reply = json(items,credentials)
+                val list = reply.optJSONArray("list") ?: incomplete()
+                if (reply.text("errno") != "0" || list.length() > 200) incomplete()
+                for (i in 0 until list.length()) {
+                    val row = list.optJSONObject(i) ?: incomplete()
+                    val name = row.opt("server_filename") as? String ?: incomplete()
+                    val id = row.text("fs_id")
+                    if (name.isBlank() || !id.matches(numericId) || !seen.add(id)) incomplete()
+                    if (!name.equals(file.name,true)) continue
+                    if (!afterSubmit || match != null || name != file.name)
+                        throw UserProblem("目标目录内已有同名文件，请在个人网盘查看")
+                    match = row
+                }
+                if (Servers.numberedDrivePage(reply,page,list.length(),200,seen.size).isEmpty()) return match
+            }
+            incomplete()
+        }
+        findSaved(false)
         val save = FormBody.Builder().add("fsidlist","[${file.id}]").add("path",target).build()
         val url = urlParams(baidu("share/transfer"),"shareid" to share,"from" to owner,"bdstoken" to bds,"ondup" to "newcopy")
         val result = json(url, referer + ("Cookie" to baiduCookie),save,submit=file.id)
         if (result.optInt("errno",-1) != 0) throw UserProblem("网盘尚未确认转存")
         repeat(4) {
             delay(550)
-            val row = matches().singleOrNull()
-            if (row != null && row.optInt("isdir") == 0 && file.size > 0 && row.optLong("size") == file.size)
+            val row = findSaved(true)
+            if (row != null && row.optInt("isdir",-1) == 0 && file.size > 0 && row.optLong("size") == file.size)
                 return row.text("fs_id")
         }
         throw UserProblem("请在个人网盘查看转存的文件")

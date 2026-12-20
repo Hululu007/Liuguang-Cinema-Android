@@ -15,7 +15,8 @@ import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
 
-private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val page: SharedPage, val previous: Browsing? = null)
+private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val page: SharedPage,
+                       val previous: Browsing? = null, val cursors: FeedCursor = FeedCursor())
 
 @Composable internal fun ShareSheet(model: CinemaModel, request: ShareRequest) {
     val initial = request.address
@@ -139,29 +140,42 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
                 if (job == null) { reading = current.previous; message = "" }
             }
             val files = current.page.items.filter { it.file.directory || it.file.playable() }
-            if (files.isEmpty()) Hint("这一页没有可播放的媒体或文件夹")
-            else key(current.path) {
-                LazyColumn(Modifier.fillMaxWidth().heightIn(max = 324.dp)) {
-                    items(files,key = { it.file.id }) { entry ->
-                        val file = entry.file
-                        Entry(file.name, if (file.directory) "文件夹" else formatBytes(file.size),
-                            if (file.directory) Icons.Outlined.Folder else if (file.audio) Icons.Outlined.MusicNote else Icons.Outlined.PlayCircle) {
-                            if (job == null) {
-                                if (file.directory) operation {
-                                    val folder = current.api.list(entry)
-                                    withContext(Dispatchers.Main.immediate) { reading = Browsing(current.api,current.path + entry,folder,current) }
-                                } else { choice = entry; message = "" }
+            key(current.api,current.path) {
+                val list = rememberLazyListState()
+                val feed = rememberFeed(list)
+                Box(Modifier.fillMaxWidth().heightIn(max = 324.dp)) {
+                    LazyColumn(Modifier.fillMaxWidth().then(feed.input),list,
+                        contentPadding = PaddingValues(bottom=feed.bottomInset(0.dp))) {
+                        if (files.isEmpty()) item {
+                            if (current.page.next.isNotBlank()) FeedContinuation("本页没有可播放的媒体或文件夹",feed)
+                            else Text("没有可播放的媒体或文件夹",Modifier.padding(12.dp))
+                        }
+                        items(files,key = { it.file.id }) { entry ->
+                            val file = entry.file
+                            Entry(file.name, if (file.directory) "文件夹" else formatBytes(file.size),
+                                if (file.directory) Icons.Outlined.Folder else if (file.audio) Icons.Outlined.MusicNote else Icons.Outlined.PlayCircle) {
+                                if (job == null) {
+                                    if (file.directory) operation {
+                                        val folder = current.api.list(entry)
+                                        withContext(Dispatchers.Main.immediate) { reading = Browsing(current.api,current.path + entry,folder,current) }
+                                    } else { choice = entry; message = "" }
+                                }
                             }
                         }
                     }
-                }
-            }
-            if (current.page.next.isNotBlank()) Action("加载更多文件",enabled = job == null) {
-                operation {
-                    val more = current.api.list(current.path.lastOrNull(),current.page.next)
-                    val all = (current.page.items + more.items).distinctBy { it.file.id }
-                    val fresh = SharedPage(all,if (all.size == current.page.items.size) "" else more.next)
-                    withContext(Dispatchers.Main.immediate) { reading = Browsing(current.api,current.path,fresh,current.previous) }
+                    FeedNavigation(feed,current.page.next.takeIf { it.isNotBlank() },job != null,
+                        !authorizing && model.viewingShare === request,tvBack=false) {
+                        if (reading === current && job == null && currentSession()) operation {
+                            val more = current.api.list(current.path.lastOrNull(),current.page.next)
+                            val all = (current.page.items + more.items).distinctBy { it.file.id }
+                            withContext(Dispatchers.Main.immediate) {
+                                if (reading === current && currentSession()) {
+                                    val next = current.cursors.advance(current.page.next,more.next)
+                                    reading = Browsing(current.api,current.path,SharedPage(all,next),current.previous,current.cursors)
+                                }
+                            }
+                        }
+                    }
                 }
             }
         } else {
@@ -215,7 +229,7 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
             }
         }
         if (message.isNotBlank()) Text(message,color = palette.error)
-        if (target != null && target.link.provider != Provider.ALI && request.site != null &&
+        if (target != null && request.site != null &&
             model.catalog.siteGrant(request.site) != null && !saving && job == null && !incognito)
             TextButton({ model.managingSite = request.site }) { Text("管理本站账号") }
         if (target != null && request.useSite != null && !saving) {

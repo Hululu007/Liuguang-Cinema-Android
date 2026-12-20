@@ -5,7 +5,7 @@
 - `app/src/main/java/cn/liuguang/cinema` 下的 `CinemaModel` 管理导航、请求和片单。窗口布局、键位和焦点在 `ui`，播放会话、缓冲与预取在 `player`。
 - `data` 负责目录、记录、网盘和网络访问。受信任的目录组件在 `catalog` 的隔离进程运行。跨端配对、站点代读和同步在 `link`。播放、搜索或切换仓库前先取消过期任务，旧会话不能覆盖新选择。
 - 以目录返回的能力判断按钮和文件夹。独立 `action` 优先于 `cate` 对象和普通作品，不能用片名或共用的占位编号去重。仅在用户点击时分发。类型 3 回到原站点组件，类型 4 只访问当前接口的同源公网地址，禁止重定向、账户头和自动重发。不要把操作内容、配置或授权数据传给配对设备。
-- `CatalogCommandsTest` 覆盖同名作品、重复占位编号、无编号动作、非法指令和同源限制。隔离游客包上的 `WebMediaDeviceTest` 只连接模拟器内部的回环服务。使用 `DirectoryInventoryDeviceTest#scenarios` 的 `-e cardShapes 1` 选项可复查目录字段分布，只查询首页和分类，不触发详情、播放器和动作。只记录封闭的字段名、类型和数量。音乐、有声书及广播按音频缓冲、持续推进、停顿和跳时复验，不要求视频帧。
+- `CatalogCommandsTest` 覆盖同名作品、重复占位编号、无编号动作、非法指令和同源限制。使用空账号的独立调试包 `cn.liuguang.cinema.qa.debug`，其中 `WebMediaDeviceTest` 只连接模拟器内部的回环服务。使用 `DirectoryInventoryDeviceTest#scenarios` 的 `-e cardShapes 1` 选项可复查目录字段分布，只查询首页和分类，不触发详情、播放器和动作。只记录封闭的字段名、类型和数量。音乐、有声书及广播按音频缓冲、持续推进、停顿和跳时复验，不要求视频帧。
 - `app/src/main/assets/tokens.json` 与[电脑端设计文档](https://github.com/binchen6/Liuguang-Cinema/tree/main/docs/项目经验/专题/多端设计)一起维护。布局要分别验证点播空仓、仅直播、已导入点播三种状态。只用示例仓库和自己获准使用的测试媒体。
 - 不要提交账号、接口密钥、测试数据、下载文件和签名材料。排查时先去掉 URL 参数、请求头、配对信息、用户路径和媒体标题。
 
@@ -33,13 +33,17 @@
 
 ### 七仓抽测范围
 
+以下两组均为旧版抽测，不能用作 3.2.0 的通过数。复验时按当轮清单逐仓、逐站记录尝试数和成功数，清单变化、复测与仓外样本单列。按[目录兼容验证](qa/目录兼容验证.md)区分组件加载、首页、分类、筛选、搜索、详情、分集和设置交互。按[媒体响应分流验证](qa/媒体响应分流验证.md)区分原站返回地址、实际媒体响应和解码。视频需要同时观察出帧、音频输出与进度推进，纯音频另记。
+
 七仓历史索引包含 636 个入口，按站名和用途筛出 165 个主站候选。跨轮次曾取得播放地址的有 121 个，实际渲染视频帧并输出音频缓冲的有 113 个。同一轮有推荐、刷新、分类、搜索、详情、选集、地址和音画，且进度推进至少一秒、未记到解码失败的有 64 个。
 
 另一次在备用机重读 639 个入口，每仓另抽 3 个。21 个样本中 19 个返回首页或分类，13 个返回地址，11 个观察到音画。两组样本有重叠，不能相加。结果只反映当时的选片、线路和账号状态。纯音乐检查音频，工具和登录入口检查交互。短测不代表完整观看或全部站点可用。
 
 ## 网盘分片与电视推送
 
-用 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.TvPushServerTest` 验证实际回环 HTTP。分片样本使用固定随机种子，避免对齐偏移时文件头和目标分片恰好相同。覆盖错误的 200、206、分片截断与超长、版本变化、探测失败、前缀已发送后的回退、乱序完成、缓冲区复用，以及读端离开后取消阻塞请求和释放额度的时机。
+WebDAV 与网盘预读的设置值、常见边界、受控样片命令及实测数据见 [WebDAV 与网盘并行读取](qa/WebDAV与网盘并行读取.md)。`CloudSettings` 以连接数和单块上限识别预设，预读策略沿用已有的开关与数值参与偏好同步。复测保守、稳定、激进、自定义和恢复默认，保留旧版自定义组合。另查播放器缓冲倍数、单连接、无版本标识、原站忽略范围、跨域重定向和切集取消。协议回环、模拟器与真机解码分别记录。
+
+用 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.CloudPlaybackTest --tests cn.liuguang.cinema.CloudRangeProxyTest --tests cn.liuguang.cinema.DavReadAheadTest --tests cn.liuguang.cinema.TvPushServerTest` 验证实际回环 HTTP。分片样本使用固定随机种子，避免对齐偏移时文件头和目标分片恰好相同。覆盖错误的 200、206、分片截断与超长、版本变化、探测失败、前缀已发送后的回退、乱序完成、缓冲区复用，以及读端离开后取消阻塞请求和释放额度的时机。
 
 当上游忽略非零 Range 并以未声明长度的 200 返回整文件时，只有验证强 ETag 一致后才沿用探测长度。从文件开头顺序跳到目标偏移，只返回请求区间。小范围读完再发头，末尾校验截断或超长。重复版本头或相互矛盾的 Content-Type 不能作为拼接依据。电视端接收成功后的导入由当前应用会话处理，避免关闭扫码页时丢失已接受的任务。
 
@@ -49,11 +53,18 @@
 
 ## 弱网、画质与账号边界
 
+- 用 `./qa/Test-Hfr.ps1 -Serial $serial -Case fixed,weak` 分别测固定的 240、480、720 三档和限速下的自动切换。固定组记录视频帧、音频输出、实际推进和轮询最大间隔，自动组同时检查换档和再次缓冲。`-e diagnoseStall 1` 只在合成视频测试的界面连续超过 1.1 秒未响应时限量采集主线程和播放线程的方法名。模拟器硬件解码器和手机硬件解码器结果须分别报告。
 - 对隔离回归包运行 `./qa/Test-Hfr.ps1 -Serial $serial -Case baseline,normal,burst,scarce`。记录实际刷新率、播放帧、渲染丢帧、跳帧、音频欠载和缓冲次数。额定刷新率不能替代实际帧数。对比关闭和开启弱网优化的快网组，再核对短时抖动、持续带宽不足和恢复。不要代用户修改系统刷新率。
 - 另用无账号游客包运行 `./qa/Test-Hfr.ps1 -Serial $serial -Case reject`。分别验证拒绝、慢请求取消、错误内容回退和成功切换。两类测试各自复用对应素材和端口，不可同时占用同一端口。
-- `VaultDeviceTest` 用临时存储校验关联范围、账号更换、单站解除、全局退出与偏好修改时间。测试不读取真实 Cookie。对已授权的回归包，可为 `LoginFlowDeviceTest#authorizedBiliSources` 指定 `-e verifiedPlayback 1 -e verifyIndex 1 -e pinStart 1`，核对指定档起播、手动换档和回到自动时的实际帧与音频解码器。视频输入格式可以早于画面数秒改变，验收须等帧回调并同时核对欠载与再缓冲。`player.VideoSwitchDeviceTest` 还覆盖合并音轨 ID、首字节耗时缺测时的缓冲计算、失败通知去重与旧会话隔离。
+- `VaultDeviceTest` 用临时存储校验代查与显式组件凭证复用、同仓同摘要批量授权、账号更换、单站解除、全局退出与偏好修改时间。旧代查授权不得自动提供明文；关联存储不包含 Cookie。测试只使用合成凭证，不读取真实 Cookie。对已授权的回归包，可为 `LoginFlowDeviceTest#authorizedBiliSources` 指定 `-e verifiedPlayback 1 -e verifyIndex 1 -e pinStart 1`，核对指定档起播、手动换档和回到自动时的实际帧与音频解码器。视频输入格式可以早于画面数秒改变，验收须等帧回调并同时核对欠载与再缓冲。`player.VideoSwitchDeviceTest` 还覆盖合并音轨 ID、首字节耗时缺测时的缓冲计算、失败通知去重与旧会话隔离。
 
 ## 账号与游客分开复验
+
+先按[组件账号验证](qa/组件账号验证.md)核对仓库、组件摘要、服务、账号与授权方式。分别测试「优先使用本站的播放方案」默认开启和主动关闭。前者由站点先处理分享和磁力，后者复测可由应用处理的未关联分享和磁力，并确认 UC 与明确授权的线路仍交给站点。另测[宿主网盘直连](qa/宿主网盘直连验证.md)。每种入口分别记录所选分集、媒体响应和解码结果。
+
+按[脚本代查](qa/脚本授权代查验证.md)验证手动进入、设置操作和原词原页搜索，排除预加载、远端调用和旧授权。内置 B 站的[媒体库复验](qa/B站媒体库验证.md)须区分登录后的只读合并与额外授权的写入。使用受控回复验证写入，不允许为回归改动真实收藏和观看记录。
+
+若实机已有的站点测试包不是空白，不清空它。联动开发可用 `-PisolatedQa=siteLink` 构建独立的 `cn.liuguang.cinema.sitelinkqa.debug` 及其测试包；七仓场景仍要求 `physicalQa=1`、无账号、无绑定和临时存储。原站点测试包、主应用与账号测试包均保留。切换变体后重新构建成对 APK 并核对元数据。
 
 手机上的回归包已有登录数据时，用 `-PisolatedQa=inventory` 分别构建 `:app:assembleDebug :app:assembleDebugAndroidTest`，安装前核对包名为 `cn.liuguang.cinema.inventoryqa.debug` 及其测试包。不要卸载或清空已有的账号包。两种变体共用构建输出路径，切换后重新检查 APK 元数据。原生目录和模拟器复验使用无账号、未配对的数据目录。
 
@@ -61,11 +72,17 @@
 
 ## 目录回调与连续直播
 
-运行 `node qa/test-directory-search.mjs` 可在离线环境核对实际脚本桥接的表单、JSON、显式请求头、签名地址、数字直播房间的取号表达式和搜索结果。需要使用项目已有的 Node.js。另跑 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.LocalProxyEndpointTest --tests cn.liuguang.cinema.SpiderProxyServerTest --tests cn.liuguang.cinema.ProxyFrameTest --tests cn.liuguang.cinema.ProxyStreamTest --tests cn.liuguang.cinema.DetailIdentityTest`。
+运行 `node qa/test-directory-search.mjs` 可在离线环境核对实际脚本桥接的默认对象与箭头工厂、普通工厂、类、`__jsEvalReturn`、表单、JSON、显式请求头、签名地址、数字直播房间的取号表达式和搜索结果。构造或工厂异常不得重复初始化。需要使用项目已有的 Node.js。另跑 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.LocalProxyEndpointTest --tests cn.liuguang.cinema.SpiderProxyServerTest --tests cn.liuguang.cinema.ProxyFrameTest --tests cn.liuguang.cinema.ProxyStreamTest --tests cn.liuguang.cinema.DetailIdentityTest`。
 
-普通分片必须核对预告长度，单片不超过 16 MiB。组件的本地地址只可作为当前站点的回调指令。直播需用完整 FLV 头确认，不能只信 MIME。检查播放器提前退出、切换来源、撤销授权、上游中断和下一次请求。专用空白设备的 `DirectoryInventoryDeviceTest#scenarios` 配合 `-e decode 1 -e line 0 -e sampleMs 68500` 可将单个样本延长至 68.5 秒，跨过普通目录响应超时和套接字空闲检查。只在已授权且不计流量的网络上使用，记录视频帧、音频缓冲和实际推进时间。
+另跑 `./gradlew.bat --offline -PisolatedQa=true :app:testDebugUnitTest --tests cn.liuguang.cinema.DirectoryMediaTest`。用回环代理核对完整 GET、HEAD、开放范围、指定起止范围、后缀与越过文件末尾的请求。组件返回 200 时按完整响应处理。206 必须匹配播放器请求，核对起止位置、总长度和实际字节数。拒绝多范围、重复或冲突的长度头、错位分片与未知总长度的后缀请求。
+
+普通有限帧上限为 16 MiB。可信本机组件的大媒体流走可取消管道。非零偏移可能从任意字节开始，不能按 `#`、`[`、`{`、`<` 判断为文本或重写片段。以 `#` 开头的 17 MiB 非零偏移响应须能整段读完。另测小帧的字节保真、完整 HLS 清单的代理地址改写和取消后重新定位。用 [目录组件复验](qa/目录兼容验证.md)中的原生窗口用例补验跨进程读取。
+
+组件的本地地址只可作为当前站点的回调指令。直播需用完整 FLV 头确认，不能只信 MIME。仅在 200 响应的 9 字节直播头已核实时清除旧长度、旧范围，并兼容 FLV 类型别名。完整 HLS 改写后重新计算输出长度。检查播放器提前退出、切换来源、撤销授权、上游中断和下一次请求。专用空白设备的 `DirectoryInventoryDeviceTest#scenarios` 配合 `-e decode 1 -e line 0 -e sampleMs 68500` 可将单个样本延长至 68.5 秒，跨过普通目录响应超时和套接字空闲检查。只在已授权且不计流量的网络上使用，记录视频帧、音频缓冲和实际推进时间。
 
 ## 订阅与播放复验
+
+用 `LiveImportTest`、`RepositoryInputTest` 核对 M3U、TXT、JSON、直播分组和同频道多线路。分别用网络列表、粘贴文本、本地选择的文件检查相对地址、重复频道、私有路径和 HLS 媒体清单误判。脚本另按 [UZ 视频扩展验证](qa/UZ视频扩展验证.md)复验，清单导入、用户授权、沙箱返回条目和实际出画分开记录。
 
 `SearchProgressTest` 检查目录冷启动、翻页和取消。在最多两个站点的首轮搜索里，只有本地目录的第一页超时才可在原并发限制下追加一次 2.8 秒的请求。重试过程仍由原查询持有，切仓、切词或更换范围会取消。结果页从全屏或小窗返回时核对状态栏反差、当前来源及其进度。
 
@@ -79,7 +96,15 @@
 
 ## 偏好迁移与设备联动
 
+配套 Windows 3.2.0。按[联动进度验证](qa/联动进度验证.md)分别核对局域网、USB 和仅经典蓝牙。检查新配对、保留旧选择、单向与双向授权、打开记录、切集、断线恢复及无痕。连接成功后另测浏览、互动、解析和实际播放。仅局域网或 USB 可测试用户单独允许的媒体转发。
+
+目录联动新增卡片类型时，复验 `LinkedBrowseTest`、`NativeShelfCardsTest`、`DetailIdentityTest` 和 `LinkedEpisodeTest`。`browseCards` 由电脑握手提出，手机按已授权站点确认。无编号推荐只共享显示信息，文件夹使用独立只读句柄，详情身份只取手机保留的原始卡片。站点交互仍须单独授权。详见[目录兼容验证](qa/目录兼容验证.md#联动目录卡片)。
+
+联动原生入口用 `phoneEntry` 协商。按[原生窗口接力](qa/目录兼容验证.md#联动原生窗口接力)分别验证协议、手机前台提示和组件实际保存。回归要包括旧端兼容、无标签内嵌表单、二维码、拒绝、断开和取消后重放。仅收到手机接手回执时，不能认定设置保存成功。
+
 `LinkedChoices` 校验通用字段。`pref.v2.<id>` 的值为带 `value` 与 `at` 的记录，按字段记录 UTC 毫秒，时间偏移按毫秒、比例按小数传输。显式重置用 `~` 表示。作品的重排和跳过时间单独核对。用 `PreferenceInteropTest` 比较 `app/src/test/resources/preferences-v2.txt` 与 Windows 同名测试数据，复验旧值迁移、同时间戳、多次同步、断线重连和正在编辑的滑动条。用户凭据、系统权限、脚本信任与实际媒体文件均不进入偏好数据。
+
+联动人验单独跑 `LinkedBiliReviewTest`、`LinkInteropTest` 和 [VerificationDeviceTest](qa/组件账号验证.md#b-站官方验证与复用)。Windows 配套运行 `scripts/test-site-link-jvm.ps1`，单独 JVM 报告中的跳过不计为协议通过。核对同一会话合并请求、手机主动打开、过期、授权变化、断线后旧网页退出，电脑仅获得封闭的状态，禁止发送网页、凭据或验证码。登录过期、内容权限和人工验证应分别给出处理方法。
 
 ## 在本地验证
 
@@ -113,9 +138,14 @@ adb -s $serial shell am instrument -w -r -e catalog 1 -e class cn.liuguang.cinem
 | `ExternalMediaDeviceTest` | 无参数 | 核对外部授权视频的显示名称，媒体不存在时使用通用标题。API 29 以上还验证慢查询、取消和媒体库临时条目回收 |
 | `DiscDeviceTest` | `-e disc 1` | EXO、IJK 播放本地文档与 HTTP 分段镜像，跨区段定位。本地临时文档用例需要 API 29 及以上 |
 | `PlayerDeviceTest` | `-e media 1` | 解码、切换、定位、倍速、断网、离线和关闭。长稳态和姿态输入另有独立开关 |
+| `PlayerDeviceTest#davBuffersAndSeeks` | `-e media 1`，实体机另加 `-e physicalQa 1`，用独立传输验收包和 41791 样片服务 | [WebDAV 限速回环对照](qa/WebDAV与网盘并行读取.md)分别记录首帧、播放余量、跳转恢复、音视频输出及上游并发 |
+| `PlayerDeviceTest#inAppVideoAndPerEpisodeComments` | `-e media 1`，使用独立游客包和 41791 样片服务 | [应用内小窗与分集弹幕](qa/应用内小窗验证.md)检查画面与进度、暂停、恢复、关闭、切集和禁用小窗。系统画中画另测 |
 | `SettingsFlowDeviceTest` | `-e settingsMode Small`，另测 `Phone`、`Tablet`、`Tv`，`-e enlarge 1` 使用 125% 字号 | 各自固定模拟器的空白 QA 包。检查 24 个分组、逐行文字边界、跨页定位、左栏与内容的焦点往返。仅测试游客可加 `-e screens 1` |
 | `PlayerDeviceTest#unmarkedLiveWindowAndVodResume` | `-e media 1` | 本地滚动 HLS 的最早分片返回 410，验证无直播标记、点播续播、过期进度再进直播 |
 | `VideoMenuDeviceTest` | `-e videoMenu 1` | 播放菜单按钮、暂停意图、实际渲染视图和测试色条 |
+| `RemoteDeviceTest` | `-e remote 1`，使用横屏 SDK 隔离游客包和 41791 样片服务 | [电视遥控器验证](qa/电视遥控器验证.md)覆盖字幕、弹幕、长按和微调、分栏全屏、小窗恢复、选集与换台。另用 `RemotePlaybackTest` 检查时间步进和设备识别 |
+| `FeedDeviceTest` | `-e feed 1`，使用独立调试包，不需要目录服务 | [信息流与回顶验证](qa/信息流与回顶验证.md)覆盖短页滑动、请求计数、回顶和电视焦点。用 41792 目录服务另测实际页面 |
+| `ReadingDeviceTest`、`OfflineMediaDeviceTest` | 使用获准的独立调试包，按阅读记录选择测试分支 | [首次阅读与离线播放](qa/首次阅读与离线播放.md)覆盖前台倒计时、即时拒绝、协议更新、桌面组件清理、本地文件确认、静态和动态 DASH、恢复联网时丢弃已取消的操作 |
 | `TelevisionDeviceTest` | `-e systemTv 1` 验证自动识别。宽屏 AOSP 隔离游客包可用 `-e tvMode 1` | 从空配置按方法验证。后者由设置进入 TV 布局，只在专用模拟器识别并关闭系统首次全屏教学。检查 1080p 浅色与 720p 深色大字。九键确认、混输、歧义、演职员预览、菜单范围、结果回焦均须检查发起请求次数。标题与选源提示逐行核对末字和可见边界 |
 | `PictureDeviceTest` | `-e picture 1` | 合成片、显示能力与路径判断、开关切换及输出帧，需先准备下文中的文件 |
 | `ExternalPlayerDeviceTest` | `-e picture 1` | Android 10 及以上由独立测试 APK 接收视频，检查内容授权、起播位置及返回暂停状态 |
@@ -137,7 +167,7 @@ Android 8 的大记录回归使用系统 Keystore。密文继续使用 v1 的 12
 
 电视搜索用例依赖本地目录与媒体样例。分别运行 `TelevisionDeviceTest#searchWithNineKeys`、`#immediateImeInitialsAndMixedSpelling`、`#confirmInputAndSearch`、`#menuScopeAndAmbiguousInitials`、`#fourthLetterAndEditing`、`#remoteHistoryAfterScroll` 和 `#searchUsingRemote`。核对请求次数、系统输入法、返回、跨站复用和首个结果焦点。用 `DT` 验证真实片单的预测海报可直达详情，返回后焦点停在原卡片，上键回到候选词。确认前两个站点都不应接到搜索，确认后各有一次。另用 `HomeDeviceTest#automaticRoutesRecoverMissingUrlAtTheMatchingEpisodeOnly`（`-e catalog 1 -e media 1`）核对手动、自动、进度、清晰度和出帧。用 `PlayerEnvelopeTest`、`RouteRecoveryTest`、`TitlePronunciationsTest`、`TvKeypadTest`、`CatalogMemoTest`、`DirectoryProtocolTest`、`OpeningShelfTest` 检查发音、分类、账号和缓存边界。
 
-目录兼容检查用 `DirectoryCompatibilityTest` 和 `PublicLookupTest`。同时检查首页主列表、补充推荐和分类。只有状态提示的结果不能作为影片，仍然有效的分类和筛选要保留。对同名等长的原生库换版及同长度 ZIP 损坏分别复测。网络检查应实际构建加密 DNS 客户端，核对独立目录进程、对端隔离进程和默认系统解析的边界。
+目录兼容检查用 `DirectoryCompatibilityTest` 和 `PublicLookupTest`。原生库另跑 `LinkedDeviceTest#nativeDirectoryLibrary`、`#nativeLibrarySurvivesTwoRepositoriesAndSessionRecreation` 与 `#nativeLibraryCanUseMatchingHostDependenciesOutsideRepository`，在同一实机进程核对单仓、双仓同库及清理会话后重读。会话专属只读 ZIP 映像使用内容校验缓存，结束后只回收本次副本；实机拒绝硬链接时不修改系统保护。`.so.数字` 依赖保留，ABI、缺库、符号、JNI、命名空间和格式错误须分别说明。同时检查首页主列表、补充推荐和分类。只有状态提示的结果不能作为影片，仍然有效的分类和筛选要保留。对同名等长的原生库换版及同长度 ZIP 损坏分别复测。网络检查应实际构建加密 DNS 客户端，核对独立目录进程、对端隔离进程和默认系统解析的边界。
 
 拼音索引在 `app/src/main/resources/cinema/mandarin.tsv`，来源和许可见 [第三方组件](THIRD_PARTY.md)。只在维护数据时运行 `./scripts/New-MandarinIndex.ps1`，脚本复用已校验的本地 Unihan 压缩包。普通构建无需下载或重复生成。发布前核验 APK 中的表和许可。
 
@@ -176,11 +206,11 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 - 先启动本地目录服务，在模拟器中导入测试仓库。关闭应用，在模拟器上断开唯一的网络，再冷启动。首次读取应出现「网络已断开，恢复连接后自动重试」。重新连接，确认目录请求只增加一次，仓库、搜索、详情与播放计数不变。
 - 仅当直连站点读取首页或新分类遇到连接错误，且系统没有默认网络时，才登记本次失败。HTTP 403、503、证书、内容格式、授权错误以及追加分页保留手动重试。Android 3.0 的正式包在断网冷启动后仍需手动重试。
 - 只有点播页在前台时才监听[默认网络变化](https://developer.android.com/develop/connectivity/network-ops/reading-network-state)。安卓 8 起用链路属性回调确认地址可用，等待 650 毫秒避开瞬时抖动。局域网目录可以在没有公网验证的网络上恢复。回调里不调用同步网络查询。网络恢复、手动刷新、切源和退出前台均撤销监听。
-- 恢复前核对当前页面、仓库版本、站点实例和授权。断开时先切到「我的」，恢复连接不应在后台取片单。回到点播页才补一次。再次断开并换站后只应出现新站结果。等待时更改共享设置，提示应立即切换为手动重载，恢复后不发旧请求。页面重新测量也不能自动续读第二页，用户向上滑动到列表尾部或点「加载下一页」后才继续翻页。对照「失效目录」返回的 HTTP 503，不应进入自动重试。
+- 恢复前核对当前页面、仓库版本、站点实例和授权。断开时先切到「我的」，恢复连接不应在后台取片单。回到点播页才补一次。再次断开并换站后只应出现新站结果。等待时更改共享设置，提示应立即切换为手动重载，恢复后不发旧请求。页面重新测量也不能自动续读第二页。用户向上滑动到列表末段后才继续翻页，电视用方向键向下浏览列表或向右浏览片架。对照「失效目录」返回的 HTTP 503，不应进入自动重试。
 
 ## 覆盖升级与检查更新
 
-- 公开前用 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom` 核对[包名、签名与版本](https://developer.android.com/google/play/app-updates)。3.0.6 的基线是上个正式版 3.0.3，版本码应从 `30003` 升到 `30006`。不能用调试包验证升级。
+- 公开前用 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom` 核对[包名、签名与版本](https://developer.android.com/google/play/app-updates)。3.2.0 的基线是上个正式版 3.0.6，版本码应从 `30006` 升到 `30200`。不能用调试包验证升级。
 - 在固定的手机、电视只读测试实例中，安装上个正式版并记录 UID、首次安装时间。导入测试仓，收藏一部影片，播放非首集，暂停后记下线路、集号和进度。另测一项非默认设置。联动复验使用独立电脑配置，配对后先停止同步，避免重建数据。
 - 用 `adb -s $serial install -r $apk` 在同一 Android 用户下覆盖安装已校验的草稿 APK。不要卸载、清数据、恢复备份或重新导入。核对 UID、首次安装时间、版本码和本地数据，恢复网络后检查目录、续播和自动重连。仅保留脱敏结果。
 - 公开后从保留旧版的独立实例打开「我的 → 关于流光影院 → 检查更新」，核对目标版本、发布页、下载与系统安装器。新版再次检查不应提示升级。域名解析受限时核对备用 DNS。另用 `ExternalMediaDeviceTest` 检查文件名、超时、删除与取消后的旧结果。
@@ -194,13 +224,13 @@ Linux 构建复用 Gradle 依赖缓存。CI 限制为两个工作线程，Gradle
 1. 核实远端分支与标签，更新 `versionName`、`versionCode`、版本说明、原生依赖表及摘要。主分支的[构建工作流](.github/workflows/release.yml)需通过。确认新标签尚不存在后建立同名正式版草稿，保留空附件。
 2. 为已验证的提交推送新标签。标签构建会核对草稿、重新构建并校验 APK。下载当前提交的 `Android-verified-<SHA>` 归档，逐项比对 `commit.txt`、未签名 APK 与 SHA-256。签名密钥不进入 CI。
 3. 在维护者的 Windows 账户下用 PowerShell 7.4 运行下方脚本。首发创建全新身份时才传 `-Initialize`。同一应用后续升级必须保留原签名。密钥存放在用户目录的 `.android/Liuguang-Cinema-Android-release`，密码由 Windows 当前账户的 DPAPI 保护。该密文依赖原用户配置，单独复制到另一台设备不能保证可恢复。由密钥所有者另行制作、验证受保护的离线备份。
-4. 用 `Test-ReleaseApk.ps1 -Signed` 核对新旧系统的证书一致。补丁版本用 `-UpgradeFrom` 传入已核验的上一个正式 APK。构建工具 37 的指纹行前缀按签名方案变化。只匹配证书摘要，不能用公钥摘要代替。验证官方包时传入首页公布的签名指纹 `-ExpectedCertificate`。若缺少本地指纹文件，先从已确认的原始签名包和保管的签名证书核对身份，勿重新初始化密钥。
+4. 用 `Test-ReleaseApk.ps1 -Signed` 核对新旧系统的证书一致。用 `-UpgradeFrom` 传入已核验的上一个正式 APK。构建工具 37 的指纹行前缀按签名方案变化。只匹配证书摘要，不能用公钥摘要代替。验证官方包时传入首页公布的签名指纹 `-ExpectedCertificate`。若缺少本地指纹文件，先从已确认的原始签名包和保管的签名证书核对身份，勿重新初始化密钥。
 5. 上传经过签名验证的 APK、原生组件源码包及每个文件的 SHA-256。重新下载草稿附件，确认文件大小和摘要。核对签名证书，在手机与电视测试启动和媒体播放。验证完成后才能公开，复查标签、下载链接和应用内更新检查。失败时保留草稿与日志，不覆盖已推送的标签。
 
 ```powershell
-./scripts/Sign-ReleaseApk.ps1 -Tag v3.0.6 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.0.6.apk
-./scripts/Test-ReleaseApk.ps1 -Tag v3.0.6 -Signed -Apk ./build/Liuguang-Cinema-Android-3.0.6.apk `
-    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.3.apk `
+./scripts/Sign-ReleaseApk.ps1 -Tag v3.2.0 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.2.0.apk
+./scripts/Test-ReleaseApk.ps1 -Tag v3.2.0 -Signed -Apk ./build/Liuguang-Cinema-Android-3.2.0.apk `
+    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.6.apk `
     -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
-./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.0.6-native-sources.zip
+./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.2.0-native-sources.zip
 ```

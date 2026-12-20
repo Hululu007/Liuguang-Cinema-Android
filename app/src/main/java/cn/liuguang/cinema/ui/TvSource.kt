@@ -15,7 +15,6 @@ import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.input.key.*
 import androidx.compose.ui.platform.*
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
@@ -53,10 +52,8 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
     Box {
         Row(width.heightIn(min=48.dp).widthIn(min=48.dp).zIndex(if (lit) 2f else 0f).testTag("tv-source").onFocusChanged { over=it.isFocused }
             .tvConfirm(true,site,choose,refresh)
-            .onPreviewKeyEvent {
-                if(it.key!=Key.DirectionDown) false
-                else { if(it.type==KeyEventType.KeyUp && !it.nativeKeyEvent.isCanceled) choose(); true }
-            }.graphicsLayer { scaleX = grow; scaleY = grow }
+            .tvRelease(site,enabled=!model.picker,accepts={ it==NativeKey.KEYCODE_DPAD_DOWN },action=choose)
+            .graphicsLayer { scaleX = grow; scaleY = grow }
             .then(if (lit) Modifier.border(3.dp, day.lightTrack.copy(.78f), glassPill) else Modifier)
             .clip(glassPill).background(if(lit) pearl else ink.copy(.28f))
             .border(1.dp, if (lit) pearl else pearl.copy(.18f), glassPill)
@@ -100,6 +97,9 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
     val headings = remember { FocusRequester() }
     val sites = remember(repo,filter) { repo?.sites.orEmpty().filter { it.name.contains(filter,true) } }
     val initial = remember(sites,active) { sites.indexOfFirst { it.hash==active }.coerceAtLeast(0) }
+    // Returning from the repository column must target a mounted row. The
+    // originally selected site may have left the lazy viewport many rows ago.
+    var preview by remember(repo?.id,filter,sites,active) { mutableIntStateOf(initial) }
     val target = if (sites.isNotEmpty()) row else headings
     fun refresh(r: Repository) {
         if (!model.busy && r.origin.web()) model.picker=false
@@ -108,28 +108,32 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
     CinemaSheet("切换片源",{ model.picker=false }) {
         val siteState = key(repo?.id,filter) { rememberLazyListState(initial) }
         LaunchedEffect(Unit) {
-            if(tv) { withFrameNanos {}; if (!runCatching { target.requestFocus() }.getOrDefault(false)) group.requestFocus() }
+            if (tv) {
+                withFrameNanos {}
+                if (model.picker && !runCatching { target.requestFocus() }.getOrDefault(false))
+                    runCatching { if (repo == null) headings.requestFocus() else group.requestFocus() }
+            }
         }
         LaunchedEffect(editing) { if (editing && tv) field.requestFocus() }
         Row(Modifier.fillMaxWidth().heightIn(max=520.dp).weight(1f,false)
-            .testTag("large-source").onPreviewKeyEvent {
-                if (!tv || it.nativeKeyEvent.keyCode!=NativeKey.KEYCODE_MENU || repo==null) false
-                else { if(it.type==KeyEventType.KeyUp && !it.nativeKeyEvent.isCanceled) {
-                    model.picker=false; model.go(Screen.Sources)
-                }; true }
+            .testTag("large-source").tvRelease(repo?.id,enabled=tv && repo!=null && model.picker) {
+                model.picker=false
+                model.go(Screen.Sources)
             },horizontalArrangement=Arrangement.spacedBy(14.dp)) {
             Column(Modifier.weight(.38f)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text("仓库",Modifier.weight(1f),fontWeight=FontWeight.SemiBold,style=typography.titleMedium)
+                    if (tv && repo != null && repo.origin.web()) Tool(Icons.Outlined.Refresh,"刷新当前仓库") { refresh(repo) }
                     if (tv) Tool(Icons.Outlined.QrCode2,"扫码推送") { model.picker=false; model.promptTvPush = true }
                     Tool(Icons.Outlined.Tune,"管理仓库") { model.picker=false; model.go(Screen.Sources) }
                 }
-                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=repos,
+                FeedList(Modifier.fillMaxWidth().weight(1f),state=repos,tvBack=false,
                     contentPadding = PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     items(items,key={ it.id }) { r ->
                         fun enter() {
                             if(repo?.id!=r.id) id=r.id
-                            else if(tv) target.requestFocus()
+                            else if (tv && !runCatching { target.requestFocus() }.getOrDefault(false))
+                                headings.requestFocus()
                         }
                         val selected = repo?.id==r.id
                         Column(Modifier.fillMaxWidth().heightIn(min=58.dp)
@@ -146,7 +150,7 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
                         }
                     }
                 }
-                if(tv) Text("长按确定刷新",Modifier.padding(top=10.dp),style=typography.labelMedium,color=palette.onSurfaceVariant)
+                if(tv) Text("菜单键管理仓库",Modifier.padding(top=10.dp),style=typography.labelMedium,color=palette.onSurfaceVariant)
             }
             Column(Modifier.weight(.62f)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
@@ -157,18 +161,20 @@ internal fun CinemaModel.refreshFromRemote(repo: Repository) {
                         Icon(if(editing) Icons.Outlined.Close else Icons.Outlined.Search,if(editing) "取消筛选" else "按站名筛选")
                     }
                 }
-                LazyColumn(Modifier.fillMaxWidth().weight(1f).focusGroup(),state=siteState,
+                FeedList(Modifier.fillMaxWidth().weight(1f),state=siteState,tvBack=false,
                     contentPadding = PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
                     itemsIndexed(sites) { i, site ->
                         val used=site.hash==active
-                        Box(Modifier.then(if (i==initial) Modifier.focusRequester(row) else Modifier).focusProperties { left=group }) {
+                        Box(Modifier.then(if (i==preview) Modifier.focusRequester(row) else Modifier)
+                            .onFocusChanged { if (tv && it.hasFocus) preview = i }
+                            .focusProperties { left=group }) {
                             Entry(site.name,when {
                                 used -> "使用中"
                                 !model.catalog.authorized(site) -> if (site.requiresDirectory) "确认启用" else "没有可读目录"
                                 site.offersSearch -> "可搜索"
                                 else -> "仅浏览"
                             },if(used) Icons.Outlined.CheckCircle else Icons.Outlined.Movie) {
-                                if (model.catalog.find(site.hash) === site) model.chooseSite(site)
+                                if (model.catalog.find(site.hash) === site) model.chooseSite(site,explicit=true)
                             }
                         }
                     }

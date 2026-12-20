@@ -8,6 +8,9 @@ import androidx.test.platform.app.InstrumentationRegistry
 import cn.liuguang.cinema.catalog.DirectoryForeground
 import cn.liuguang.cinema.catalog.componentId
 import cn.liuguang.cinema.catalog.DirectoryGesture
+import cn.liuguang.cinema.catalog.DirectoryPlayerProbe
+import cn.liuguang.cinema.catalog.DirectoryGapProblem
+import cn.liuguang.cinema.catalog.DirectoryReadProblem
 import cn.liuguang.cinema.catalog.ScriptBundle
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.catalog.WebMediaObserver
@@ -18,6 +21,8 @@ import kotlinx.coroutines.sync.withPermit
 import cn.liuguang.cinema.catalog.requiresDirectory
 import cn.liuguang.cinema.catalog.settingsDirectory
 import cn.liuguang.cinema.ui.SpiderActionParser
+import cn.liuguang.cinema.ui.SpiderActionRequest
+import cn.liuguang.cinema.ui.requiresClient
 import org.json.JSONObject
 import org.json.JSONArray
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -59,14 +64,23 @@ class DirectoryInventoryDeviceTest {
             !vault.flag("link.enabled") && vault.string("bili.session").isBlank())
     }
 
-    // Describe the shape of a failed response without serializing IDs, titles, URLs, cookies or codes.
+    // Use the worker's closed fault code. Free text can contain e.g. advice
+    // to check the device ABI even when the only evidence is an empty pipe.
+    private fun reason(error: Exception): String {
+        if (error is DirectoryReadProblem) return "DIRECTORY " + error.fault.name
+        return (error as? UserProblem)?.message?.takeIf {
+            it.matches(Regex("[\u4e00-\u9fff A-Za-z0-9，。·（）]{1,80}"))
+        }.orEmpty()
+    }
+
     // Read at most the ELF header, and only report ABI counts. No component
     // code is executed by this check. Never print a filename or an identifier.
     private fun librarySummary(file: File): String {
         val counts = sortedMapOf<String,Int>()
+        val library = Regex("""[^\p{C}/\\]+\.so(?:\.\d+)*""",RegexOption.IGNORE_CASE)
         java.util.zip.ZipFile(file).use { zip ->
             for (entry in zip.entries().asSequence().take(12000)) {
-                if (entry.isDirectory || !entry.name.endsWith(".so",true)) continue
+                if (entry.isDirectory || !library.matches(entry.name.substringAfterLast('/'))) continue
                 val bytes = ByteArray(20)
                 val header = zip.getInputStream(entry).use {
                     runCatching { java.io.DataInputStream(it).readFully(bytes) }.isSuccess
@@ -84,6 +98,46 @@ class DirectoryInventoryDeviceTest {
             }
         }
         return counts.entries.joinToString(",") { it.key+"-"+it.value }.ifEmpty { "none" }
+    }
+
+    // A failed JNI lookup can mean either a missing class or a class in the
+    // wrong loader. Count only exact public class definitions, without
+    // installing, executing, exporting, or logging any component contents.
+    private fun classAvailability(file: File, name: String): String {
+        val descriptor = "L${name.replace('.','/')};".toByteArray()
+        var budget = 96 * 1024 * 1024
+        var parts = 0
+        var hits = 0
+        java.util.zip.ZipFile(file).use { zip ->
+            for (entry in zip.entries().asSequence().take(12000)) {
+                if (!Regex("""classes\d*\.dex""").matches(entry.name)) continue
+                require(++parts <= 12 && entry.size in 112L..budget.toLong())
+                val dex = zip.getInputStream(entry).use { it.bounded(budget) }
+                budget -= dex.size
+                val data = java.nio.ByteBuffer.wrap(dex).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                require(data.getInt(0) == 0x0a786564 && data.getInt(40) == 0x12345678)
+                fun index(at: Int, size: Int, n: Int): Int {
+                    val count = data.getInt(at)
+                    val start = data.getInt(at + 4)
+                    require(n in 0 until count && start in 0..dex.size && count <= (dex.size-start)/size)
+                    return data.getInt(start + size*n)
+                }
+                val count = data.getInt(96)
+                require(count in 0..65536)
+                for (i in 0 until count) {
+                    val type = index(96,32,i)
+                    val string = index(64,4,type)
+                    var start = index(56,4,string)
+                    for (offset in 0..4) {
+                        if (dex[start++].toInt() >= 0) break
+                        require(offset < 4)
+                    }
+                    if (start + descriptor.size < dex.size && dex[start+descriptor.size].toInt() == 0 &&
+                        descriptor.indices.all { dex[start+it] == descriptor[it] }) hits++
+                }
+            }
+        }
+        return "parts-$parts,definitions-$hits"
     }
 
     // Classify the wire format without copying a host, path, token or script
@@ -200,6 +254,20 @@ class DirectoryInventoryDeviceTest {
             " route=$route port=$hostPort suffix=$suffix urlChars=${text.length} headers=${doc?.optJSONObject("header")?.length()} rows=${doc?.optJSONArray("list")?.length()} hints=$hints format=${mediaKind(url)}"
     }
 
+    // Explicitly selected, view-only groups in a guest profile. No site id,
+    // remote command, field, caption or account text leaves this process.
+    private val menuTypes = mapOf(
+        "source" to Regex("播放源管理|线路管理|播放源设置|线路设置|资源管理|源管理"),
+        "magnet" to Regex("磁力管理|磁力设置|磁力配置"),
+        "download" to Regex("下载管理|下载设置|下载配置"),
+        "parallel" to Regex("(?:(?:网盘|云盘)?(?:下载|播放|并发|加速)?)?线程(?:数|设置|配置)?|并发设置|缓冲设置"),
+        "settings" to Regex("(?:网盘|云盘|播放|系统|应用|更多|其他|其它|高级|基本|个人|播放器|常规|基础|工具|功能|全局|本地|综合|通用)?(?:设置|配置)")
+    )
+    private fun menuKind(value: String): String {
+        val caption = value.takeIf { it.length <= 64 }?.filter(Char::isLetterOrDigit) ?: return "other"
+        return menuTypes.entries.firstOrNull { it.value.matches(caption) }?.key ?: "other"
+    }
+
     // Never log or capture the code, text, links, titles, or data from other applications.
     private fun observation(): String? {
         val runner = InstrumentationRegistry.getInstrumentation()
@@ -220,7 +288,8 @@ class DirectoryInventoryDeviceTest {
             if (listOf("扫码","二维码","扫描","扫一扫","登录","授权","打开夸克","打开百度").any { it in text }) prompts++
             for (tag in listOf("二维码","扫一扫","扫码","网页登录","App登录","手机登录","电视端","扫码登录","登录方式",
                 "确认授权","打开夸克","打开UC","选择扫码应用","授权登录","极速版","手动登录","取消","云盘",
-                "设置","选择","配置","保存","打开","媒体库","账号","壁纸","预览","版本","确认")) {
+                "设置","选择","配置","保存","打开","媒体库","账号","壁纸","预览","版本","确认",
+                "磁力","播放源","下载","线程","并发","缓冲","管理","应用内操作")) {
                 if (tag in text) kinds += tag
             }
             if (item.className?.contains("Image") == true && item.isVisibleToUser) images++
@@ -276,7 +345,10 @@ class DirectoryInventoryDeviceTest {
                 } else {
                     val control = roots.flatMap { it.findAccessibilityNodeInfosByViewId("$pkg:id/site_qr_client") }
                         .singleOrNull { it.isClickable && it.isVisibleToUser && it.packageName == pkg } ?: return@repeat
-                    val scanner = LoginSite.entries.any { control.text?.toString() == "用${it.clientName}扫码" }
+                    val label = control.text?.toString()?.removePrefix("再次扫码 · ")
+                    val scanner = LoginSite.entries.any {
+                        label == "用${it.clientName}扫码" || label == "打开${it.clientName}首页扫码"
+                    }
                     log("scanner offer=true fallback=$scanner")
                     if (!scanner) return
                     opened = control.performAction(android.view.accessibility.AccessibilityNodeInfo.ACTION_CLICK)
@@ -317,6 +389,7 @@ class DirectoryInventoryDeviceTest {
         val runner = InstrumentationRegistry.getInstrumentation()
         val app = runner.targetContext
         val urls = inputs(app)
+        val scripts = DirectoryScriptReview.open(app,args)
         val scratch = File(app.cacheDir,"scenarios-" + System.nanoTime())
         val context = object : ContextWrapper(app) { override fun getNoBackupFilesDir() = scratch }
         fun log(message: String) = runner.sendStatus(0,Bundle().apply { putString("stream","\nQA $message\n") })
@@ -340,8 +413,7 @@ class DirectoryInventoryDeviceTest {
             var testedLive = false
             // Some OEMs suspend even an instrumented process when it has no visible Activity.
             val foreground = inventoryGuest(app.packageName)
-            val keepScreen = android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-            var testWindow: android.view.Window? = null
+            var testDecor: android.view.View? = null
             val previousDns = Net.lookup.provider
             val health = if (args.getString("diagnose") == "1") kotlin.concurrent.thread(isDaemon = true) {
                 try {
@@ -367,8 +439,10 @@ class DirectoryInventoryDeviceTest {
                         val monitor = androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry.getInstance()
                         val host = monitor.getActivitiesInStage(androidx.test.runner.lifecycle.Stage.RESUMED)
                             .filterIsInstance<MainActivity>().firstOrNull()
-                        testWindow = host?.window?.takeIf { (it.attributes.flags and keepScreen) == 0 }
-                        testWindow?.addFlags(keepScreen)
+                        // The host recomputes window flags when its own player is idle.
+                        // This visible guest view keeps a separate lease for the probe.
+                        testDecor = checkNotNull(host).window.decorView.takeUnless { it.keepScreenOn }
+                        testDecor?.keepScreenOn = true
                     }
                     log("foreground-ready")
                 }
@@ -391,7 +465,7 @@ class DirectoryInventoryDeviceTest {
                     finally { component.delete() }
                 } else {
                     log("importing=${if (repoIndex == null) urls.size else 1}")
-                    withTimeout(50_000L) { source.importAddresses(repoIndex?.let { listOf(urls[it-1]) } ?: urls) }
+                    withTimeout(150_000L) { source.importAddresses(repoIndex?.let { listOf(urls[it-1]) } ?: urls) }
                 }
                 if (full) temporary = batch.entries
                 if (capture != null) {
@@ -402,11 +476,14 @@ class DirectoryInventoryDeviceTest {
                     log("guest-component-ready input=$repoIndex")
                     return@runBlocking
                 }
-                log("repos=${batch.entries.size} failed=${batch.failed} sites=${source.sites().size}")
+                log("repos=${batch.entries.size} failed=${batch.failed} sites=${batch.entries.sumOf { it.sites.size }}")
+                fun group(origin: String): List<Repository> = if (repoIndex == null)
+                    batch.entries.filter { it.origin == origin }
+                else if (urls[repoIndex-1] == origin) batch.entries else emptyList()
                 if (args.getString("profile") == "1") {
                     val pattern = Regex("云盘|设置|推送|媒体库|壁纸|片单|玩偶|仓库|网盘|配置|哔哩|哔站|b站|bili|blbl|个人|文件|本地|工具|媒体|影视库|相册",RegexOption.IGNORE_CASE)
                     urls.forEachIndexed { n,address ->
-                        batch.entries.firstOrNull { it.origin == address }?.sites?.forEachIndexed { i,site ->
+                        group(address).flatMap { it.sites }.forEachIndexed { i,site ->
                             if (pattern.containsMatchIn(site.name + " " + site.api) || site.bili || i < 3 || args.getString("allLabels") == "1") {
                                 val api = site.api.takeIf { it.matches(Regex("csp_[A-Za-z0-9_]{1,120}")) } ?: "other"
                                 val label = site.name.filter { it in '\u4e00'..'\u9fff' || it.isLetterOrDigit() || it in " -_" }.take(40)
@@ -416,19 +493,38 @@ class DirectoryInventoryDeviceTest {
                     }
                     return@runBlocking
                 }
-                val limit = args.getString("maxSites")?.toIntOrNull()?.coerceIn(1,2048) ?: 16
+                val limit = args.getString("maxSites")?.toIntOrNull()?.coerceIn(1,4096) ?: 16
                 val filter = args.getString("siteFilter").orEmpty()
                 val trace = args.getString("diagnose") == "1"
+                val playerShape = args.getString("playerShape") == "1" && inventoryGuest(app.packageName)
                 val packages = java.util.concurrent.ConcurrentHashMap<String,Pair<Int,String>>()
                 val packageIndex = java.util.concurrent.atomic.AtomicInteger()
                 val inspectOnly = args.getString("componentsOnly") == "1"
                 if (inspectOnly) check(trace)
+                val homeOnly = args.getString("homeOnly") == "1"
+                val classProbe = args.getString("inspectClass")?.also { name ->
+                    check((inspectOnly || homeOnly && trace) && inventoryGuest(app.packageName) && repoIndex != null &&
+                        name.matches(Regex("[A-Za-z][A-Za-z0-9_.$]{1,148}")))
+                }
+                val onePerPackage = args.getString("onePerPackage") == "1"
+                if (onePerPackage) check(trace && (inspectOnly || homeOnly) && inventoryGuest(app.packageName) && repoIndex != null)
+                val settingsOnly = args.getString("settingsOnly") == "1"
+                if (homeOnly || settingsOnly) check(inventoryGuest(app.packageName) && repoIndex != null && foreground)
                 val gate = Semaphore(args.getString("parallel")?.toIntOrNull()?.coerceIn(1,5) ?: 3)
                 val start = args.getString("start")?.toIntOrNull()?.coerceAtLeast(0) ?: 0
                 val window = args.getString("window") == "1"
                 if (window) check(repoIndex != null && limit == 1 && inventoryGuest(app.packageName))
                 val dismissMenu = args.getString("dismissMenu") == "1"
                 if (dismissMenu) check(window && foreground)
+                val review = args.getString("menuReview")
+                val outline = args.getString("menuOutline") == "1"
+                val groupIndex = args.getString("menuGroup")?.toInt()
+                if (outline || review != null || groupIndex != null) {
+                    check(inventoryGuest(app.packageName) && repoIndex != null && limit == 1 && foreground)
+                    if (outline) check(!window && review == null && groupIndex == null)
+                    if (review != null) check(dismissMenu && review in menuTypes)
+                    if (groupIndex != null) check(review != null && groupIndex in 0..31)
+                }
                 val preview = args.getString("wallpaper") == "1"
                 if (preview) check(window && foreground && !dismissMenu)
                 var previewVerified = false
@@ -446,15 +542,46 @@ class DirectoryInventoryDeviceTest {
                 supervisorScope {
                     for ((n,url) in urls.withIndex()) {
                         if (repoIndex != null && repoIndex != n+1) continue
-                        val repo = batch.entries.firstOrNull { it.origin == url } ?: continue
-                        for ((position,site) in repo.sites.withIndex().drop(start).filter {
-                            (positions.isEmpty() || it.index in positions) &&
-                                (filter.isBlank() || it.value.name.contains(filter)) && (!tools || toolPattern.containsMatchIn(it.value.name))
-                        }.take(limit)) launch {
+                        val children = group(url)
+                        if (children.isEmpty()) continue
+                        val sites = children.flatMap { it.sites }
+                        val manifest = sites.joinToString("|") { it.hash }.sha256().take(16)
+                        log("input=${n+1} manifest=$manifest sites=${sites.size}")
+                        val scheduled = mutableSetOf<String>()
+                        for ((position,site) in sites.withIndex().drop(start).filter {
+                            (positions.isEmpty() || it.index in positions) && (!settingsOnly || it.value.settingsDirectory) &&
+                                (filter.isBlank() || it.value.name.contains(filter)) && (!tools || toolPattern.containsMatchIn(it.value.name)) &&
+                                (!onePerPackage || it.value.isSpider && it.value.requiresDirectory && scheduled.add(it.value.componentId))
+                        }.take(limit)) launch(DirectoryPlayerProbe(if (trace || playerShape) { reply ->
+                            val repo = checkNotNull(source.repositoryFor(site))
+                            log("input=${n+1} position=$position line=${reply.line} p=${reply.parse} jx=${reply.jx} " +
+                                "targets=${reply.choices} kind=${reply.target.name.lowercase()} empty=${reply.empty} " +
+                                "denied=${reply.denied} rules=${repo.rules.size}" +
+                                if (trace) " parsers=${repo.parses.groupingBy { it.type }.eachCount()}" else "")
+                        } else null) { gap ->
+                            log("input=${n+1} position=$position gap=${gap.code} directId=true")
+                        }) {
                             gate.withPermit {
                                 var phase = "home"
                                 val started = System.nanoTime()
                                 val key = "input=${n+1} position=$position"
+                                val runtime = when {
+                                    site.scriptSource?.uz == true -> "uz"
+                                    site.scriptSource != null -> "script"
+                                    site.isSpider -> "component"
+                                    else -> "protocol"
+                                }
+                                log("$key runtime=$runtime settings=${site.settingsDirectory}")
+                                if (site.scriptSource?.uz == true) {
+                                    // The independent guest must match each receipt even when
+                                    // two declarations happen to share an underlying script.
+                                    val allowed = scripts?.allow(source,site,scratch) { line -> log("$key $line") }
+                                        ?: source.authorized(site)
+                                    if (!allowed) {
+                                        log("$key review=script")
+                                        return@withPermit
+                                    }
+                                } else if (scripts?.inspectOnly == true) return@withPermit
                                 if (site.hostTool() != SiteTool.None) {
                                     log("$key tool=${site.hostTool()}")
                                     return@withPermit
@@ -463,13 +590,19 @@ class DirectoryInventoryDeviceTest {
                                     withTimeout(90_000L + sampleMs - 1150L) {
                                         if (trace) log("$key beforeHome trusted=${source.authorized(site)}")
                                         if (trace && site.requiresDirectory) {
+                                            phase = "component"
                                             source.ensureLocal(site)
+                                            phase = "home"
                                             log("$key trusted=${source.authorized(site)}")
                                             val digest = vault.string(site.componentId)
                                             if (digest.matches(Regex("[0-9a-f]{64}")) && site.isSpider) {
                                                 val summary = packages.computeIfAbsent(digest) {
                                                     val file = File(scratch,"directories/$digest")
-                                                    packageIndex.incrementAndGet() to runCatching { librarySummary(file) }.getOrDefault("unknown")
+                                                    val summary = runCatching { librarySummary(file) }.getOrDefault("unknown")
+                                                    val probe = classProbe?.let { name ->
+                                                        "," + runCatching { classAvailability(file,name) }.getOrDefault("unread")
+                                                    }.orEmpty()
+                                                    packageIndex.incrementAndGet() to summary + probe
                                                 }
                                                 log("$key component=${summary.first} native=${summary.second}")
                                             }
@@ -575,10 +708,14 @@ class DirectoryInventoryDeviceTest {
                                             } catch (e: SitePlaybackInteractionException) {
                                                 log("$key phase=$label interaction=${e.dispatchAction}")
                                                 null
+                                            } catch (_: SiteCatalogInteractionException) {
+                                                log("$key phase=$label interaction=false")
+                                                null
+                                            } catch (e: DirectoryGapProblem) {
+                                                log("$key phase=$label gap=${e.gap.code}")
+                                                null
                                             } catch (e: Exception) {
-                                                val reason = (e as? UserProblem)?.message?.takeIf {
-                                                    it.matches(Regex("[\u4e00-\u9fff A-Za-z0-9，。·（）]{1,80}"))
-                                                }.orEmpty()
+                                                val reason = reason(e)
                                                 log("$key phase=$label error=${e.javaClass.simpleName} reason=$reason")
                                                 null
                                             }
@@ -602,13 +739,50 @@ class DirectoryInventoryDeviceTest {
                                             }
                                         }
                                         if (initial != null) log("$key home=${initial.films.size} classes=${initial.categories.size} enabled=${source.authorized(site)} homeMs=${(System.nanoTime()-started)/1_000_000}")
+                                        if (homeOnly) return@withTimeout
                                         val refreshed = stage("refresh",CatalogRequest("home"),true)
                                         if (refreshed != null) log("$key refreshed=${refreshed.films.size} classes=${refreshed.categories.size}")
                                         val home = refreshed ?: initial
-                                        val group = home?.categories?.firstOrNull { it.id.isNotBlank() && it.id.length <= 8192 }
+                                        if (outline || review != null) check(site.settingsDirectory && !site.fromPeer)
+                                        if (outline) {
+                                            val groups = home?.categories.orEmpty()
+                                            val safe = groups.take(32).withIndex().filter { (_,group) ->
+                                                group.id.length in 1..8192 && menuKind(group.name) != "other"
+                                            }
+                                            log("$key menu-groups total=${groups.size} allowed=${safe.size} home=${home?.films?.size ?: 0}")
+                                            for ((index,entry) in safe) {
+                                                val items = stage("category",CatalogRequest("category",entry.id))?.films
+                                                val tags = items.orEmpty().map { menuKind(it.name) }.distinct().filterNot { it == "other" }
+                                                val hints = items.orEmpty().count { row ->
+                                                    if (!row.isCatalogAction) false else {
+                                                        val body = row.catalogAction?.payload ?: row.id
+                                                        sitePresentation(body) && runCatching {
+                                                            SpiderActionParser.parse(body).requiresClient
+                                                        }.getOrDefault(false)
+                                                    }
+                                                }
+                                                log("$key menu-group position=$index kind=${menuKind(entry.name)} total=${items?.size ?: -1} actions=${items.orEmpty().count { it.isCatalogAction }} placeholders=$hints types=${tags.joinToString(",")}")
+                                            }
+                                            return@withTimeout
+                                        }
+                                        val group = if (groupIndex == null) home?.categories?.firstOrNull { it.id.isNotBlank() && it.id.length <= 8192 }
+                                            else checkNotNull(home?.categories?.getOrNull(groupIndex)).also {
+                                                check(it.id.length in 1..8192 && menuKind(it.name) != "other")
+                                            }
                                         val primary = group?.let { stage("category",CatalogRequest("category",it.id)) }
                                         val category = primary?.films
-                                        val first = if (group != null && primary != null && home.films.isEmpty() && category.isNullOrEmpty()) {
+                                        if (args.getString("filterProbe") == "1" && group != null && home != null) {
+                                            val filters = home.filtersFor(group.id).ifEmpty { primary?.filtersFor(group.id).orEmpty() }
+                                            val selected = filters.asSequence().filter { it.key.length in 1..128 }
+                                                .mapNotNull { field -> field.options.firstOrNull {
+                                                    it.value.isNotBlank() && it.value.length <= 2048 && it.value.none(Char::isISOControl)
+                                                }?.let { field.key to it.value } }.firstOrNull()
+                                            if (selected != null) {
+                                                val filtered = stage("filter",CatalogRequest("category",group.id,1,mapOf(selected)))
+                                                log("$key filter=${filtered?.films?.size ?: -1} changed=${filtered != null && category != null && filtered.films.map { it.identity } != category.map { it.identity }}")
+                                            } else log("$key filter=none")
+                                        }
+                                        val first = if (review == null && group != null && home != null && primary != null && home.films.isEmpty() && category.isNullOrEmpty()) {
                                             phase = "opening"
                                             val shelf = site.openingShelf(home) { request ->
                                                 if (request.value == group.id) primary else source.query(site,request)
@@ -616,10 +790,10 @@ class DirectoryInventoryDeviceTest {
                                             log("$key opening=${shelf.page.films.size} changed=${shelf.category!=group.id}")
                                             shelf.page.films
                                         } else category.orEmpty()
-                                        val films = (home?.films.orEmpty() + first).distinctBy { it.identity }
+                                        val films = (if (groupIndex != null) first else (home?.films.orEmpty() + first)).distinctBy { it.identity }
                                         if (group == null || category != null)
                                             log("$key category=${category?.size ?: -1} actions=${films.count { it.vodTag == "action" }} folders=${films.count { it.vodTag == "folder" }}")
-                                        val hits = if (site.offersSearch) stage("search",CatalogRequest("search","三体"))?.films else null
+                                        val hits = if (review == null && site.offersSearch) stage("search",CatalogRequest("search","三体"))?.films else null
                                         if (!site.offersSearch || hits != null) log("$key search=${hits?.size ?: -1}")
                                         val menu = site.settingsDirectory && foreground
                                         fun entries(rows: List<Film>) = rows.filter {
@@ -675,12 +849,20 @@ class DirectoryInventoryDeviceTest {
                                             }
                                             found
                                         } else if (!menu) cards.getOrNull(args.getString("item")?.toIntOrNull()?.coerceIn(0,63) ?: 0) else {
-                                            val names = listOf("登录","配置","账号","壁纸","云盘","个人","帮助","关于","说明","会员","媒体库","收藏","设置","绑定")
+                                            val names = listOf("磁力","播放源","线程","并发","缓冲","下载","登录","配置","账号","壁纸","云盘","个人","帮助","关于","说明","会员","媒体库","收藏","设置","绑定")
                                             val kinds = cards.take(32).map { card ->
                                                 names.firstOrNull { it in card.name } ?: "other"
                                             }
                                             log("$key menu=" + kinds.joinToString(","))
-                                            if (site.wallpaperDirectory) {
+                                            if (review != null) {
+                                                // Preview only a labelled top-level menu in the empty guest.
+                                                // No freeform payload, submission, account or destructive controls.
+                                                val item = cards.singleOrNull { card ->
+                                                    !card.isCatalogFolder && menuKind(card.name) == review
+                                                }
+                                                log("$key menu-review kind=$review unique=${item != null} action=${item?.isCatalogAction == true}")
+                                                item
+                                            } else if (site.wallpaperDirectory) {
                                                 if (trace && cards.none { RoomWallpaper.candidates(it).isNotEmpty() }) {
                                                     for (category in home?.categories.orEmpty().drop(1).take(4)) {
                                                         if (category.id.length !in 1..8192) continue
@@ -733,8 +915,8 @@ class DirectoryInventoryDeviceTest {
                                                 return@withTimeout
                                             }
                                             // Never dispatch a menu action during automatic catalog/decode runs.
-                                            if (!window) return@withTimeout
-                                            cards.firstOrNull { card ->
+                                            else if (!window) return@withTimeout
+                                            else cards.firstOrNull { card ->
                                                 if (args.getString("menuForm") == "1")
                                                     return@firstOrNull !card.isCatalogAction && !card.isCatalogFolder &&
                                                         listOf("配置","设置","说明","帮助","关于").any { it in card.name } &&
@@ -757,7 +939,7 @@ class DirectoryInventoryDeviceTest {
                                                         val seen = runCatching { observation() }.getOrNull() ?: continue
                                                         if (seen != prior) { prior = seen; log("$key menu-window $seen") }
                                                         if (dismissMenu && !pressed.get() && seen.startsWith("host=false") &&
-                                                            !seen.contains("prompts=0 ") && !seen.contains("buttons=0 ")) {
+                                                            (review != null || !seen.contains("prompts=0 ")) && !seen.contains("buttons=0 ")) {
                                                             delay(450)
                                                             if (observation() == seen) {
                                                                 pressed.set(true)
@@ -773,10 +955,23 @@ class DirectoryInventoryDeviceTest {
                                                         // Menu tests never press arbitrary actions or confirm logins.
                                                         check(!site.fromPeer && dismissMenu)
                                                         val value = sample.catalogAction?.payload ?: sample.id
+                                                        fun inspect(body: String, stage: String): Boolean {
+                                                            val view = SpiderActionParser.parse(body)
+                                                            val entry = SpiderActionRequest(site,sample.name,body).nativeEntry(view)
+                                                            log("$key menu-card stage=$stage client=${view.requiresClient} entry=$entry fields=${view.fields.size} choices=${view.fields.sumOf { it.choices.size }} options=${view.options.size} qr=${view.hasQr} terminal=${view.terminal}")
+                                                            return entry
+                                                        }
+                                                        if (sitePresentation(value) && (!inspect(value,"initial") || review == null))
+                                                            return@withTimeout
+                                                        if (review != null && Regex("(?i)delete|logout|reset|unbind|purge|remove|clear|清理|清空|导入|删除|重置|保存|注销|解除|取消|解绑").containsMatchIn(value)) {
+                                                            log("$key menu-card stage=blocked")
+                                                            return@withTimeout
+                                                        }
                                                         val answer = withTimeout(12_000) {
                                                             withContext(DirectoryGesture()) { source.spiderAction(site,value) }
                                                         }
                                                         log("$key action-result presented=${sitePresentation(answer)} native=${pressed.get()}")
+                                                        inspect(answer,"reply")
                                                         return@withTimeout
                                                     }
                                                     withTimeout(12_000) { withContext(DirectoryGesture()) { source.detail(site,sample) } }
@@ -982,49 +1177,26 @@ class DirectoryInventoryDeviceTest {
                                                 log("$key line=$line interaction=${e.dispatchAction} ${shape(e.payload)}")
                                             } catch (e: CancellationException) { throw e }
                                             catch (e: Exception) {
-                                                if (window || !trace || !site.requiresDirectory) throw e
+                                                if (e is DirectoryGapProblem || window || !trace || !site.requiresDirectory) throw e
                                                 if (e is UserProblem && e.message?.contains("超时") == true) {
                                                     log("$key line=$line phase=play timeout")
                                                     continue
                                                 }
-                                                val id = play.episode.url
-                                                val response = try {
-                                                    val raw = source.spiderCall(site,"player",id,repo.playerArguments(row.name,id))
-                                                    val parsed = runCatching { EpisodeAddress.extract(site,play,id,raw) }.getOrNull()
-                                                    val u = parsed?.parseUrl.orEmpty()
-                                                    val url = runCatching { JSONObject(raw).optString("url") }.getOrNull().orEmpty()
-                                                    val eligible = cn.liuguang.cinema.catalog.WebSniffer.shouldSniff(u,repo.rules,parsed?.parse == true && !parsed.jx)
-                                                    val target = when {
-                                                        source.isOwnProxy(u) -> "own"
-                                                        u.startsWith("proxy://") -> "proxy"
-                                                        u.mediaUrl() -> "media"
-                                                        u.web() && Net.isPublicEndpoint(u) -> "external"
-                                                        u.web() -> "private"
-                                                        url.web() && !Net.isPublicEndpoint(url) -> "local"
-                                                        url.web() -> "http"
-                                                        url.startsWith("//") -> "relative"
-                                                        url.startsWith("http%",true) || url.startsWith("https%",true) -> "escaped"
-                                                        url.startsWith("data:",true) -> "data"
-                                                        url.startsWith("file:",true) -> "file"
-                                                        url.contains("://") -> "scheme"
-                                                        else -> "none"
-                                                    }
-                                                    log("$key line=$line p=${parsed?.parse} jx=${parsed?.jx} targets=${parsed?.choices?.size} kind=$target sniff=$eligible rules=${repo.rules.size} parsers=${repo.parses.groupingBy { it.type }.eachCount()}")
-                                                    shape(raw)
-                                                } catch (ex: CancellationException) { throw ex }
-                                                catch (ex: Exception) { "error=${ex.javaClass.simpleName} reason=${(ex as? UserProblem)?.message?.takeIf { it.matches(Regex("[\\p{IsHan} A-Za-z0-9，。·（）]{1,80}")) }}" }
+                                                // Inspect only the original call. A retry could trigger a login or other action.
                                                 val failure = (e as? UserProblem)?.message.orEmpty()
                                                 val markers = listOf("哔哩哔哩","分集","会员","登录","账号","授权","无效","变化","付费","限制","清晰度","线路","错误","无法","暂时","失效","返回")
                                                     .filter { it in failure }.joinToString(",")
-                                                log("$key line=$line phase=play error=${e.javaClass.simpleName} $response reasonKeys=$markers")
+                                                log("$key line=$line phase=play error=${e.javaClass.simpleName} reasonKeys=$markers")
                                             }
                                         }
                                     }
                                 } catch (e: TimeoutCancellationException) { log("input=${n+1} position=$position phase=$phase timeout") }
                                 catch (e: SitePlaybackInteractionException) { log("input=${n+1} position=$position phase=$phase interaction=${e.dispatchAction}") }
+                                catch (_: SiteCatalogInteractionException) { log("$key phase=$phase interaction=false") }
+                                catch (e: DirectoryGapProblem) { log("$key phase=$phase gap=${e.gap.code}") }
                                 catch (e: CancellationException) { throw e }
                                 catch (e: Exception) {
-                                    val reason = (e as? UserProblem)?.message?.takeIf { it.matches(Regex("[\u4e00-\u9fff A-Za-z0-9，。·（）]{1,80}")) }.orEmpty()
+                                    val reason = reason(e)
                                     log("input=${n+1} position=$position phase=$phase error=${e.javaClass.simpleName} reason=$reason")
                                 }
                             }
@@ -1040,7 +1212,7 @@ class DirectoryInventoryDeviceTest {
             } finally {
                 Net.lookup.configure(previousDns)
                 health?.interrupt()
-                testWindow?.let { window -> runner.runOnMainSync { window.clearFlags(keepScreen) } }
+                testDecor?.let { decor -> runner.runOnMainSync { decor.keepScreenOn = false } }
                 withContext(NonCancellable) {
                     if (full) {
                         temporary.forEach { test ->
@@ -1060,6 +1232,34 @@ class DirectoryInventoryDeviceTest {
         assumeTrue(args.getString("inspectSources") == "1")
         val runner = InstrumentationRegistry.getInstrumentation()
         val app = runner.targetContext
+        args.getString("compareManifest")?.let { nonce ->
+            val previousDns = Net.lookup.provider
+            try {
+                args.getString("dns")?.let { dns ->
+                    require(PublicLookup.providers.any { it.first == dns })
+                    Net.lookup.configure(dns)
+                }
+                ManifestComparison.inspect(app,nonce) { summary ->
+                    runner.sendStatus(0,Bundle().apply { putString("stream","\nQA LGM1 $summary\n") })
+                }
+            } catch (failure: Exception) {
+                val where = failure.stackTrace.firstOrNull { it.fileName == "ManifestComparison.kt" }?.lineNumber ?: 0
+                val kind = when(failure) {
+                    is java.io.FileNotFoundException -> "missing"
+                    is java.io.EOFException -> "short"
+                    is java.io.IOException -> "io"
+                    is TimeoutCancellationException -> "timeout"
+                    is IllegalArgumentException -> "argument"
+                    is IllegalStateException -> "state"
+                    is UserProblem -> "source"
+                    else -> "failed"
+                }
+                throw AssertionError("Manifest comparison failed $kind ${where.coerceIn(0,9999)}")
+            } finally {
+                Net.lookup.configure(previousDns)
+            }
+            return
+        }
         val urls = inputs(app)
         val scratch = File(app.cacheDir,"inventory-" + System.nanoTime())
         val context = object : ContextWrapper(app) {
@@ -1072,15 +1272,31 @@ class DirectoryInventoryDeviceTest {
             runBlocking {
                 val vault = Vault(context)
                 val source = Catalog(context,vault)
-                val batch = source.importAddresses(urls)
-                log("repos=${batch.entries.size} failed=${batch.failed} raw=${batch.entries.sumOf { it.sites.size }}")
+                // One independent read per supplied input. A nested subscription may
+                // also reference a different input, so grouping by its URL drops sites.
+                val gate = Semaphore(3)
+                val batches = urls.map { root -> async {
+                    gate.withPermit {
+                        try { withTimeout(150_000L) { SubscriptionBranches.read(listOf(root),null,"",emptyMap()) } }
+                        catch (_: TimeoutCancellationException) { null }
+                        catch (e: CancellationException) { throw e }
+                        catch (_: Exception) { null }
+                    }
+                } }.awaitAll()
+                val loaded = batches.filterNotNull()
+                log("repos=${loaded.size} failed=${batches.size-loaded.size} raw=${loaded.sumOf { b -> b.entries.sumOf { it.sites.size } }}")
                 val unique = mutableSetOf<String>()
-                for (repo in batch.entries) {
-                    val index = urls.indexOf(repo.origin)+1
-                    val sites = repo.sites
+                var authorized = 0
+                for ((i,result) in batches.withIndex()) {
+                    val index = i+1
+                    if (result == null) { log("input=$index groups=0 unread=1 live=0 uz=0"); continue }
+                    val rows = result.entries
+                    val sites = rows.flatMap { it.sites }
+                    authorized += sites.count(source::authorized)
+                    log("input=$index groups=${rows.size} unread=${result.failed} live=${rows.sumOf { it.lives.size }} uz=${rows.sumOf { it.uzModules.size }}")
                     val direct = sites.count { it.directApi.isNotEmpty() }
                     val dynamic = sites.filter { it.isSpider && it.directApi.isEmpty() }
-                    val scripts = sites.count { it.api.endsWith(".js") || it.api.endsWith(".py") }
+                    val scripts = sites.count { it.scriptSource?.uz == true || it.api.endsWith(".js") || it.api.endsWith(".py") }
                     val groups = dynamic.groupBy { it.jar }
                     val proto = groups.keys.groupingBy { when {
                         it.startsWith("https://") -> "https"
@@ -1091,6 +1307,7 @@ class DirectoryInventoryDeviceTest {
                     unique.addAll(groups.keys)
                     val hash = groups.keys.count { it.contains(";md5;",true) || it.contains(";sha256;",true) }
                     val native = dynamic.count { it.api.matches(Regex("csp_[A-Za-z0-9_]{1,120}")) }
+                    log("input=$index manifest=${sites.joinToString("|") { it.hash }.sha256().take(16)} sites=${sites.size}")
                     log("input=$index all=${sites.size} direct=$direct csp=$native/${dynamic.size} scripts=$scripts groups=$proto pinned=$hash")
                     if (args.getString("tools") == "1") for ((position,site) in sites.withIndex()) {
                         if (Regex("云盘|设置|推送|媒体库|壁纸|片单|玩偶").containsMatchIn(site.name)) {
@@ -1100,7 +1317,8 @@ class DirectoryInventoryDeviceTest {
                         }
                     }
                 }
-                log("unique=${unique.size}, authorized=${source.sites().count { source.authorized(it) }}")
+                log("unique=${unique.size}, authorized=$authorized")
+                source.dispose()
                 vault.flush()
             }
         } finally {

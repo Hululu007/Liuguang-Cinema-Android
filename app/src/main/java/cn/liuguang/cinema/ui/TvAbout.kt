@@ -13,6 +13,7 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.BuildConfig
@@ -49,14 +50,19 @@ import cn.liuguang.cinema.Screen
                             RemoteShortcut("下键",if (long) "点播选集，直播换台" else "点播选集")
                             RemoteShortcut("菜单键",if (long) "清晰度、倍速和解码" else "播放选项")
                             if (room>=245.dp) RemoteShortcut("长按确认",if (long) "仓库上刷新，播放键上调设置" else "刷新仓库")
-                            if (room>=320.dp) RemoteShortcut("左右键",if (long) "预览进度，确认后跳转" else "预览进度")
+                            if (room>=320.dp) RemoteShortcut("进度条",if (long) "左右预览，确定后跳转" else "左右预览")
                         }
                     }
                 }
             }
-            Column(Modifier.weight(1.18f).verticalScroll(rememberScrollState()).padding(5.dp),
+            FeedColumn(Modifier.weight(1.18f),inside=Modifier.padding(5.dp),viewport=Modifier.testTag("tv-about-list"),
+                enabled=model.screen == Screen.About,
                 verticalArrangement=Arrangement.spacedBy(14.dp)) {
                 releases()
+                Text("点播时，焦点在播放键上，按左到字幕，再按右到弹幕。要调进度，从播放键按上到进度条，左右预览，长按加速。松开后上下微调，确定跳转，返回取消。",
+                    style=typography.bodyMedium,color=palette.onSurfaceVariant)
+                Text("向下浏览列表或向右浏览片架时自动续页。按返回先关闭弹层，再回到列表开头。主页键由系统处理。",
+                    style=typography.bodyMedium,color=palette.onSurfaceVariant)
                 Text("应用不提供片源。仅导入你有权使用的媒体与可信组件。账号与配对信息保存在本机。",style=typography.bodyMedium,
                     color=palette.onSurfaceVariant)
                 Panel { Entry("查看源码","GitHub",Icons.Outlined.Code,source) }
@@ -95,7 +101,7 @@ import cn.liuguang.cinema.Screen
                 qr(Modifier.size((LocalLayout.current.height-180.dp).coerceIn(148.dp,238.dp)))
                 Box(Modifier.weight(1f)) { actions() }
             }
-        } else Column(Modifier.verticalScroll(rememberScrollState())) {
+        } else FeedColumn(Modifier.fillMaxWidth(),tvBack=false) {
             qr(Modifier.align(Alignment.CenterHorizontally))
             actions()
         }

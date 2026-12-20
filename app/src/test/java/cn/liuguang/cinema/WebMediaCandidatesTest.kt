@@ -28,6 +28,28 @@ class WebMediaCandidatesTest {
         assertNull(WebSniffer.extractMedia("""<div data-src="/clip.mp4"></div>""",base))
     }
 
+    @Test fun frameMediaRequiresSameOriginAtDeclarationNavigationAndPlayback() {
+        val rules = listOf(SniffRule(hosts=listOf("media.example.org"),exclude=listOf("/skip/")))
+        val page = "https://media.example.org/frame/player"
+        val movie = "https://media.example.org/frame/movie.mp4"
+        fun result(src: String, address: String, target: String) =
+            WebSniffer.domMedia("""[[],[],0,1,[["$src","$address",["$target"]]]]""",base,rules,true)
+        assertEquals(movie,result(page,page,movie))
+        for (other in listOf("https://other.example.org/frame/a.mp4", "https://media.example.org:8443/a.mp4",
+            "http://media.example.org/a.mp4", "https://media.example.org/skip/a.mp4",
+            "https://media.example.org/a.mp4?access_token=value", "https://media.example.org/a.mp4?lg_site=value",
+            "https://media.example.org/account/a.mp4", "https://media.example.org/%61uth/a.mp4",
+            "http://127.0.0.1/a.mp4","data:text/html,a.mp4","file:///tmp/a.mp4")) {
+            assertNull(result(other,page,movie))
+            assertNull(result(page,other,movie))
+            assertNull(result(page,page,other))
+        }
+        assertNull(WebSniffer.domMedia("""[[],[],0,5,[[],[],[],[],["$page","$page",["$movie"]]]]""",base,rules,true))
+        val audio = "https://media.example.org/frame/track.m4a"
+        assertEquals(audio,WebSniffer.domMedia(
+            """[[],["/preload.mp4"],0,1,[["$page","$page",["$audio"]]]]""",base,rules,true))
+    }
+
     @Test fun explicitAudioAndLazyLoadingAreSupportedWithoutScanningForBackgroundSounds() {
         for (suffix in listOf("mp3","m4a","flac","ogg","aac","opus","wav")) {
             val html = """<audio preload="none" data-src="/story/part.$suffix?x=1&amp;y=2"></audio>"""

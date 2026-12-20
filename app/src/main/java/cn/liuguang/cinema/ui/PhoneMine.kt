@@ -231,7 +231,8 @@ private data class RoomSummary(val watched: Int, val favorites: Int, val drives:
         }
     }
     Box(Modifier.fillMaxSize()) {
-        LazyColumn(Modifier.fillMaxSize(), list,contentPadding = PaddingValues(bottom = phoneDockClearance)) {
+        FeedList(Modifier.fillMaxSize(),list,enabled=model.screen == Screen.Mine && !search,
+            bottom=phoneDockClearance,contentPadding=PaddingValues(bottom=phoneDockClearance)) {
             item { ScreeningRoom(model) { search = true } }
             groups.forEachIndexed { group, (name, pages) ->
                 item(name) {
@@ -282,7 +283,7 @@ private data class RoomSummary(val watched: Int, val favorites: Int, val drives:
     if (search) CinemaSheet("查找设置",{ search = false; query = "" }) {
         Field("输入功能或设置名称",query,limit = 64) { query = it }
         val filtered = preferences.mapNotNull { SettingsDirectory.result(it,query) }
-        LazyColumn(Modifier.fillMaxWidth().weight(1f,false)) {
+        FeedList(Modifier.fillMaxWidth().weight(1f,false),tvBack=false) {
             items(filtered,key = { it.page.name }) { p ->
                 Entry(p.page.title,p.note,p.icon) { search = false; query = ""; p.open(model) }
             }

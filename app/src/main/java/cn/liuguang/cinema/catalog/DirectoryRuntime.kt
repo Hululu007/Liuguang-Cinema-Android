@@ -4,7 +4,9 @@ import android.content.Context
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import cn.liuguang.cinema.data.bounded
+import cn.liuguang.cinema.data.sha256
 import com.github.catvod.crawler.Spider
+import dalvik.system.DexClassLoader
 import dalvik.system.InMemoryDexClassLoader
 import java.io.ByteArrayInputStream
 import java.io.File
@@ -74,17 +76,35 @@ internal open class JarFirstClassLoader(
                 ?.let { LocalProxyEndpoint.Declaration(LocalProxyEndpoint.split(),it) }
         }
     }
+    // A child DEX created during Init often uses context.classLoader as
+    // parent. Preserve its host contract, then expose missing wrappers from
+    // this archive only. Its own bootstrap and split proxy must remain local.
+    private class BootstrapParent(val owner: JarFirstClassLoader) : ClassLoader(owner.host) {
+        override fun loadClass(name: String, resolve: Boolean): Class<*> {
+            if (name == "com.github.catvod.spider.Proxy" && owner.hasProxyBridge())
+                throw ClassNotFoundException(name)
+            return super.loadClass(name, resolve)
+        }
+        override fun findClass(name: String): Class<*> {
+            if (preferParent(name) || name == "com.github.catvod.spider.Init" || name == "com.github.catvod.Init")
+                throw ClassNotFoundException(name)
+            return owner.loadClass(name)
+        }
+    }
+    internal fun bootstrapParent(): ClassLoader = BootstrapParent(this)
+
     internal fun permitsDelegate(child: ClassLoader): Boolean {
         // An SDK can create its delegate with the application loader as its
         // parent. Reject the parent itself and any other archive in the chain.
         val application = JarFirstClassLoader::class.java.classLoader
-        if (child === host || child === application || child is JarFirstClassLoader || child is JarFirstBridge)
+        if (child === host || child === application || child is JarFirstClassLoader || child is JarFirstBridge || child is BootstrapParent)
             return false
         var ancestor = child.parent
         repeat(32) {
             val owner = ancestor ?: return false
             if (owner is JarFirstClassLoader) return owner === this
             if (owner is JarFirstBridge) return owner.owner === this
+            if (owner is BootstrapParent) return owner.owner === this
             if (owner === host || owner === application) return true
             ancestor = owner.parent
         }
@@ -209,6 +229,45 @@ private fun findOwnClass(loader: ClassLoader, name: String): Class<*> {
 internal object DirectoryInitPolicy {
     val maskLock = Any()
     const val RETRY_UMASK = 0b010_111_111
+    // Accept Unicode and obfuscated DEX names without admitting descriptors,
+    // paths, empty segments or a package outside the fixed CatVod namespace.
+    private val segment = Regex("""[\p{L}\p{N}_$][\p{L}\p{N}\p{M}_$]*""")
+    fun className(api: String): String {
+        require(api.length in 5..164 && api.startsWith("csp_"))
+        val suffix = api.substring(4)
+        require(suffix.split('.').all(segment::matches))
+        return "com.github.catvod.spider.$suffix"
+    }
+
+    fun provider(name: String, loader: ClassLoader, owns: (Class<*>) -> Boolean): Class<out Spider> {
+        // Resolving a missing entry can fall through to the host. In
+        // particular do not run its static initializer as a probe.
+        val type = Class.forName(name,false,loader)
+        require(type.name == name && owns(type))
+        return type.asSubclass(Spider::class.java)
+    }
+
+    fun calls(entries: List<Class<*>>, owns: (Class<*>) -> Boolean): List<Pair<Class<*>,Method>> {
+        val methods = linkedMapOf<Method,Class<*>>()
+        for (entry in entries) {
+            if (!owns(entry)) continue
+            val method = initializer(entry) ?: continue
+            if (owns(method.declaringClass)) methods[method] = entry
+        }
+        // Two Init aliases can inherit the very same static implementation.
+        // Preserve call order and the more specific spider.Init proxy entry.
+        return methods.map { (method,entry) -> entry to method }
+    }
+    // Pick a single public contract before executing anything. Never probe an
+    // overload by invoking it, since an initializer can register listeners.
+    fun initializer(entry: Class<*>): Method? {
+        for (parameter in listOf(Context::class.java,android.app.Application::class.java)) {
+            val method = try { entry.getMethod("init",parameter) }
+                catch (_: NoSuchMethodException) { continue }
+            if (Modifier.isStatic(method.modifiers)) return method
+        }
+        return null
+    }
     private val writable = Regex("""\bwrite?able\s+(?:dex|file|jar|apk|code|library|shared object)\b""", RegexOption.IGNORE_CASE)
     fun isWritableDclFailure(error: Throwable, sdk: Int): Boolean {
         if (sdk < 34) return false
@@ -228,12 +287,21 @@ internal object DirectoryInitPolicy {
  * through Init.class.getResourceAsStream(), even for an otherwise valid directory. */
 internal class DirectoryRuntime(private val baseContext: Context, private val isolated: Boolean = true) {
     private val app = DirectoryContext(baseContext, isolated)
+    val transport = DirectoryTransport()
     fun cookieBridge(network: IReadPublic?) = app.setCookieBridge(network)
-    fun openWindow(ticket: String, bridge: IReadPublic) =
-        if (isolated) null else DirectoryWindow.open(ticket,app,bridge)
+    fun editSettings(edits: DirectoryOptions.Edits?) = app.editSettings(edits)
+    fun openWindow(ticket: String, bridge: IReadPublic, edits: DirectoryOptions.Edits?) =
+        if (isolated) null else DirectoryWindow.open(ticket,app,bridge,app.hasCookieBridge(),edits)
     private var session: String? = null
+    private var archiveDigest: String? = null
+    private var storageScope: String? = null
     private var libraries: ParcelFileDescriptor? = null
     private var stableLibraries: File? = null
+    private var libraryAlias: File? = null
+    private var legacyImage: File? = null
+    private var conflictingLibraries: Set<String> = emptySet()
+    private var incompatibleLibraries: Set<String> = emptySet()
+    private var malformedLibraries: Set<String> = emptySet()
     private var stableExtras: File? = null
     private var classes: ClassLoader? = null
     private val spiders = LinkedHashMap<String,Spider>(8,1f,true)
@@ -246,30 +314,48 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
 
     // The JAR bootstrap belongs to the session. Individual spider constructors
     // and init() may perform network I/O and are protected by the API's lease.
-    @Synchronized private fun loader(archive: ParcelFileDescriptor, request: org.json.JSONObject): ClassLoader {
+    @Synchronized private fun loader(archive: ParcelFileDescriptor, request: org.json.JSONObject, network: IReadPublic): ClassLoader {
         val token = request.getString("session")
-        check(session == null || session == token)
+        val digest = request.getString("jar")
+        val storage = if (isolated) "" else request.optString("_storage")
+        require(digest.matches(Regex("[0-9a-f]{64}")))
+        check(session == null || session == token && archiveDigest == digest && storageScope == storage)
         classes?.let { return it }
         session = token
-        val jarKey = request.optString("jar").takeIf { it.matches(Regex("[0-9a-fA-F]{8,64}")) } ?: token
-        app.setArchiveKey(jarKey)
-        return classes(archive).also { created ->
-            // A loader created by a bootstrap normally takes the Application's
-            // loader as parent. Let it resolve its own implementation first.
-            phase = "init"
-            initialize(created)
-            app.setArchiveLoader(created)
-            classes = created
+        archiveDigest = digest
+        storageScope = storage
+        if (storage.isNotEmpty()) {
+            app.setArchiveKey(storage)
+            app.restoreSettings(network.readSettings())
+        }
+        return try {
+            classes(archive).also { created ->
+                phase = "init"
+                if (created is JarFirstClassLoader) app.setArchiveLoader(created.bootstrapParent())
+                Thread.currentThread().contextClassLoader = created
+                if (!isolated) network.initializing(true)
+                try {
+                    transport.bootstrap { initialize(created) }
+                } finally {
+                    if (!isolated) network.initializing(false)
+                }
+                app.setArchiveLoader(created)
+                classes = created
+            }
+        } catch (failure: Throwable) {
+            releaseImage()
+            app.setArchiveLoader(null)
+            throw failure
         }
     }
 
-    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject): Spider {
+    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject, network: IReadPublic): Spider {
         com.github.catvod.Init.init(app)
         phase = "archive"
         val api = request.getString("api")
-        require(api.matches(Regex("csp_[A-Za-z0-9_$.]{1,160}")) && ".." !in api)
+        val name = DirectoryInitPolicy.className(api)
         val id = api + ":" + request.getString("site")
-        val loader = loader(archive,request)
+        val loader = loader(archive,request,network)
         if (Thread.currentThread().isInterrupted) throw InterruptedException()
         Thread.currentThread().contextClassLoader = loader
         phase = "query"
@@ -277,9 +363,8 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             spiders[id]?.let { active[it] = (active[it] ?: 0)+1; return it }
         }
         phase = "class"
-        val type = Class.forName("com.github.catvod.spider." + api.removePrefix("csp_"),true,loader)
-        require(owns(loader,type))
-        val constructor = type.asSubclass(Spider::class.java).getDeclaredConstructor()
+        val type = DirectoryInitPolicy.provider(name,loader) { owns(loader,it) }
+        val constructor = type.getDeclaredConstructor()
         constructor.isAccessible = true
         val spider = constructor.newInstance()
         phase = "extension"
@@ -324,15 +409,10 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
     }
 
     private fun initCalls(loader: ClassLoader): List<Pair<Class<*>, Method>> {
-        val calls = ArrayList<Pair<Class<*>, Method>>(2)
-        val seen = HashSet<String>()
-        for (name in listOf("com.github.catvod.Init", "com.github.catvod.spider.Init")) {
-            val entry = try { loader.loadClass(name) } catch (_: ClassNotFoundException) { continue }
-            if (!owns(loader, entry)) continue
-            val method = try { entry.getMethod("init", Context::class.java) } catch (_: NoSuchMethodException) { continue }
-            if (seen.add(entry.name)) calls += entry to method
+        val entries = listOf("com.github.catvod.Init", "com.github.catvod.spider.Init").mapNotNull { name ->
+            try { loader.loadClass(name) } catch (_: ClassNotFoundException) { null }
         }
-        return calls
+        return DirectoryInitPolicy.calls(entries) { owns(loader,it) }
     }
 
     private fun invokeAll(calls: List<Pair<Class<*>, Method>>, before: (Int) -> Unit = {}): Throwable? {
@@ -367,13 +447,6 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
                 }.getOrNull()
                 if (bridge != null) {
                     loader.installProxyBridge(bridge)
-                    val host = baseContext.classLoader
-                    app.setArchiveLoader(object : ClassLoader(host) {
-                        override fun loadClass(name: String, resolve: Boolean): Class<*> {
-                            if (name == "com.github.catvod.spider.Proxy") throw ClassNotFoundException(name)
-                            return super.loadClass(name,resolve)
-                        }
-                    })
                 }
             }
         }
@@ -438,14 +511,25 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         }
     }
 
+    private fun releaseImage() {
+        runCatching { libraries?.close() }
+        libraries = null
+        stableLibraries = null
+        libraryAlias?.delete()
+        libraryAlias = null
+        legacyImage?.let { DirectoryLibraries.disposeLegacy(it) }
+        legacyImage = null
+        stableExtras = null
+    }
+
     fun close() {
         spiders.values.forEach { runCatching { it.close() } }
         spiders.clear()
         active.clear()
-        libraries?.close()
-        libraries = null
-        stableLibraries = null
-        stableExtras = null
+        releaseImage()
+        conflictingLibraries = emptySet()
+        incompatibleLibraries = emptySet()
+        malformedLibraries = emptySet()
         app.cleanupScratch()
         com.github.catvod.utils.Path.clearVirtual()
         // A worker may be releasing another session. Never clear a JAR's
@@ -455,14 +539,16 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         app.setArchiveLoader(null)
         classes = null
         session = null
+        archiveDigest = null
+        storageScope = null
         initFault = null
         phase = "archive"
     }
 
     fun failure(error: Throwable): DirectoryFault {
         val specific = classify(error)
-        if (specific == DirectoryFault.MISSING && initFault in setOf(DirectoryFault.NATIVE,
-                DirectoryFault.STORAGE,DirectoryFault.PERMISSION)) return initFault!!
+        if (specific == DirectoryFault.MISSING && (initFault?.name?.startsWith("NATIVE") == true ||
+                initFault in setOf(DirectoryFault.STORAGE,DirectoryFault.PERMISSION))) return initFault!!
         return if (specific == DirectoryFault.QUERY || specific == DirectoryFault.PARAMETER)
             initFault ?: specific else specific
     }
@@ -480,6 +566,9 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         val assets = mutableMapOf<String,ByteArray>()
         var left = 192 * 1024 * 1024
         val rawBytes = ParcelFileDescriptor.AutoCloseInputStream(archive).use { it.bounded(DirectoryHost.MAX_JAR) }
+        // The host may have cached a length/mtime stamp. Recheck the exact
+        // descriptor's content once per newly created class loader.
+        require(rawBytes.sha256() == archiveDigest)
         val offset = DirectoryPackage.zipOffset(rawBytes)
         require(offset >= 0)
         ZipInputStream(ByteArrayInputStream(rawBytes, offset, rawBytes.size - offset)).use { zip ->
@@ -502,29 +591,39 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             }
         }
         require(1 in parts)
-        val arch = System.getProperty("os.arch").orEmpty()
+        val arch = DirectoryLibraries.processArchitecture()
         val wide = android.os.Process.is64Bit()
         val loadable = DirectoryLibraries.matching(assets, arch, wide, loadableOnly = true)
-        val allNative = DirectoryLibraries.matching(assets, arch, wide, loadableOnly = false)
+        val selected = DirectoryLibraries.select(assets,arch,wide)
+        conflictingLibraries = selected.conflicts
+        incompatibleLibraries = selected.foreign
+        malformedLibraries = selected.malformed
+        val allNative = selected.files
         val extra = allNative.filterKeys { it !in loadable }
+        // An archive may contain optional codecs or stale backups. Only a
+        // failed load of a matching library is evidence of an ABI/version
+        // mismatch. Keep the sets for classify(), never shadow a missing
+        // provider or a query failure just because a foreign ELF was bundled.
         var libraryPath: String? = null
         if (allNative.isNotEmpty()) {
             if (!isolated) {
                 val base = runCatching { File(baseContext.codeCacheDir, "catalog-native") }.getOrNull()
                     ?: runCatching { File(baseContext.cacheDir, "catalog-native") }.getOrNull()
+                base?.let { DirectoryLibraries.openRoot(it) }
                 if (base != null && Build.VERSION.SDK_INT >= 29) {
                     val zipFile = DirectoryLibraries.prepareFile(allNative, base, matched = true)
                     if (zipFile != null) {
                         stableLibraries = zipFile
-                        libraryPath = "${zipFile.absolutePath}!/lib"
+                        val alias = DirectoryLibraries.forSession(zipFile,DirectoryLibraries.imageId())
+                        libraryAlias = alias
+                        libraryPath = "${alias.absolutePath}!/lib"
                     } else initFault = DirectoryFault.NATIVE
                 } else if (base != null) {
-                    val extracted = DirectoryLibraries.extractFiles(allNative, File(base, "dir-${DirectoryLibraries.cacheId(allNative)}"))
-                    if (extracted != null) {
-                        stableLibraries = extracted
-                        DirectoryLibraries.preload(extracted,loadable.keys)
-                    } else initFault = DirectoryFault.NATIVE
-                }
+                    val image = DirectoryLibraries.legacyImage(base,allNative,parts)
+                    legacyImage = image
+                    stableLibraries = image
+                    libraryPath = image.absolutePath
+                } else initFault = DirectoryFault.STORAGE
             } else if (Build.VERSION.SDK_INT >= 30) {
                 libraries = try { DirectoryLibraries.prepare(allNative, matched = true) }
                 catch (_: Exception) { initFault = DirectoryFault.NATIVE; null }
@@ -539,12 +638,29 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
                 if (released != null) stableExtras = released
             }
         }
+        if (!isolated && libraryPath != null) {
+            val own = baseContext.applicationInfo
+            val abi = DirectoryLibraries.canonicalAbi(arch)
+            // Split installs can put the matching host dependency in a different APK.
+            val paths = mutableListOf(libraryPath)
+            own.nativeLibraryDir?.takeIf { File(it).isDirectory }?.let(paths::add)
+            if (abi.isNotEmpty()) for (path in listOfNotNull(own.sourceDir) + own.splitSourceDirs.orEmpty()) {
+                if (File(path).isFile) paths.add("$path!/lib/$abi")
+            }
+            libraryPath = paths.distinct().joinToString(File.pathSeparator)
+        }
         val parent = if (assets.isEmpty()) baseContext.classLoader else Resources(baseContext.classLoader,assets)
         val outer = JarFirstClassLoader(parent)
         val bridge = JarFirstBridge(parent, outer)
         outer.addOwnedLoader(bridge)
         val sources = ArrayList<ClassLoader>()
-        if (Build.VERSION.SDK_INT >= 27) {
+        val legacy = legacyImage
+        if (legacy != null) {
+            val dexPath = parts.keys.joinToString(File.pathSeparator) {
+                File(legacy,DirectoryLibraries.dexFileName(it)).absolutePath
+            }
+            sources += DexClassLoader(dexPath,legacy.absolutePath,libraryPath,bridge)
+        } else if (Build.VERSION.SDK_INT >= 27) {
             val buffers = parts.values.toTypedArray()
             sources += if (libraryPath != null && Build.VERSION.SDK_INT >= 29) InMemoryDexClassLoader(buffers, libraryPath, bridge)
                 else InMemoryDexClassLoader(buffers, bridge)
@@ -613,7 +729,9 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             android.util.Log.d("DirectoryQA","$phase $kind dep=$dependency $reason $frame")
         }
         return when {
-            types.any { it is UnsatisfiedLinkError } -> DirectoryFault.NATIVE
+            types.any { it is DirectoryTransport.Expired || it is DirectoryTransport.ExpiredCall } -> DirectoryFault.TRANSPORT
+            types.any { it is UnsatisfiedLinkError } -> DirectoryLibraries.failure(
+                types.filterIsInstance<UnsatisfiedLinkError>().last(),conflictingLibraries,incompatibleLibraries,malformedLibraries)
             types.any { it is SecurityException || it is java.nio.file.AccessDeniedException } -> DirectoryFault.PERMISSION
             phase == "class" && error is ClassNotFoundException -> DirectoryFault.MISSING
             phase == "query" && types.any { it is ClassNotFoundException || it is NoClassDefFoundError } &&
@@ -634,12 +752,24 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
 }
 
 internal enum class DirectoryFault(val text: String) {
+    PIPE_EMPTY("目录进程未返回内容，请重试或检查组件版本"),
+    PROCESS("目录组件已中断，请重试或检查组件版本"),
+    INIT_INTERRUPTED("组件初始化时进程中断，已停止自动重试，请刷新仓库或检查组件版本"),
+    TRANSPORT("目录网络会话已结束，请重新发起请求"),
     STARTING("站点组件仍在初始化，请稍后刷新"),
     UPDATE("站点组件加载失败，请检查网络或刷新仓库"),
     VERIFICATION("站点尚未完成验证，请检查网络后刷新"),
     PROVIDER_DEPENDENCY("站点调用的组件缺失，请刷新仓库或更新组件"),
     ARCHIVE("组件文件不完整，或没有可用的 Android 目录"),
-    NATIVE("目录的原生库未能加载，请检查设备架构和组件版本"),
+    NATIVE("目录原生库加载失败，请在诊断中核对当前组件"),
+    NATIVE_ABI("组件原生库与当前进程架构不一致，需要对应 ABI 的组件版本"),
+    NATIVE_CONFLICT("原生库被另一目录加载器占用，请重新建立目录会话"),
+    NATIVE_VERSION("组件包含多个无法区分的同名原生库，请核对组件版本与依赖"),
+    NATIVE_MISSING("组件未提供所需的原生库，请核对完整组件及依赖"),
+    NATIVE_DEPENDENCY("原生库缺少依赖库或符号，请更新完整组件"),
+    NATIVE_JNI("原生库与组件的 JNI 接口不一致，请核对配套版本"),
+    NATIVE_NAMESPACE("原生库请求了系统不允许访问的依赖，不能绕过系统限制"),
+    NATIVE_FORMAT("原生库格式或装载段对齐不受当前系统支持，需要重编译组件"),
     STORAGE("此目录需要单独的文件缓存，当前运行环境无法提供"),
     PERMISSION("此组件依赖隔离目录无法使用的系统权限"),
     MISSING("此版本没有匹配的站点入口，请刷新仓库"),

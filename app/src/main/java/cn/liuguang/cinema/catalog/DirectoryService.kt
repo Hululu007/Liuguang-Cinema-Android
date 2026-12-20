@@ -3,8 +3,11 @@ package cn.liuguang.cinema.catalog
 import android.app.Service
 import android.content.Intent
 import android.os.ParcelFileDescriptor
+import cn.liuguang.cinema.data.CatalogContainers
 import cn.liuguang.cinema.data.PublicLookup
+import cn.liuguang.cinema.data.RepositoryInput
 import cn.liuguang.cinema.data.bounded
+import cn.liuguang.cinema.data.hasSiteMarker
 import com.github.catvod.crawler.Spider
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -24,6 +27,7 @@ import java.io.IOException
 
 /** Small LRU of per-session runtimes with an independent lock per entry. */
 internal class RuntimeLru<T : Any>(private val limit: Int = 6, private val dispose: (T) -> Unit) {
+    init { require(limit > 0) }
     class Entry<T>(val value: T) {
         private val lanes = Array(31) { ReentrantLock(true) }
         fun lock(lane: String) = lanes[(lane.hashCode() and Int.MAX_VALUE) % lanes.size]
@@ -37,8 +41,11 @@ internal class RuntimeLru<T : Any>(private val limit: Int = 6, private val dispo
         }
     }
     private val entries = object : LinkedHashMap<String, Entry<T>>(8, 0.75f, true) {}
+    // An open response can keep an evicted runtime alive. A further request
+    // from that session must rejoin it, never start a second copy of its SDK.
+    private val draining = mutableMapOf<String, Entry<T>>()
 
-    inner class Lease internal constructor(internal val entry: Entry<T>,private val lane: ReentrantLock) {
+    inner class Lease internal constructor(private val key: String, internal val entry: Entry<T>,private val lane: ReentrantLock) {
         val value: T get() = entry.value
         private var released = false
         private var holdingLane = true
@@ -49,68 +56,85 @@ internal class RuntimeLru<T : Any>(private val limit: Int = 6, private val dispo
             holdingLane = false
             lane.unlock()
         }
+        fun discard() {
+            synchronized(entries) {
+                if (released) return
+                entries.remove(key,entry)
+                draining.remove(key,entry)
+                entry.retired = true
+            }
+        }
         fun release() {
             if (released) return
             released = true
             releaseLane()
-            val close = synchronized(entries) { entry.users--; entry.readyToDispose() }
-            if (close) runCatching { dispose(entry.value) }
+            leave(key,entry)
         }
     }
 
+    private fun leave(key: String, entry: Entry<T>) {
+        val close = synchronized(entries) {
+            check(entry.users > 0)
+            entry.users--
+            if (entry.users == 0 && draining.remove(key,entry)) entry.retired = true
+            entry.readyToDispose()
+        }
+        if (close) runCatching { dispose(entry.value) }
+    }
+
     fun acquire(key: String, lane: String = "", create: () -> T): Lease {
-        while (true) {
-            val victims = ArrayList<Entry<T>>()
-            val entry: Entry<T>
-            synchronized(entries) {
-                var current = entries[key]
-                if (current != null && current.retired) {
-                    entries.remove(key)
-                    current = null
-                }
-                if (current == null) {
-                    val fresh = Entry(create())
-                    entries[key] = fresh
-                    current = fresh
-                    if (entries.size > limit) {
-                        val iterator = entries.entries.iterator()
-                        while (entries.size > limit && iterator.hasNext()) {
-                            val row = iterator.next()
-                            if (row.key == key) continue
-                            iterator.remove()
-                            row.value.retired = true
-                            victims += row.value
-                        }
+        var victim: Entry<T>? = null
+        val entry = synchronized(entries) {
+            // closeSession interrupts workers before retiring the entry, even
+            // when a queued worker has not yet reached lockInterruptibly().
+            if (Thread.currentThread().isInterrupted) throw InterruptedException()
+            entries.getOrPut(key) { draining.remove(key) ?: Entry(create()) }.also { current ->
+                current.users++
+                if (entries.size > limit) {
+                    val iterator = entries.entries.iterator()
+                    val row = iterator.next()
+                    val name = row.key
+                    val old = row.value
+                    iterator.remove()
+                    if (old.users == 0) {
+                        old.retired = true
+                        if (old.readyToDispose()) victim = old
+                    } else {
+                        draining[name] = old
                     }
-                }
-                current!!.users++
-                entry = current!!
-            }
-            for (victim in victims) {
-                if (synchronized(entries) { victim.readyToDispose() }) runCatching { dispose(victim.value) }
-            }
-            val gate = entry.lock(lane)
-            var leased = false
-            try {
-                gate.lockInterruptibly()
-                if (synchronized(entries) { !entry.retired }) {
-                    leased = true
-                    return Lease(entry,gate)
-                }
-                gate.unlock()
-            } finally {
-                if (!leased) {
-                    val close = synchronized(entries) { entry.users--; entry.readyToDispose() }
-                    if (close) runCatching { dispose(entry.value) }
                 }
             }
         }
+        victim?.let { runCatching { dispose(it.value) } }
+        val gate = entry.lock(lane)
+        var leased = false
+        try {
+            gate.lockInterruptibly()
+            if (synchronized(entries) { entry.retired }) {
+                gate.unlock()
+                throw InterruptedException("Directory session retired")
+            }
+            leased = true
+            return Lease(key,entry,gate)
+        } finally {
+            if (!leased) leave(key,entry)
+        }
+    }
+
+    fun close(key: String) {
+        val value = synchronized(entries) {
+            val entry = entries.remove(key) ?: draining.remove(key) ?: return
+            entry.retired = true
+            entry.takeIf { it.readyToDispose() }
+        }
+        if (value != null) runCatching { dispose(value.value) }
     }
 
     fun closeAll() {
         val values = synchronized(entries) {
-            val list = entries.values.toList()
+            val list = entries.values + draining.values
             entries.clear()
+            draining.clear()
             list.forEach { it.retired = true }
             list
         }
@@ -118,6 +142,12 @@ internal class RuntimeLru<T : Any>(private val limit: Int = 6, private val dispo
             if (synchronized(entries) { entry.readyToDispose() }) runCatching { dispose(entry.value) }
         }
     }
+}
+
+// Settings entries may implement a command in detailContent itself. A
+// loading placeholder is not permission to run the gesture a second time.
+internal object DirectorySubmission {
+    fun once(operation: String, gesture: Boolean) = operation == "action" || gesture && operation == "detail"
 }
 
 // The native API uses an empty result both for a catalog without a detail
@@ -198,10 +228,10 @@ internal object DirectoryPlaceholder {
             "验证" !in raw && "\\u" !in raw)) return null
         val doc = runCatching { DirectoryHome.document(raw) }.getOrNull() ?: return message(raw)
         var data = doc
-        for (depth in 0..4) {
+        for (depth in 0..CatalogContainers.DEPTH) {
             try { cn.liuguang.cinema.data.CatalogCodec.verifyStatus(data) }
             catch (_: cn.liuguang.cinema.data.UserProblem) { return null }
-            if (depth == 4 || DirectoryHome.rows(data) != null) break
+            if (depth == CatalogContainers.DEPTH || DirectoryHome.rows(data) != null) break
             data = data.optJSONObject("data") ?: data.optJSONObject("result") ?: break
         }
         val rows = DirectoryHome.rows(data)
@@ -229,13 +259,16 @@ internal object DirectoryPlaceholder {
 
 /** Preserve real home lists, including CMS envelopes and bare arrays, before fallback. */
 internal object DirectoryHome {
-    private val keys = listOf("list","data","result","videos","vod_list","search_list")
-    fun document(raw: String): JSONObject = if (raw.trimStart().startsWith("["))
-        JSONObject().put("list",JSONArray(raw)) else JSONObject(raw)
-    fun rows(doc: JSONObject): JSONArray? = keys.firstNotNullOfOrNull { doc.optJSONArray(it) }
+    private val keys = CatalogContainers.lists
+    fun document(raw: String): JSONObject {
+        val text = RepositoryInput.normalizeJson(raw.trimStart('\uFEFF',' ','\r','\n','\t'))
+        return if (text.startsWith("[")) JSONObject().put("list",JSONArray(text))
+        else CatalogContainers.expand(JSONObject(text))
+    }
+    fun rows(doc: JSONObject): JSONArray? = CatalogContainers.rows(doc)
     fun payload(doc: JSONObject): JSONObject {
         var current = doc
-        for (i in 0 until 4) {
+        for (i in 0 until CatalogContainers.DEPTH) {
             if (rows(current) != null) break
             current = current.optJSONObject("data") ?: current.optJSONObject("result") ?: break
         }
@@ -268,6 +301,16 @@ internal object DirectoryHome {
             return doc.toString()
         }
         if ((rows(target)?.length() ?: 0) > 0) return raw
+        // A complete settings dialog is already a response. In particular,
+        // do not replace a login challenge's empty list with recommendations.
+        if (cn.liuguang.cinema.data.catalogPresentation(raw) != null) return raw
+        var envelope = doc
+        while (true) {
+            try { cn.liuguang.cinema.data.CatalogCodec.verifyStatus(envelope) }
+            catch (_: cn.liuguang.cinema.data.UserProblem) { return raw }
+            if (envelope === target) break
+            envelope = envelope.optJSONObject("data") ?: envelope.optJSONObject("result") ?: break
+        }
         val extra = try { fallback() }
             catch (e: InterruptedException) { throw e }
             catch (e: java.util.concurrent.CancellationException) { throw e }
@@ -275,6 +318,7 @@ internal object DirectoryHome {
             // Some providers load an optional native recommender only in homeVideoContent.
             catch (e: LinkageError) { if (hasCategories(raw)) return raw else throw e }
         if (DirectoryPlaceholder.status(extra) != null) return if (hasCategories(raw)) raw else extra
+        if (!hasCategories(raw) && cn.liuguang.cinema.data.catalogPresentation(extra) != null) return extra
         val list = runCatching {
             cn.liuguang.cinema.data.CatalogCodec.parse(extra,"directory.home")
             rows(payload(document(extra)))
@@ -299,13 +343,25 @@ open class DirectoryService : Service() {
     private val executor = Executors.newCachedThreadPool { runnable ->
         Thread(runnable, "directory-worker").apply { isDaemon = true }
     }
-    private val runtimes = RuntimeLru<DirectoryRuntime>(6) { runtime -> runCatching { runtime.close() } }
+    private val runtimes = RuntimeLru<DirectoryRuntime>(6) { runtime ->
+        // onUnbind may run while another connection is being established.
+        // Retire its entries synchronously, but never call a provider's
+        // destroy/close callback on Android's UI thread.
+        if (android.os.Looper.myLooper() === android.os.Looper.getMainLooper())
+            executor.execute { runCatching { runtime.close() } }
+        else runCatching { runtime.close() }
+    }
     // Interrupt a cancelled wait inside playerContent, including a site waiting for a
     // scan that is no longer on screen. Never interrupt a reused executor thread.
-    private inner class Pending {
+    private inner class Pending(val session: String) {
         private var source: InputStream? = null
         private var cancelled = false
         private var worker: Thread? = null
+        private var scope: DirectoryTransport.Scope? = null
+        @Synchronized fun attach(value: DirectoryTransport.Scope) {
+            if (cancelled) throw InterruptedException()
+            scope = value
+        }
         @Synchronized fun enter() {
             if (cancelled) throw InterruptedException()
             worker = Thread.currentThread()
@@ -317,11 +373,13 @@ open class DirectoryService : Service() {
         @Synchronized fun cancel() {
             if (cancelled) return
             cancelled = true
+            val calls = scope?.revoke().orEmpty()
             worker?.interrupt()
             // A network read may ignore interruption. Never block Binder.
+            if (calls.isNotEmpty()) runCatching { executor.execute { calls.forEach { it.cancel() } } }
             source?.let { stream -> runCatching { executor.execute { runCatching { stream.close() } } } }
         }
-        @Synchronized fun leave() { worker = null; source = null }
+        @Synchronized fun leave() { worker = null; source = null; scope = null }
     }
     private val pending = java.util.concurrent.ConcurrentHashMap<String, Pending>()
     private val binder = object : IDirectory.Stub() {
@@ -329,8 +387,13 @@ open class DirectoryService : Service() {
             pending[requestId]?.cancel()
             if (!isolated) DirectoryWindow.release(requestId)
         }
-        override fun read(requestId: String, archive: ParcelFileDescriptor, query: String, result: ParcelFileDescriptor, network: IReadPublic) {
-            val work = Pending()
+        override fun closeSession(sessionId: String) {
+            pending.forEach { (id,work) -> if (work.session == sessionId) cancel(id) }
+            // close() can call provider code. Keep it off Binder.
+            if (!executor.isShutdown) runCatching { executor.execute { runtimes.close(sessionId) } }
+        }
+        override fun read(sessionId: String, requestId: String, archive: ParcelFileDescriptor, query: String, result: ParcelFileDescriptor, network: IReadPublic) {
+            val work = Pending(sessionId)
             if (pending.putIfAbsent(requestId,work) != null) {
                 archive.close()
                 result.closeWithError("重复请求")
@@ -342,26 +405,35 @@ open class DirectoryService : Service() {
                 var runtime: DirectoryRuntime? = null
                 var acquired: Spider? = null
                 var window: DirectoryWindow? = null
+                var networkScope: DirectoryTransport.Scope? = null
+                var editing = false
                 try {
                     work.enter()
                     val request = JSONObject(query)
-                    val session = request.optString("session")
-                    val archiveKey = request.optString("jar").takeIf { it.matches(Regex("[0-9a-fA-F]{8,64}")) }
-                        ?: session.ifEmpty { "archive" }
-                    val key = "$archiveKey:$session"
+                    require(sessionId == request.getString("session") && sessionId.matches(Regex("catalog[0-9a-f]{32}")))
                     val lane = if (isolated) "" else request.optString("api")
-                    lease = runtimes.acquire(key,lane) { DirectoryRuntime(applicationContext, isolated) }
+                    lease = runtimes.acquire(sessionId,lane) { DirectoryRuntime(applicationContext, isolated) }
                     runtime = lease.value
                     val mapped = !isolated && request.optBoolean("_cookieMap")
                     runtime.cookieBridge(if (mapped) network else null)
                     val native = if (isolated) null else nativeClient(request.optString("_directoryDns"))
-                    Spider.installDirectoryTransport(if (native == null || mapped) transport(network,native) else native)
+                    val single = native != null && (request.optBoolean("_singleAttempt") || request.optString("op") == "action")
+                    val route = if (native == null || mapped) transport(network,native)
+                        else okhttp3.Interceptor { chain -> chain.proceed(chain.request()) }
+                    val active = runtime.transport.open(request.getString("site"),native ?: directClient,route,single,mapped)
+                    networkScope = active
+                    work.attach(active)
                     com.github.catvod.utils.Notify.clear()
-                    val spider = runtime.obtain(archive, request)
+                    val edits = if (!isolated && request.optBoolean("_writeOptions")) DirectoryOptions.Edits() else null
+                    val spider = runtime.obtain(archive, request, network)
                     acquired = spider
+                    // Never persist implicit constructor defaults or background
+                    // catalog activity as a user change.
+                    runtime.editSettings(edits)
+                    editing = edits != null
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     if (!isolated && request.optString("_window") == requestId)
-                        window = runtime.openWindow(requestId,network)
+                        window = runtime.openWindow(requestId,network,edits)
                     if (request.optString("op") == "proxy") {
                         // The worker can be recreated between playback and a
                         // playlist/key request. Rebind only its local archive.
@@ -370,8 +442,10 @@ open class DirectoryService : Service() {
                         request.optJSONObject("params")?.let { obj ->
                             obj.keys().forEach { key -> params[key] = obj.optString(key) }
                         }
+                        // Keep the caller's offset even if the component edits its parameter map.
+                        val requestedRange = params["range"]
                         writeProxy(spider.directoryProxy(params) ?: com.github.catvod.proxy.Proxy.proxy(params),
-                            result,network,work,lease::releaseLane)
+                            result,network,work,requestedRange,lease::releaseLane)
                         return@execute
                     }
                     val raw = execute(spider, request)
@@ -385,17 +459,27 @@ open class DirectoryService : Service() {
                         } else mapped
                     } else raw
                     window?.awaitDialog()
-                    val value = when (request.optString("op")) {
+                    val value = when (val operation = request.optString("op")) {
                         "detail" -> DirectoryDetailResult.encode(json,window?.presented == true)
                         "action" -> DirectoryDetailResult.action(json,window?.presented == true,
+                            com.github.catvod.utils.Notify.consumeLast())
+                        "player","search" -> DirectoryGap.encode(spider,operation,json,window?.presented == true,
                             com.github.catvod.utils.Notify.consumeLast())
                         else -> json
                     }
                     require(value.isNotBlank())
                     val data = value.toByteArray()
                     require(data.size <= 8 * 1024 * 1024)
+                    if (Thread.currentThread().isInterrupted) throw InterruptedException()
+                    val valid = !value.startsWith("!directory/") || value == DirectoryDetailResult.CLOSED
+                    if (valid) edits?.changes()?.let { check(network.stageSettings(it)) }
+                    else if (editing) lease.discard()
                     ParcelFileDescriptor.AutoCloseOutputStream(result).use { it.write(data) }
                 } catch (error: Throwable) {
+                    // SharedPreferences were visible inside the worker while
+                    // the gesture ran. Discard uncommitted values before the
+                    // host can receive the error and retry.
+                    if (editing) lease?.discard()
                     // Only a closed set of codes may cross the boundary, never a provider message or URL.
                     runCatching {
                         val fault = if (error is DirectoryPlaceholder.Notice) error.status
@@ -406,17 +490,18 @@ open class DirectoryService : Service() {
                         ParcelFileDescriptor.AutoCloseOutputStream(result).use { it.write(tag) }
                     }
                 } finally {
+                    runCatching { networkScope?.close() }
                     work.leave()
                     pending.remove(requestId,work)
                     window?.close()
                     DirectoryWindow.leave()
                     runtime?.cookieBridge(null)
+                    runtime?.editSettings(null)
                     runCatching { runtime?.release(acquired) }
                     com.github.catvod.utils.Notify.clear()
                     com.github.catvod.Init.init(null)
                     Thread.currentThread().contextClassLoader = parent
                     runCatching { result.close() }
-                    Spider.installDirectoryTransport(null)
                     runCatching { archive.close() }
                     runCatching { lease?.release() }
                 }
@@ -431,7 +516,8 @@ open class DirectoryService : Service() {
             if (Thread.currentThread().isInterrupted) throw InterruptedException()
             val answer = dispatch(spider,q,lastAttempt = retries == startupDelays.size)
             val status = DirectoryPlaceholder.status(answer) ?: return answer
-            if (status != DirectoryFault.STARTING || retries == startupDelays.size) throw DirectoryPlaceholder.Notice(status)
+            if (q.optBoolean("_singleAttempt") || status != DirectoryFault.STARTING || retries == startupDelays.size)
+                throw DirectoryPlaceholder.Notice(status)
             Thread.sleep(startupDelays[retries++])
         }
     }
@@ -452,7 +538,7 @@ open class DirectoryService : Service() {
                 filters.keys().forEach { options[it] = filters.getString(it) }
                 spider.categoryContent(value, page, true, options)
             }
-            "search" -> spider.searchContent(value, false, page)
+            "search" -> spider.searchContent(value, false, page).orEmpty()
             "detail" -> spider.detailContent(listOf(value)).orEmpty()
             "player" -> {
                 val flag = q.optString("flag")
@@ -460,11 +546,7 @@ open class DirectoryService : Service() {
                 val vip = q.optJSONArray("vip")?.let { array ->
                     (0 until array.length()).map { array.optString(it) }.filter(String::isNotBlank)
                 }.orEmpty()
-                spider.playerContent(flag, id, vip).orEmpty().ifBlank {
-                    JSONObject().put("type","msg").put("msg",com.github.catvod.utils.Notify.consumeLast().ifBlank {
-                        "站点播放接口未返回地址或授权信息，请重试、切换线路或检查网盘授权"
-                    }).toString()
-                }
+                spider.playerContent(flag, id, vip).orEmpty()
             }
             "live" -> spider.liveContent(value)
             "action" -> spider.action(value).orEmpty().trim()
@@ -481,13 +563,13 @@ open class DirectoryService : Service() {
     }
 
     private fun writeProxy(result: Any?, destination: ParcelFileDescriptor, network: IReadPublic,
-                           pending: Pending, releaseLane: () -> Unit) {
+                           pending: Pending, requestedRange: String?, releaseLane: () -> Unit) {
         if (result == null) throw IllegalArgumentException()
         var status = 200
         var contentType = "application/octet-stream"
         var body: ByteArray? = null
         var source: InputStream? = null
-        val headers = JSONObject()
+        val headers = linkedMapOf<String,String>()
         fun consume(value: Any?, first: Boolean) {
             when (value) {
                 null -> Unit
@@ -498,8 +580,7 @@ open class DirectoryService : Service() {
                 }
                 is Number -> if (first && value.toInt() in 200..599) status = value.toInt()
                 is Map<*, *> -> value.forEach { (k, v) ->
-                    if (k != null && v != null && headers.length() < 64)
-                        headers.put(k.toString().take(128),v.toString().take(4096))
+                    if (k != null && v != null) DirectoryMedia.addHeader(headers,k.toString(),v)
                 }
                 is String -> {
                     val trimmed = value.trim()
@@ -511,17 +592,26 @@ open class DirectoryService : Service() {
                 else -> if (body == null && source == null) body = value.toString().toByteArray(Charsets.UTF_8)
             }
         }
-        fun send(bytes: ByteArray, type: String) {
-            val meta = JSONObject().put("status",status).put("contentType",type).put("headers",headers)
+        fun send(bytes: ByteArray, type: String, progressive: Boolean = false) {
+            val meta = JSONObject().put("status",status).put("contentType",type).put("headers",JSONObject(headers))
+            if (progressive) meta.put("progressive",true)
             val frame = DirectoryProxyFrame(meta,bytes)
             ParcelFileDescriptor.AutoCloseOutputStream(destination).use { frame.write(it) }
         }
         try {
-            if (result is Array<*>) result.forEachIndexed { i,item -> consume(item,i == 0) }
-            else consume(result,true)
-            source?.buffered()?.let { reader ->
-                pending.reading(reader)
-                val prefix = if (isolated) null else LiveFlv.header(reader,status,contentType)
+            if (result is Array<*>) {
+                // Own the stream before rejecting header maps, whatever their position.
+                result.forEachIndexed { i,item -> if (item !is Map<*,*>) consume(item,i == 0) }
+                result.forEach { item -> if (item is Map<*,*>) consume(item,false) }
+            } else consume(result,true)
+            val reader = source?.buffered()?.also { pending.reading(it) }
+            val prefix = if (isolated || reader == null) null else LiveFlv.header(reader,status,contentType)
+            if (prefix != null) headers.keys.retainAll(DirectoryMedia.liveHeaders(headers).keys)
+            val frame = if (status == 200 || status == 206)
+                DirectoryMedia.frame(status,contentType,headers,verifiedFlv=prefix != null)?.takeIf { it.matches(requestedRange) }
+                    ?: throw IOException("Invalid directory media range")
+            else null
+            if (reader != null) {
                 if (prefix != null) {
                     val media = network.openLive()
                     if (media == null) {
@@ -534,13 +624,29 @@ open class DirectoryService : Service() {
                     }
                     return
                 }
+                // Only a verified local runtime can stream a finite file through
+                // the existing cancellable pipe. Isolated components, playlists,
+                // small objects and non-media responses retain the bounded frame.
+                if (!isolated && frame?.stream == true && DirectoryMedia.binary(reader,frame.bytes,frame.start ?: 0L)) {
+                    val media = network.openLive()
+                    if (media == null) send(ByteArray(0),contentType,progressive=true)
+                    else ParcelFileDescriptor.AutoCloseOutputStream(media).use { output ->
+                        releaseLane()
+                        send(ByteArray(0),contentType,progressive=true)
+                        DirectoryMedia.copy(reader,output,frame.bytes)
+                    }
+                    return
+                }
                 body = reader.bounded(DirectoryProxyFrame.MAX_BODY)
             }
             val original = body ?: ByteArray(0)
+            if (frame != null && frame.bytes >= 0 && frame.bytes != original.size.toLong())
+                throw IOException("Incorrect proxy frame size")
             val endpoint = proxyEndpoint()
-            val bytes = if (endpoint != null && (contentType.contains("mpegurl",true) ||
+            val bytes = if (status == 200 && endpoint != null && (contentType.contains("mpegurl",true) ||
                     original.size >= 7 && String(original,0,7,Charsets.ISO_8859_1) == "#EXTM3U"))
                 endpoint.playlist(original.toString(Charsets.UTF_8)).toByteArray() else original
+            if (bytes !== original) headers.keys.removeAll { it.equals("Content-Length",true) }
             send(bytes,contentType)
         } finally {
             runCatching { source?.close() }
@@ -556,6 +662,14 @@ open class DirectoryService : Service() {
             .callTimeout(23, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
+            .addNetworkInterceptor { chain ->
+                // Also covers stale references after revocation and redirects.
+                // Valid bridge requests never reach this native transport.
+                val request = chain.request()
+                if (request.url.toString().hasSiteMarker() || request.headers.any { it.second.hasSiteMarker() })
+                    throw IOException("站点账号引用无效")
+                chain.proceed(request)
+            }
             .build()
     }
 
@@ -571,30 +685,32 @@ open class DirectoryService : Service() {
         }
     }
 
-    private fun transport(network: IReadPublic, native: OkHttpClient? = null): OkHttpClient =
-        (native ?: directClient).newBuilder().addInterceptor { chain ->
-        val req = chain.request()
-        if (native != null && req.headers("Cookie").none { "lg_site=" in it }) return@addInterceptor chain.proceed(req)
-        if (native != null && req.headers("Cookie").size != 1) throw IOException("站点账号引用无效")
-        if (req.method !in setOf("GET", "POST", "PUT", "HEAD", "PATCH", "DELETE")) throw IOException("不支持的请求方式")
-        val headers = JSONObject().apply { req.headers.names().forEach { put(it, req.header(it)) } }
-        val body = if (req.method in setOf("POST", "PUT", "PATCH", "DELETE")) {
-            val payload = req.body
-            if (payload == null) null else {
-                val buffer = Buffer()
-                payload.writeTo(buffer)
-                if (buffer.size > 2L * 1024 * 1024) throw IOException("请求体过大")
-                buffer.readByteArray()
-            }
-        } else null
-        val file = network.request(req.method, req.url.toString(), headers.toString(), body) ?: throw IOException("请求被拒绝")
-        val raw = ParcelFileDescriptor.AutoCloseInputStream(file).use { it.bounded(8 * 1024 * 1024 + 128 * 1024) }
-        val wire = DirectoryWire.decode(raw) ?: throw IOException("目录响应无效")
-        val code = wire.code.takeIf { it in 100..599 } ?: 200
-        Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code)
-            .message(wire.message.ifBlank { if (code in 200..299) "OK" else "HTTP $code" })
-            .headers(wire.headers()).body(wire.body.toResponseBody(null)).build()
-    }.build()
+    private fun transport(network: IReadPublic, native: OkHttpClient? = null): okhttp3.Interceptor =
+        okhttp3.Interceptor { chain ->
+            val req = chain.request()
+            if (req.url.toString().hasSiteMarker() || req.headers.any { !it.first.equals("Cookie",true) && it.second.hasSiteMarker() })
+                throw IOException("站点账号引用无效")
+            if (native != null && req.headers("Cookie").none { it.hasSiteMarker() }) return@Interceptor chain.proceed(req)
+            if (native != null && req.headers("Cookie").size != 1) throw IOException("站点账号引用无效")
+            if (req.method !in setOf("GET", "POST", "PUT", "HEAD", "PATCH", "DELETE")) throw IOException("不支持的请求方式")
+            val headers = JSONObject().apply { req.headers.names().forEach { put(it, req.header(it)) } }
+            val body = if (req.method in setOf("POST", "PUT", "PATCH", "DELETE")) {
+                val payload = req.body
+                if (payload == null) null else {
+                    val buffer = Buffer()
+                    payload.writeTo(buffer)
+                    if (buffer.size > 2L * 1024 * 1024) throw IOException("请求体过大")
+                    buffer.readByteArray()
+                }
+            } else null
+            val file = network.request(req.method, req.url.toString(), headers.toString(), body) ?: throw IOException("请求被拒绝")
+            val raw = ParcelFileDescriptor.AutoCloseInputStream(file).use { it.bounded(8 * 1024 * 1024 + 128 * 1024) }
+            val wire = DirectoryWire.decode(raw) ?: throw IOException("目录响应无效")
+            val code = wire.code.takeIf { it in 100..599 } ?: 200
+            Response.Builder().request(req).protocol(Protocol.HTTP_1_1).code(code)
+                .message(wire.message.ifBlank { if (code in 200..299) "OK" else "HTTP $code" })
+                .headers(wire.headers()).body(wire.body.toResponseBody(null)).build()
+        }
 
     override fun onBind(intent: Intent) = binder
     override fun onUnbind(intent: Intent?): Boolean {

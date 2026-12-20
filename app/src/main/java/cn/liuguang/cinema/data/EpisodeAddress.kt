@@ -1,6 +1,10 @@
 package cn.liuguang.cinema.data
 
 import cn.liuguang.cinema.catalog.MediaPageFailure
+import cn.liuguang.cinema.catalog.DirectoryPlayerProbe
+import cn.liuguang.cinema.catalog.DirectoryPlayerProbe.Target as ProbeTarget
+import cn.liuguang.cinema.catalog.DirectoryGap
+import cn.liuguang.cinema.catalog.DirectoryGapProblem
 import cn.liuguang.cinema.catalog.WebSniffer
 import cn.liuguang.cinema.catalog.XbpqEngine
 import cn.liuguang.cinema.catalog.requiresDirectory
@@ -93,7 +97,7 @@ internal object EpisodeAddress {
         for (key in obj.keys()) {
             if (!key.matches(Regex("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}"))) continue
             val value = obj.optString(key)
-            if (value.length in 1..4096 && value.none { it.isISOControl() || it == '\r' || it == '\n' })
+            if (value.length in 1..4096 && !value.hasSiteMarker() && value.none { it.isISOControl() || it == '\r' || it == '\n' })
                 out[key] = value
         }
         return out
@@ -105,6 +109,23 @@ internal object EpisodeAddress {
     private fun isDirectStreamProtocol(url: String): Boolean =
         url.startsWith("rtsp://", true) || url.startsWith("rtmp://", true) ||
             url.startsWith("rtmps://", true) || MagnetStream.isMagnet(url)
+
+    internal fun directAfterBlank(gap: DirectoryGap, id: String): Boolean =
+        (gap == DirectoryGap.EMPTY_PLAYER || gap == DirectoryGap.MISSING_PLAYER || gap == DirectoryGap.PROXY_ONLY) &&
+            id.length <= 16384 && Net.isPublicEndpoint(id) && id.mediaUrl() && !id.hasSiteMarker() &&
+            !isLoginPage(id) && CloudShare.parse(id) == null
+
+    internal fun proxyAfterMissing(gap: DirectoryGap, id: String): Boolean {
+        if (gap != DirectoryGap.PROXY_ONLY || !id.startsWith("proxy://",true) ||
+            id.length !in 9..8192 || '#' in id || id.hasSiteMarker() || id.any(Char::isISOControl)) return false
+        val fields = id.substring(8).removePrefix("?").split('&',limit=129)
+        if (fields.size !in 1..127) return false
+        return fields.all { field ->
+            val name = field.substringBefore('=')
+            name.isNotEmpty() && name.all { it.isLetterOrDigit() || it in "_.-" } &&
+                !name.equals("site",true) && !name.equals("range",true)
+        }
+    }
 
     private fun interaction(site: Site, request: Playback, row: JSONObject) {
         val imageKeys = listOf("imageUrl", "image", "img", "pic", "qrcodeUrl", "qrUrl")
@@ -182,6 +203,29 @@ internal object EpisodeAddress {
         }
     }
 
+    private val rowAddresses = listOf("url","play_url","playUrl","v")
+    private val notQualityLabels = setOf(
+        "header","headers","referer","user-agent","cookie","authorization","sub","subtitle","subtitles",
+        "danmaku","danmu","pic","poster","image","imageurl","img","cover","logo","icon","thumbnail",
+        "title","name","quality","label","msg","message","desc","error","reason","code","status",
+        "type","action","actionid","qrcode","qr","qrurl","qrcodeurl","qrcodecontent","link","web",
+        "values","position","parse","jx","data","result")
+
+    private fun JSONObject.rowAddress(): String = rowAddresses.firstNotNullOfOrNull {
+        (opt(it) as? String)?.takeIf(String::isNotBlank)
+    }.orEmpty()
+
+    private fun permitsEmptyResponse(layer: JSONObject): Boolean =
+        (!layer.has("list") || layer.optJSONArray("list")?.length()==0) &&
+            listOf("code","status").all { key ->
+                layer.text(key).lowercase() in setOf("","0","1","200","ok","success")
+            } && listOf("errorCode","errno").all { layer.text(it) in setOf("","0") } &&
+            (!layer.has("success") || layer.text("success").lowercase() in setOf("true","1")) &&
+            listOf("login","auth","permission","needLogin","needAuth").none(layer::has) &&
+            listOf("msg","message","error","reason").all { key ->
+                layer.text(key).lowercase() in setOf("","解析失败","播放地址为空","未找到播放地址","成功","ok","success")
+            }
+
     internal fun extract(site: Site, request: Playback, from: String, text: String): Extracted {
         val value = text.trim().trimStart('\uFEFF')
         if (value.length > 512 * 1024) throw UserProblem("站点播放响应过大")
@@ -209,8 +253,32 @@ internal object EpisodeAddress {
             layers += child
         }
         layers.forEach { interaction(site, request, it) }
-        val parse = layers.any { flag(it, "parse") }
-        val jx = layers.any { flag(it, "jx") }
+        val prefix = layers.asReversed().firstNotNullOfOrNull { layer ->
+            (layer.opt("playUrl") as? String)?.trim()?.takeIf { it.isNotBlank() &&
+                listOf("url", "play_url", "urls").any { key -> layer.has(key) && !layer.isNull(key) } }
+        }.orEmpty()
+        val originField = layers.asReversed().firstNotNullOfOrNull { layer ->
+            val primary = listOf("url", "play_url", "urls", "playUrl").firstNotNullOfOrNull { key ->
+                if (key == "playUrl" && prefix.isNotEmpty()) null else
+                    container(layer.opt(key)?.takeUnless { it == JSONObject.NULL || it is String && it.isBlank() })
+            } ?: layer.takeIf { it.optJSONArray("values") != null } ?: return@firstNotNullOfOrNull null
+            // Some SDKs always serialize an empty single URL beside the real
+            // qualities. Only consider that same response's explicit array.
+            // A rejected URL, private address or unsupported schema cannot
+            // silently fall through to another field, endpoint or operation.
+            val empty = primary is JSONArray && primary.length() == 0 || primary is JSONObject && primary.length() == 0
+            val alternate = if (empty && prefix.isEmpty() && layers.all { response ->
+                permitsEmptyResponse(response) && listOf("msg","message","error","reason").all {
+                    response.text(it).lowercase() in setOf("","成功","ok","success")
+                }
+            })
+                (container(layer.opt("urls")) as? JSONArray)?.takeIf { it.length() > 0 } else null
+            layer to (alternate ?: primary)
+        }
+        val media = originField?.second
+        if (media is JSONObject) interaction(site,request,media)
+        val parse = layers.any { flag(it, "parse") } || media is JSONObject && flag(media,"parse")
+        val jx = layers.any { flag(it, "jx") } || media is JSONObject && flag(media,"jx")
         val restricted = site.publicOnly || request.publicOnly || request.film.publicOnly
         val choices = ArrayList<StreamChoice>()
         var parserTarget = ""
@@ -220,20 +288,16 @@ internal object EpisodeAddress {
         val headers = layers.asReversed().firstNotNullOfOrNull {
             (it.opt("header") ?: it.opt("headers"))?.takeUnless { h -> h == JSONObject.NULL }
         }.let(::headerMap)
-        val prefix = layers.asReversed().firstNotNullOfOrNull { layer ->
-            (layer.opt("playUrl") as? String)?.trim()?.takeIf { it.isNotBlank() &&
-                listOf("url", "play_url", "urls").any { key -> layer.has(key) && !layer.isNull(key) } }
-        }.orEmpty()
         fun normalize(raw: String, parser: Boolean = false): String? {
             val trimmed = raw.trim()
-            if (trimmed.length !in 1..16384 || trimmed.any(Char::isISOControl)) return null
+            if (trimmed.length !in 1..16384 || trimmed.any(Char::isISOControl) || trimmed.hasSiteMarker()) return null
             if (prefix.isEmpty() && (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true) || isDirectStreamProtocol(trimmed)))
                 return trimmed
             // TVBox Result.getRealUrl is playUrl + url; playUrl is not a second quality.
             val target = if (prefix.isEmpty() && !parse && !jx && !parser && site.isSpider && !site.fromPeer &&
                 restricted) directPlaylist(trimmed) ?: return null else prefix + trimmed
             val url = if (target.startsWith("/") || target.startsWith("./") || target.startsWith("../")) absolute(from,target) else target
-            if (!url.web() || url.length > 16384 || isLoginPage(url) || !parse && !jx && !parser && isNonMediaPage(url)) return null
+            if (!url.web() || url.length > 16384 || url.hasSiteMarker() || isLoginPage(url) || !parse && !jx && !parser && isNonMediaPage(url)) return null
             if (restricted && !Net.isPublicEndpoint(url)) return null
             return url
         }
@@ -265,9 +329,12 @@ internal object EpisodeAddress {
                 playbackScopedHeaders(source.trim(),url,combined) else combined
         }
         fun entry(row: JSONObject, fallback: String = "") {
+            if (listOf("action","actionId","qrcode","qr","qrcodeUrl","qrUrl","qrcodeContent","fields","options")
+                    .any { !row.isNull(it) && row.text(it).isNotBlank() } ||
+                row.text("type").lowercase() in setOf("qrcode","qr","image","img","input","edit","menu","select","msg","dialog")) return
+            try { CatalogCodec.verifyStatus(row) } catch (_: UserProblem) { return }
             val name = listOf("name", "title", "quality", "n").firstNotNullOfOrNull { row.text(it).takeIf(String::isNotBlank) }.orEmpty().ifBlank { fallback }
-            val source = listOf("url", "play_url", "playUrl", "v").firstNotNullOfOrNull { (row.opt(it) as? String)?.takeIf(String::isNotBlank) }.orEmpty()
-            add(name,source,headerMap(row.opt("header") ?: row.opt("headers")),row)
+            add(name,row.rowAddress(),headerMap(row.opt("header") ?: row.opt("headers")),row)
         }
         fun labelOrAddress(value: String) = value.web() || isDirectStreamProtocol(value) ||
             value.startsWith("proxy://", true) || value.startsWith("push://", true) ||
@@ -278,6 +345,12 @@ internal object EpisodeAddress {
             while (i < minOf(64, media.length()) && choices.size < 32) {
                 when (val item = media.opt(i++)) {
                     is JSONObject -> entry(item)
+                    is JSONArray -> if (item.length() == 2) {
+                        val label = item.opt(0) as? String
+                        val address = item.opt(1) as? String
+                        if (label != null && label.length in 1..48 && !labelOrAddress(label) && "://" !in label &&
+                            address != null && labelOrAddress(address)) add(label,address)
+                    }
                     is String -> {
                         val next = media.opt(i) as? String
                         if (labelOrAddress(item)) add("", item)
@@ -289,16 +362,9 @@ internal object EpisodeAddress {
                 }
             }
         }
-        val source = layers.asReversed().firstNotNullOfOrNull { layer ->
-            listOf("url", "play_url", "urls", "playUrl").firstNotNullOfOrNull { key ->
-                container(layer.opt(key)?.takeUnless { it == JSONObject.NULL || it is String && it.isBlank() })
-            }?.let { layer to it } ?: layer.takeIf { it.optJSONArray("values") != null }?.let { layer to it }
-        }
-        val media = source?.second
-        if (media is JSONObject) interaction(site,request,media)
         when (media) {
             is String -> {
-                val row = source.first
+                val row = originField.first
                 val title = row.text("quality").ifBlank { row.text("label") }
                 add(title,media,metadata=row)
             }
@@ -308,13 +374,14 @@ internal object EpisodeAddress {
                     array(values)
                     val position = media.optInt("position", 0)
                     if (position in 0 until minOf(64, values.length())) {
-                        val selected = values.optJSONObject(position)?.text("v")?.let(::normalize)
+                        val selected = values.optJSONObject(position)?.rowAddress()?.let(::normalize)
                         val index = choices.indexOfFirst { it.url == selected }
                         if (index > 0) choices.add(0, choices.removeAt(index))
                     }
                 }
-                listOf("url", "play_url", "playUrl", "v").any(media::has) -> entry(media)
+                rowAddresses.any(media::has) -> entry(media)
                 else -> media.keys().asSequence().take(32).forEach { key ->
+                    if (key.lowercase() in notQualityLabels) return@forEach
                     when (val item = media.opt(key)) {
                         is String -> add(key, item)
                         is JSONObject -> entry(item, key)
@@ -325,6 +392,26 @@ internal object EpisodeAddress {
         }
         if (choices.isEmpty() && parserTarget.isBlank() && !parse && !jx) {
             layers.asReversed().firstNotNullOfOrNull(::loginNotice)?.let { interaction(site,request,it) }
+            // A raw provider envelope is valid only for an identified file on
+            // this line. Keep explicit player URLs, parser instructions and
+            // provider denials authoritative. This never grants media cookies.
+            if (prefix.isEmpty() && request.film.site == site.hash && !request.live && request.cast == null &&
+                request.cacheId.isEmpty() && refusal(layers) == null) {
+                val line = request.film.lines.getOrNull(request.line)
+                val raw = line?.episodes?.getOrNull(request.index)?.url
+                val file = if (line != null && raw != null)
+                    CloudEpisode.parse(raw,CloudEpisode.lineService(line.name)?.provider) else null
+                if (file != null && layers.indices.all { index ->
+                        DrivePlayerReply.accepted(file.link.provider,file.fileId,layers[index],layers.getOrNull(index-1))
+                    }) {
+                    for (layer in layers) {
+                        val rows = DrivePlayerReply.rows(file.link.provider,file.fileId,layer)
+                        if (rows.isEmpty()) continue
+                        for (row in rows) add(row.name,row.url,metadata=row.metrics)
+                        break
+                    }
+                }
+            }
         }
         val danmaku = data.text("danmaku").ifEmpty { data.text("danmu") }.ifEmpty { doc.text("danmaku") }
         val subtitle = data.text("sub").ifEmpty { data.text("subtitle") }.ifEmpty { data.text("subtitles") }
@@ -333,7 +420,7 @@ internal object EpisodeAddress {
         // A missing field alone is not proof of an empty media response. In
         // particular a denial or an unrecognized provider schema must stop here.
         val refusal = if (choices.isEmpty() && parserTarget.isBlank()) refusal(layers) else null
-        val emptyAddress = refusal==null && !parse && !jx && choices.isEmpty() && parserTarget.isBlank() &&
+        val emptyAddress = refusal==null && !parse && !jx && prefix.isEmpty() && choices.isEmpty() && parserTarget.isBlank() &&
             (media == null || media is JSONArray && media.length()==0 || media is JSONObject && media.length()==0) &&
             layers.any { layer ->
                 listOf("url","play_url","urls","playUrl").any(layer::has) ||
@@ -342,17 +429,7 @@ internal object EpisodeAddress {
                     layer.optJSONArray("list")?.length()==0 &&
                         listOf("parse","jx").all { layer.text(it).lowercase() in setOf("0","false") }
             } &&
-            layers.all { layer ->
-                (!layer.has("list") || layer.optJSONArray("list")?.length()==0) &&
-                listOf("code","status").all { key ->
-                    layer.text(key).lowercase() in setOf("","0","1","200","ok","success")
-                } && listOf("errorCode","errno").all { layer.text(it) in setOf("","0") } &&
-                    (!layer.has("success") || layer.text("success").lowercase() in setOf("true","1")) &&
-                    listOf("login","auth","permission","needLogin","needAuth").none(layer::has) &&
-                    listOf("msg","message","error","reason").all { key ->
-                        layer.text(key).lowercase() in setOf("","解析失败","播放地址为空","未找到播放地址","成功","ok","success")
-                    }
-            }
+            layers.all(::permitsEmptyResponse)
         val unsupported = if (refusal == null && !emptyAddress && !parse && !jx && parseUrl.isEmpty() &&
             choices.isEmpty() && layers.size == 1) NativePlaylist.directValue(site,doc) else null
         return Extracted(choices,headers,parse || choices.isEmpty() && rowParse,
@@ -392,7 +469,7 @@ private fun combineHeaders(vararg maps: Map<String, String>): Map<String, String
     val out = linkedMapOf<String, String>()
     for (map in maps) for ((key, value) in map) {
         if (!key.matches(Regex("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}")) ||
-            value.length !in 1..4096 || value.any(Char::isISOControl)) continue
+            value.length !in 1..4096 || value.hasSiteMarker() || value.any(Char::isISOControl)) continue
         out.keys.firstOrNull { it.equals(key, true) }?.let(out::remove)
         out[key] = value
     }
@@ -429,10 +506,21 @@ private fun playbackHeaders(site: Site, from: String, target: String, extra: Map
 internal inline fun <T> playbackAttempt(block: () -> T): T? = try { block() }
     catch (e: CancellationException) { throw e }
     catch (e: SitePlaybackInteractionException) { throw e }
+    catch (e: BiliVerificationNeeded) { throw e }
+    catch (e: BiliPermissionProblem) { throw e }
     catch (e: MediaPageFailure) { throw e }
     catch (_: Exception) { null }
 
 private val urlTemplate = Regex("""\{url\}|%7Burl%7D""",RegexOption.IGNORE_CASE)
+
+/** Only a real page may contain embedded HTML media. Never scan arbitrary
+ * fields in a JSON response for links, even when its URL list was empty. */
+internal fun parserPageMedia(text: String, from: String, rules: List<SniffRule>, publicOnly: Boolean): String? {
+    val page = text.trimStart('\uFEFF',' ','\t','\r','\n')
+    if (!page.startsWith('<') || isLoginPage(from) || page.contains("type=\"password\"",true) ||
+        page.contains("type='password'",true)) return null
+    return WebSniffer.extractMedia(page, from, rules, publicOnly)?.takeUnless { it.hasSiteMarker() }
+}
 
 /** Keep parser options in place. A stale or empty url= in the middle of a
  * signed query is not a place to append text to the last parameter. */
@@ -487,11 +575,10 @@ private suspend fun Catalog.resolveParses(request: Playback, site: Site, mediaUr
             if (response.code !in 200..299) continue
             val text = response.catalogText(512 * 1024)
             val parsed = playbackAttempt { EpisodeAddress.extract(site, request, response.url, text) }
+            parsed?.checkPermission()
             if (parsed?.parse == true || parsed?.jx == true) continue
-            var url = parsed?.choices?.firstOrNull()?.url
-            // Never search arbitrary JSON keys (e.g. a login page's link/image) for a media URL.
-            if (url == null && !isLoginPage(response.url) && !text.contains("type=\"password\"", true) &&
-                !text.contains("type='password'", true)) url = WebSniffer.extractMedia(text, response.url)
+            val url = parsed?.choices?.firstOrNull()?.url
+                ?: parserPageMedia(text, response.url, repository.rules, publicOnly)
             if (url == null || isLoginPage(url) || (!url.web() && !url.startsWith("proxy://", true))) continue
             val mapped = mapProxy(url, site)
             if (publicOnly && !Net.isPublicEndpoint(mapped) && !ownsPlaybackProxy(mapped,site.hash)) continue
@@ -522,7 +609,7 @@ private fun parseExtraHeaders(ext: Any?): Map<String, String> {
     for (key in obj.keys()) {
         if (!key.matches(Regex("[A-Za-z0-9!#$%&'*+.^_`|~-]{1,128}"))) continue
         val value = obj.optString(key)
-        if (value.length in 1..4096 && value.none { it.isISOControl() }) out[key] = value
+        if (value.length in 1..4096 && !value.hasSiteMarker() && value.none { it.isISOControl() }) out[key] = value
     }
     return out
 }
@@ -547,23 +634,31 @@ internal suspend fun Catalog.preparePlayback(request: Playback, recoverEmpty: Bo
     currentCoroutineContext().ensureActive()
     if (request.live || request.cacheId.isNotEmpty()) return request
     val site = find(request.film.site)
-    if (site != null && !authorized(site) && LocalDirectoryPolicy.needsAuto(site)) ensureLocal(site)
+    if (site != null && !authorized(site) && canAutoEnable(site)) ensureLocal(site)
     val stamp = playbackRevision
     var qualities: Map<String, Map<String, String>> = emptyMap()
     fun checkSession() {
         if (site != null && (find(site.hash) !== site || !authorized(site) || playbackRevision != stamp))
             throw UserProblem("仓库或授权已变化，请重新选择片源")
+        if (request.siteMedia?.usable(this) == false) throw UserProblem("站点账号授权已变化，请重新选择片源")
     }
     val answer = try {
         resolveSameEpisode(request,site,recoverEmpty,::checkSession) { candidate ->
             qualities = emptyMap()
-            val prepared = if (gesture && candidate === request) {
-                withContext(cn.liuguang.cinema.catalog.DirectoryGesture()) {
-                    preparePlaybackCurrent(candidate) { qualities = it }
-                }
-            } else preparePlaybackCurrent(candidate) { qualities = it }
+            val capture = SiteMediaCapture(candidate)
+            val context = if (gesture && candidate === request) capture + cn.liuguang.cinema.catalog.DirectoryGesture()
+                else capture
+            val prepared = capture.attach(withContext(context) {
+                preparePlaybackCurrent(candidate) { qualities = it }
+            })
+            if (prepared.siteMedia?.usable(this) == false) throw UserProblem("站点账号授权已变化，请重新选择片源")
             prepareManifest(prepared)
         }
+    }
+    catch (e: BiliVerificationNeeded) {
+        currentCoroutineContext().ensureActive()
+        checkSession()
+        throw e
     }
     catch (e: BiliPermissionProblem) {
         currentCoroutineContext().ensureActive()
@@ -577,6 +672,7 @@ internal suspend fun Catalog.preparePlayback(request: Playback, recoverEmpty: Bo
     }
     currentCoroutineContext().ensureActive()
     checkSession()
+    if (answer.siteMedia?.usable(this) == false) throw UserProblem("站点账号授权已变化，请重新选择片源")
     val restricted = site?.publicOnly == true || request.publicOnly || request.film.publicOnly
     if (restricted && (answer.episode.url.startsWith("rtsp://",true) || answer.episode.url.startsWith("rtmp://",true) ||
         answer.episode.url.startsWith("rtmps://",true)))
@@ -667,15 +763,63 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
         var unsupported = false
         try {
             playerText = if (site.xbpq) XbpqEngine.playerContent(site, request.currentLine.name, id) else {
-                spiderCall(site,"player",id,repository.playerArguments(request.currentLine.name,id))
+                val args = repository.playerArguments(request.currentLine.name,id)
+                val digest = if (site.scriptSource?.uz == true && !site.fromPeer) siteGrant(site) else null
+                if (digest == null) spiderCall(site,"player",id,args)
+                else {
+                    val revision = playbackRevision
+                    val page = UzPlayerPage(site,rules,current={
+                        playbackRevision == revision && siteGrant(site) == digest
+                    })
+                    withContext(page) { spiderCall(site,"player",id,args) }
+                }
             }
         } catch (e: CancellationException) { throw e }
         catch (e: SitePlaybackInteractionException) { throw e }
+        catch (e: BiliVerificationNeeded) { throw e }
+        catch (e: BiliPermissionProblem) { throw e }
+        catch (e: UzPlayerPage.Failure) { throw e }
+        catch (e: DirectoryGapProblem) {
+            // A blank method is not a prompt, an empty JSON URL, or permission
+            // to invoke another component, probe a page, or switch lines.
+            currentCoroutineContext().ensureActive()
+            val direct = when {
+                e.gap == DirectoryGap.MISSING_PLAYER && site.requiresDirectory && !site.fromPeer &&
+                    (CloudShare.parse(id) != null || MagnetStream.isMagnet(id)) && !id.hasSiteMarker() ->
+                    request.copy(stream=id,resolvedIndex=request.index,headers=emptyMap(),publicOnly=publicOnly)
+                EpisodeAddress.proxyAfterMissing(e.gap,id) && site.requiresDirectory && !site.fromPeer -> {
+                    // A proxy-only component already owns its episode address.
+                    // Bind it to this site's transport before allowing any I/O.
+                    val mapped = mapProxy(id,site)
+                    if (!ownsPlaybackProxy(mapped,site.hash)) throw e
+                    playbackWith(request,site,mapped,site.headers,emptyList(),"","",publicOnly)
+                }
+                EpisodeAddress.directAfterBlank(e.gap,id) && permitted(id) ->
+                    playbackWith(request,site,id,playbackHeaders(site,id,id,emptyMap()),emptyList(),"","",publicOnly)
+                else -> throw e
+            }
+            currentCoroutineContext()[DirectoryPlayerProbe]?.recovered?.invoke(e.gap)
+            return direct
+        }
         catch (e: Exception) { playerError = e }
         currentCoroutineContext().ensureActive()
         if (!playerText.isNullOrBlank()) {
             val parsed = playbackAttempt { EpisodeAddress.extract(site, request, id, playerText.orEmpty()) }
             if (parsed != null) {
+                currentCoroutineContext()[DirectoryPlayerProbe]?.inspect?.let { inspect ->
+                    val address = parsed.parseUrl
+                    val kind = when {
+                        parsed.unsupportedDirect != null -> ProbeTarget.Unsupported
+                        address.startsWith("proxy://",true) -> ProbeTarget.Proxy
+                        isOwnProxy(address) -> ProbeTarget.Own
+                        address.mediaUrl() -> ProbeTarget.Media
+                        Net.isPublicEndpoint(address) -> ProbeTarget.External
+                        address.web() -> ProbeTarget.Private
+                        else -> ProbeTarget.None
+                    }
+                    inspect(DirectoryPlayerProbe.Shape(request.line,parsed.parse,parsed.jx,parsed.choices.size,
+                        kind,parsed.refusal != null,parsed.emptyAddress))
+                }
                 parsed.checkPermission()
                 emptyAddress = parsed.emptyAddress
                 parsed.unsupportedDirect?.let { value ->
@@ -694,6 +838,11 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                 val target = parsed.parseUrl
                 if (parsed.parse || parsed.jx) {
                     parsePage(parsed,target,baseHeaders)?.let { return it }
+                    playerError = UserProblem(when {
+                        target.isBlank() -> "站点请求解析但没有返回目标地址，请切换线路"
+                        parsed.jx -> "站点解析未返回播放地址，请检查原站或切换线路"
+                        else -> "播放页没有返回媒体地址，请检查原站或切换线路"
+                    })
                 } else if (parsed.choices.isNotEmpty()) {
                     val first = parsed.choices.first().url
                     BiliWebPage.parse(first)?.let { return publicBili(site,request,it) }
@@ -711,6 +860,14 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                     }
                 }
             }
+        }
+        if (site.requiresDirectory && !site.fromPeer && (CloudShare.parse(id) != null || MagnetStream.isMagnet(id))) {
+            // An explicit handoff is handled above. Never convert an error,
+            // empty result or refused parse into a host download.
+            if (playerError is UserProblem) throw playerError
+            if (emptyAddress) throw EmptyPlaybackAddress()
+            if (unsupported) throw UnsupportedDirectAddress()
+            throw UserProblem("本站没有交回可用地址，请核对本站的授权、下载任务和播放方案")
         }
         if (CloudShare.parse(id) != null || MagnetStream.isMagnet(id) ||
             id.startsWith("rtsp://", true) || id.startsWith("rtmp://", true) || id.startsWith("rtmps://", true)) {

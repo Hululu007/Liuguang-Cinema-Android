@@ -2,6 +2,7 @@ package cn.liuguang.cinema.ui
 
 import android.app.UiModeManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.res.Configuration
 import androidx.core.graphics.toColorInt
 import android.provider.Settings
@@ -11,6 +12,7 @@ import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -105,10 +107,19 @@ val controlRadius = RoundedCornerShape(12.dp)
 @Composable internal fun systemTelevision(): Boolean {
     val context = LocalContext.current
     val config = LocalConfiguration.current
-    return config.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION ||
+    val systemMode = config.uiMode and Configuration.UI_MODE_TYPE_MASK == Configuration.UI_MODE_TYPE_TELEVISION ||
         remember(context,config.uiMode) {
             (context.getSystemService(Context.UI_MODE_SERVICE) as? UiModeManager)?.currentModeType == Configuration.UI_MODE_TYPE_TELEVISION
         }
+    val features = remember(context) { context.packageManager }
+    val television = remember(features) {
+        features.hasSystemFeature(PackageManager.FEATURE_LEANBACK) ||
+            features.hasSystemFeature(PackageManager.FEATURE_LEANBACK_ONLY) ||
+            features.hasSystemFeature("android.hardware.type.television")
+    }
+    val noTouch = config.touchscreen == Configuration.TOUCHSCREEN_NOTOUCH &&
+        !remember(features) { features.hasSystemFeature(PackageManager.FEATURE_TOUCHSCREEN) }
+    return LayoutMode.television(systemMode,television,noTouch,config.navigation == Configuration.NAVIGATION_DPAD)
 }
 
 @Composable
@@ -289,7 +300,7 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 
 @Composable fun Toggle(title: String, hint: String = "", checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(Modifier.fillMaxWidth().heightIn(min = 58.dp).focusRing().clip(radius)
-        .clickable(role = Role.Switch) { onChange(!checked) }.padding(horizontal = 14.dp, vertical = 8.dp),
+        .toggleable(checked,role=Role.Switch,onValueChange=onChange).padding(horizontal = 14.dp, vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.weight(1f)) {
             Text(title, style = typography.titleMedium)
@@ -314,10 +325,13 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
         }
     }
 }
-@Composable fun Tags(labels: List<String>, index: Int, onClick: (Int) -> Unit) {
+@Composable fun Tags(labels: List<String>, index: Int, onClick: (Int) -> Unit) =
+    Tags(labels,index,Modifier,onClick)
+
+@Composable internal fun Tags(labels: List<String>, index: Int, modifier: Modifier, onClick: (Int) -> Unit) {
     val state = androidx.compose.foundation.lazy.rememberLazyListState()
     LaunchedEffect(index) { if (index >= 0 && index < labels.size && state.layoutInfo.visibleItemsInfo.none { it.index == index }) state.scrollToItem(index) }
-    LazyRow(Modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    LazyRow(modifier.fillMaxWidth(), state = state, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         items(labels.size) { i -> Tag(labels[i], i == index) { onClick(i) } }
     }
 }

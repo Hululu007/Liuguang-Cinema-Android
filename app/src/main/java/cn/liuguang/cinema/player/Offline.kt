@@ -440,7 +440,21 @@ class TransferService : DownloadService(306, DEFAULT_FOREGROUND_NOTIFICATION_UPD
         FocusIslandNotifier.cancelDownloadIsland(this)
     }
     override fun onStartCommand(intent: android.content.Intent?, flags: Int, startId: Int): Int {
-        if (!started) { stopSelf(); return START_NOT_STICKY }
+        if (!started) {
+            if (android.os.Build.VERSION.SDK_INT >= 26 && intent != null) {
+                runCatching {
+                    NotificationChannels.ensure(this)
+                    val notice = Notification.Builder(this, NotificationChannels.DOWNLOADS)
+                        .setSmallIcon(R.drawable.notify_download)
+                        .setContentTitle(getString(R.string.app_name))
+                        .build()
+                    startForeground(306, notice)
+                    stopForeground(STOP_FOREGROUND_REMOVE)
+                }
+            }
+            stopSelf()
+            return START_NOT_STICKY
+        }
         when (intent?.action) {
             "island_pause" -> {
                 Offline.pauseAll(this, true)

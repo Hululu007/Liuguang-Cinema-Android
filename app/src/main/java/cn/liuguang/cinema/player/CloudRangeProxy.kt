@@ -280,6 +280,8 @@ internal class CloudRangeProxy {
         server = null
         runCatching { listener?.close() }
         clearRoutes()
+        runCatching { http.connectionPool.evictAll(); http.dispatcher.executorService.shutdown() }
+        runCatching { localHttp.connectionPool.evictAll(); localHttp.dispatcher.executorService.shutdown() }
     }
 
     private fun probe(route: Route,transfer: Transfer): Probe = synchronized(route) {

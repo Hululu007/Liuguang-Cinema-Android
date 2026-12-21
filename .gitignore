@@ -21,3 +21,4 @@ local.properties
 /app/libs/SecurityPasteView.aar
 /app/libs/sharedview-kit-*.aar
 /app/src/main/assets/skulpt/
+/.dsh-tmp/

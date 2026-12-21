@@ -176,7 +176,8 @@ internal class LinkClient(
     private val verification: ((Site, String, String) -> Boolean)? = null,
     private val query: suspend (Site, CatalogRequest) -> CatalogPage
 ) : Closeable {
-    override fun close() { runCatching { socket.close() } }
+    @Volatile private var closing = false
+    override fun close() { closing = true; runCatching { socket.close() } }
     suspend fun run(pairing: PendingPairing?, device: String, sync: SyncEndpoint? = null, route: LinkPath = peer.path, ready: suspend () -> Unit) = withContext(Dispatchers.IO) {
         require(sites.size <= 4096 && route in peer.routes())
         val radio=route==LinkPath.RADIO
@@ -250,6 +251,10 @@ internal class LinkClient(
                     io.send(message)
                 }
             } catch (_: IOException) { close() }
+            catch (cancelled: CancellationException) {
+                if (!closing) close()
+                throw cancelled
+            }
         } else null
         val changed = if (sync != null && grant.enabled) launch {
             try {
@@ -261,6 +266,10 @@ internal class LinkClient(
                     io.send(JSONObject().put("kind", "syncNow"))
                 }
             } catch (_: IOException) { close() }
+            catch (cancelled: CancellationException) {
+                if (!closing) close()
+                throw cancelled
+            }
         } else null
         val pending = java.util.concurrent.ConcurrentHashMap<Long, Job>()
         val heartbeat = launch {
@@ -431,14 +440,37 @@ internal class LinkClient(
         const val PORT = 41765
         const val CABLE_PORT = 41767
         const val USB_PROBE_MS = 900
-        fun discover(peer: Peer): String? = runCatching {
-            DatagramSocket(PORT + 1).use { udp ->
-                udp.soTimeout = 5500
-                val packet = DatagramPacket(ByteArray(64), 64)
-                udp.receive(packet)
-                val ip = packet.address.hostAddress.orEmpty()
-                if (localV4(ip) && String(packet.data, 0, packet.length, Charsets.US_ASCII) == "LGC1:" + peer.pin.take(16)) ip else null
-            }
-        }.getOrNull()
+        suspend fun discover(peer: Peer): String? = withContext(Dispatchers.IO) {
+            val expected = "LGC1:" + peer.pin.take(16)
+            val deadline = System.nanoTime() + 5_500_000_000L
+            runCatching {
+                DatagramSocket(null).use { udp ->
+                    udp.reuseAddress = true
+                    udp.bind(InetSocketAddress(PORT + 1))
+                    val cancel = currentCoroutineContext()[Job]?.invokeOnCompletion { runCatching { udp.close() } }
+                    try {
+                        val buffer = ByteArray(64)
+                        while (isActive) {
+                            val remainingMs = ((deadline - System.nanoTime()) / 1_000_000L).toInt()
+                            if (remainingMs <= 0) return@use null
+                            udp.soTimeout = remainingMs.coerceAtLeast(1)
+                            val packet = DatagramPacket(buffer, buffer.size)
+                            try {
+                                udp.receive(packet)
+                            } catch (_: SocketTimeoutException) {
+                                return@use null
+                            }
+                            val ip = packet.address.hostAddress.orEmpty()
+                            if (localV4(ip) && String(packet.data, 0, packet.length, Charsets.US_ASCII) == expected) {
+                                return@use ip
+                            }
+                        }
+                        null
+                    } finally {
+                        cancel?.dispose()
+                    }
+                }
+            }.getOrNull()
+        }
     }
 }

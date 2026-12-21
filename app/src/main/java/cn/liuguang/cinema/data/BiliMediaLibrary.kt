@@ -223,11 +223,11 @@ internal class BiliMediaLibrary(private val store: Vault,private val io: Corouti
                     guard(expected)
                     pending.take().also { if (it == null) submitting = false }
                 } ?: break
-                submit(expected,"观看进度") {
+                val ok = submit(expected,"观看进度") {
                     post(expected,"/x/v2/history/report","aid=${next.aid}&cid=${next.cid}&progress=${next.seconds}")
                     true
                 }
-                synchronized(store) {
+                if (ok) synchronized(store) {
                     guard(expected)
                     history = history.copy(refreshed=0L)
                 }

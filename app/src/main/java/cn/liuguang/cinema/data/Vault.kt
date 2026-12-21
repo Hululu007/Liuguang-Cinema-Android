@@ -35,6 +35,7 @@ class Vault(context: Context) {
     private val memory = mutableMapOf<String, String>()
     val errors = MutableStateFlow("")
     val revision = MutableStateFlow(0L)
+    internal val preferenceRevision = MutableStateFlow(0L)
     internal val syncRevision = MutableStateFlow(0L)
     // Stopping the transport need not discard an already accepted local seek.
     // A grant change, unpair or private session does invalidate pending work.
@@ -392,6 +393,7 @@ class Vault(context: Context) {
             "history", "favorites", "downloads", "accounts", "bili.session", "bili.profile", "private" ->
                 roomRevision.value++
         }
+        if (changed && name !in setOf("progress", "history", "favorites", "resume")) preferenceRevision.value++
         revision.value++
     }
     companion object {

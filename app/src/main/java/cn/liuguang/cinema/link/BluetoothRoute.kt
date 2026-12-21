@@ -134,33 +134,37 @@ internal object BluetoothRoute {
         withContext(Dispatchers.IO) {
             val device = paired(context).firstOrNull { it.address == address }
                 ?: throw UserProblem("请先在系统蓝牙设置中配对这台电脑")
-            var channel = device.createRfcommSocketToServiceRecord(service)
+            val activeChannel = java.util.concurrent.atomic.AtomicReference(device.createRfcommSocketToServiceRecord(service))
             val guard = launch(start = CoroutineStart.UNDISPATCHED) {
-                try { awaitCancellation() } finally { runCatching { channel.close() } }
+                try { awaitCancellation() } finally { runCatching { activeChannel.getAndSet(null)?.close() } }
             }
             try {
+                val first = activeChannel.get() ?: throw CancellationException()
                 try {
-                    connectOnce(channel)
-                } catch (first: IOException) {
+                    connectOnce(first)
+                } catch (firstError: IOException) {
                     ensureActive()
-                    runCatching { channel.close() }
+                    runCatching { activeChannel.getAndSet(null)?.close() }
                     // A system bond may predate the desktop RFCOMM service. Register for
                     // ACTION_UUID before requesting SDP, wait at most 4.5s, then retry in place once.
                     waitForSdpRefresh(context, device, SDP_WAIT_MS)
                     ensureActive()
-                    channel = device.createRfcommSocketToServiceRecord(service)
+                    val retry = device.createRfcommSocketToServiceRecord(service)
+                    activeChannel.set(retry)
+                    ensureActive()
                     try {
-                        connectOnce(channel)
+                        connectOnce(retry)
                     } catch (second: IOException) {
                         ensureActive()
                         throw UserProblem("无法连接已配对的电脑。请确认电脑端蓝牙联动已就绪，并在系统蓝牙中重新配对后重试")
                     }
                 }
                 ensureActive()
+                val channel = activeChannel.get() ?: throw CancellationException()
                 TlsTunnel.over(socket, channel.inputStream, channel.outputStream, channel, exchange)
             } finally {
                 guard.cancel()
-                runCatching { channel.close() }
+                runCatching { activeChannel.getAndSet(null)?.close() }
             }
         }
 }

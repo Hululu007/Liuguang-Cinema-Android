@@ -439,7 +439,7 @@ internal enum class Drawer(val title: String) {
     }
     val connected by engine.captions.active.collectAsState()
     val locked = state.locked
-    val revision by model.store.revision.collectAsState()
+    val revision by model.store.preferenceRevision.collectAsState()
     FollowHaptics(state,item.historyKey,!pip && !layout.tv && !item.audio && !item.live)
     LoadSubtitles(state,item)
     val subtitleLook=state.draftStyle ?: remember(revision) { SubtitleLook.read(model.store) }
@@ -447,10 +447,10 @@ internal enum class Drawer(val title: String) {
     val dmPref = remember(revision) { CommentPreference.read(model.store) }
     val dmPrivate = remember(revision) { model.store.flag("private") }
     val dmFilter = remember(revision) { CommentRules.read(model.store) }
-    SideEffect {
+    val dmEnabled = remember(revision) { model.store.flag("danmaku",true) }
+    LaunchedEffect(dmStyle, dmEnabled) {
         state.commentStyle=dmStyle
-        val enabled=model.store.flag("danmaku",true)
-        if (state.showComments!=enabled) state.showComments=enabled
+        if (state.showComments!=dmEnabled) state.showComments=dmEnabled
     }
     SmartComments(state,item,dmPref,dmPrivate)
     val flipToPause = remember(revision) { model.store.flag("faceDown") }
@@ -724,7 +724,7 @@ internal enum class Drawer(val title: String) {
                     }
                 }) }
                 if (!pip && engine.failure.isEmpty() && state.showComments && state.comments.isNotEmpty()) AndroidView(factory = { DanmakuView(it,model::alert) },
-                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout), update = {
+                    modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.displayCutout), onRelease = { it.release() }, update = {
                         it.configure(player,state.comments,fonts.face("danmaku"),dmStyle,model.textScale,dmFilter)
                     })
                 if (state.showText) SubtitleLayer(state,subtitleLook,pip,compact,liveText,connected)

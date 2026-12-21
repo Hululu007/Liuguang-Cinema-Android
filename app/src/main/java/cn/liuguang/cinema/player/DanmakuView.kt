@@ -60,6 +60,13 @@ internal class DanmakuView(context: Context, private val report: (String)->Unit)
         plan=null
         super.onDetachedFromWindow()
     }
+    fun release() {
+        player?.removeListener(events)
+        player=null
+        building?.cancel()
+        scope.cancel()
+        plan=null
+    }
     override fun onSizeChanged(w: Int,h: Int,oldw: Int,oldh: Int) {
         plan=null
         arrange()

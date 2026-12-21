@@ -74,7 +74,6 @@ import androidx.compose.foundation.selection.selectable
     })
     val hasTime = !item.live && state.duration>0L
     val canSeek = hasTime && !engine.rollingWindow && state.player.isCurrentMediaItemSeekable
-    val time = state.preview ?: state.pos
     LaunchedEffect(item,state.controls,state.drawer,state.expanded) {
         if (!state.controls || state.drawer != null) return@LaunchedEffect
         val tool = state.tvTool
@@ -105,23 +104,7 @@ import androidx.compose.foundation.selection.selectable
     }
     Column(Modifier.align(Alignment.BottomCenter).fillMaxWidth().testTag("tv-player"),
         verticalArrangement=Arrangement.spacedBy(if(compact) 0.dp else 5.dp)) {
-        if (hasTime) Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
-            val style = typography.titleMedium.copy(fontFamily = LocalFonts.current.family("time"))
-            Text(formatTime(time),color=pearl,style=style)
-            TimeRail(state,Modifier.weight(1f).padding(horizontal=16.dp).tvAnchor(state,"rail")
-                .onPreviewKeyEvent {
-                    // The Material slider maps vertical keys to small value changes.
-                    // On TV, up and down leave the timeline without submitting a seek.
-                    if(it.key!=Key.DirectionDown && it.key!=Key.DirectionUp) false
-                    else {
-                        if(it.type==KeyEventType.KeyDown && state.preview==null) {
-                            if(it.key==Key.DirectionDown) focus.requestFocus() else top.requestFocus()
-                        }
-                        true
-                    }
-                }.focusProperties { up=top; down=focus })
-            Text(formatTime(state.duration),color=pearl,style=style)
-        }
+        if (hasTime) TvTimelineRow(state, top, rail, focus, pearl)
         Row(Modifier.fillMaxWidth().focusProperties { up=if(canSeek) rail else top; down=action },verticalAlignment=Alignment.CenterVertically,
             horizontalArrangement=Arrangement.spacedBy(15.dp)) {
             Box(Modifier.focusProperties {
@@ -204,5 +187,26 @@ private fun Modifier.tvAnchor(state: Overlay, target: String) =
         horizontalArrangement=Arrangement.spacedBy(8.dp),verticalAlignment=Alignment.CenterVertically) {
         Icon(icon,null,Modifier.size(22.dp),tint=color)
         Text(label,style=typography.titleSmall,color=color,maxLines=1)
+    }
+}
+
+@Composable private fun TvTimelineRow(state:Overlay,top:FocusRequester,rail:FocusRequester,focus:FocusRequester,pearl:Color) {
+    val time = state.preview ?: state.pos
+    Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
+        val style = typography.titleMedium.copy(fontFamily = LocalFonts.current.family("time"))
+        Text(formatTime(time),color=pearl,style=style)
+        TimeRail(state,Modifier.weight(1f).padding(horizontal=16.dp).tvAnchor(state,"rail")
+            .onPreviewKeyEvent {
+                // The Material slider maps vertical keys to small value changes.
+                // On TV, up and down leave the timeline without submitting a seek.
+                if(it.key!=Key.DirectionDown && it.key!=Key.DirectionUp) false
+                else {
+                    if(it.type==KeyEventType.KeyDown && state.preview==null) {
+                        if(it.key==Key.DirectionDown) focus.requestFocus() else top.requestFocus()
+                    }
+                    true
+                }
+            }.focusProperties { up=top; down=focus })
+        Text(formatTime(state.duration),color=pearl,style=style)
     }
 }

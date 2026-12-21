@@ -83,7 +83,10 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
     val folders = remember(localRev) { store.array("folders").strings() }
     val singleIds = remember(localRev,tab) { if (tab in 2..3) store.bookmarked("files").map { it.id }.toSet() else emptySet() }
     val progress = remember(revision) { store.progressIndex() }
-    val counts = remember(revision) { store.savedFilms("history").size to store.savedFilms("favorites").size }
+    val savedHistory = remember(revision) { store.savedFilms("history") }
+    val savedFavorites = remember(revision) { store.savedFilms("favorites") }
+    val savedIds = if (tab == 0) savedHistory else if (tab == 1) savedFavorites else null
+    val counts = savedHistory.size to savedFavorites.size
     val privateMode = remember(revision) { store.flag("private") }
     val generation by store.biliLibrary.generation.collectAsState()
     val includeBili = tab in 0..1 && !managing && !privateMode && store.biliLibrary.settings().read
@@ -325,7 +328,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                                     else -> "${items.size} 项"
                                 }, Modifier.weight(1f), style = typography.titleMedium,fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
                                 TextButton({ sort = (sort + 1) % 3 }) { Text(listOf("默认顺序", "按名称", "倒序")[sort]) }
-                                if (tab in 0..1 && store.savedFilms(key).size > 0) TextButton({ managing = true }) { Text("管理") }
+                                if (tab in 0..1 && (savedIds?.size ?: 0) > 0) TextButton({ managing = true }) { Text("管理") }
                             }
                         }
                         if (items.isEmpty() && busy == null && cloud?.loading != true) row("empty") {
@@ -352,7 +355,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                                 row(film.identity) {
                                     val resume = if (!managing && film.site == "bili") store.resume(film) else progress.read(film.identity)
                                     HistoryRow(model,film,resume,managing,film.identity in chosen,{ choose(film) },{ removing = film },
-                                        remoteOnly=film.site=="bili" && !store.savedFilms("history").contains(film.identity))
+                                        remoteOnly=film.site=="bili" && !savedHistory.contains(film.identity))
                                 }
                             }
                         } else items(items, key = { it.identity }) { film ->
@@ -374,7 +377,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                                 else Row(verticalAlignment = Alignment.CenterVertically) {
                                     Text(if (resume.finished) "已看完" else if (resume.position > 0) formatTime(resume.position) else film.subtitle,
                                         Modifier.weight(1f), style = typography.labelMedium, color = palette.onSurfaceVariant, maxLines = 1)
-                                    if (tab in 0..1 && store.savedFilms(key).contains(film.identity) || selected.isEmpty() && film.id in singleIds)
+                                    if (tab in 0..1 && savedIds?.contains(film.identity) == true || selected.isEmpty() && film.id in singleIds)
                                         Tool(Icons.Outlined.RemoveCircleOutline, "从列表移除") { removing = film }
                                 }
                             }

@@ -382,7 +382,7 @@ class LinkService : Service() {
             CinemaData.catalog.stopRelaying()
             if (forget) {
                 store.put("link.peer", null)
-                store.put("link.scopes", "0")
+                store.put("link.scopes", null)
                 store.put("link.seen", null)
                 store.put("link.importCursor", null)
                 store.put("link.sendCursor", null)

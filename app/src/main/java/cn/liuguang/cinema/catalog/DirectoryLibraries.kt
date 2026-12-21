@@ -27,6 +27,11 @@ internal object DirectoryLibraries {
     private val anySo = Regex("""[\p{L}\p{N}_.+-]{1,120}\.so(?:\.[0-9]{1,4}){0,3}""", RegexOption.IGNORE_CASE)
     private val loadableLib = Regex("""lib[\p{L}\p{N}_.+-]{1,90}\.so""")
     private val conventionalRoots = setOf("lib","assets","jni","jniLibs")
+    private val packagedNativeRoots = setOf("lib","jni","jniLibs")
+    // Exclude already-extracted/foreign native binaries from in-memory classpath
+    // resources while preserving assets/ entries spiders may open via getResourceAsStream.
+    internal fun isPackagedNativeEntry(path: String): Boolean =
+        path.substringBefore('/') in packagedNativeRoots && libraryName(path) != null
     // Check only a bounded leaf for the name. ZIPs often contain unrelated
     // resources and deeply nested folders. Never turn a ZIP path into a disk path.
     private fun libraryName(path: String, loadableOnly: Boolean = false): String? {

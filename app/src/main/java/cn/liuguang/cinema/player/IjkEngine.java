@@ -414,7 +414,7 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
     }
     public float sourceFps() { return nominalRate; }
     public long bitrate() { return core == null || !prepared ? 0 : core.getBitRate(); }
-    public boolean hasVideoOutput() { return target != null && target.isValid() && firstFrame; }
+    public boolean hasVideoOutput() { return target != null && target.isValid() && rendered > 0; }
     public float fps() { return core == null || !prepared ? 0 : core.getVideoOutputFramesPerSecond(); }
     public long renderedEvents() { return rendered; }
     private void fail(String message, int code) {

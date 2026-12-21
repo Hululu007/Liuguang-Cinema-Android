@@ -156,13 +156,16 @@ internal class PublicLookup(private val system: Dns = Dns.SYSTEM, private val re
             }
             throw UnknownHostException("备用解析服务器不可用")
         }
+        private val dohBase: OkHttpClient by lazy {
+            OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
+                .connectTimeout(2200,TimeUnit.MILLISECONDS).callTimeout(3600,TimeUnit.MILLISECONDS)
+                .followRedirects(false).followSslRedirects(false).build()
+        }
         internal fun resolver(name: String, system: Dns = Dns.SYSTEM): Dns {
             val servers = udp[name]
             if (servers != null) return udpResolver(servers)
             val url = services.getValue(name).toHttpUrl()
-            val transport = OkHttpClient.Builder().proxy(Proxy.NO_PROXY)
-                .connectTimeout(2200,TimeUnit.MILLISECONDS).callTimeout(3600,TimeUnit.MILLISECONDS)
-                .followRedirects(false).followSslRedirects(false).build()
+            val transport = dohBase.newBuilder().build()
             // DnsOverHttps builds a new client and replaces transport.dns with
             // its own systemDns. Restrict the actual resolver used for bootstrap.
             val serviceDns = object : Dns {

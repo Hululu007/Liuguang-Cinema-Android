@@ -649,7 +649,8 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
             }
             libraryPath = paths.distinct().joinToString(File.pathSeparator)
         }
-        val parent = if (assets.isEmpty()) baseContext.classLoader else Resources(baseContext.classLoader,assets)
+        val resourceAssets = assets.filterKeys { !DirectoryLibraries.isPackagedNativeEntry(it) }
+        val parent = if (resourceAssets.isEmpty()) baseContext.classLoader else Resources(baseContext.classLoader,resourceAssets)
         val outer = JarFirstClassLoader(parent)
         val bridge = JarFirstBridge(parent, outer)
         outer.addOwnedLoader(bridge)

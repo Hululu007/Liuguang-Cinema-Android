@@ -6,6 +6,7 @@ plugins {
 android {
     namespace = 'cn.liuguang.cinema'
     compileSdk = 37
+    buildToolsVersion = '37.0.0'
 
     defaultConfig {
         applicationId = 'cn.liuguang.cinema'

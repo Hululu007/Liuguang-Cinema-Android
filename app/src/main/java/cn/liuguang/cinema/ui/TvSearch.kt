@@ -83,8 +83,16 @@ private val tvFilter = listSaver<SearchFilter,String>(
     val entry = remember { FocusRequester() }
     val previous = remember { FocusRequester() }
     val result = remember { FocusRequester() }
-    val index = sites.indexOfFirst { it.hash == scope }+1
-    val scopeList = rememberLazyListState(index)
+    val hasRepoOnly = currentRepoHashes.isNotEmpty()
+    val repoOnly = scope == CUSTOM_SCOPE && hasRepoOnly && subset == currentRepoHashes
+    val rawIndex = sites.indexOfFirst { it.hash == scope }
+    val index = when {
+        repoOnly -> 1
+        scope == CUSTOM_SCOPE -> -1
+        rawIndex < 0 -> 0
+        else -> rawIndex + if (hasRepoOnly) 2 else 1
+    }
+    val scopeList = rememberLazyListState(index.coerceAtLeast(0))
     val work = rememberCoroutineScope()
     val grid = key(input,term,scope,subset,filter) { rememberLazyGridState() }
     var picking by remember { mutableStateOf(false) }
@@ -142,12 +150,12 @@ private val tvFilter = listSaver<SearchFilter,String>(
     }
     fun restoreScope() {
         work.launch {
-            if (scope != CUSTOM_SCOPE && scopeList.layoutInfo.visibleItemsInfo.none { it.index==index }) {
+            if (index >= 0 && scopeList.layoutInfo.visibleItemsInfo.none { it.index==index }) {
                 scopeList.scrollToItem(index)
                 withFrameNanos {}
             }
             if (model.screen==Screen.Search && model.searchScope==scope && !pad.typing && pad.group==0 &&
-                (scope==CUSTOM_SCOPE || scopeList.layoutInfo.visibleItemsInfo.any { it.index==index })) scopes.requestFocus()
+                (index < 0 || scopeList.layoutInfo.visibleItemsInfo.any { it.index==index })) scopes.requestFocus()
         }
     }
     fun focusChoices(destination: FocusRequester = entry) {
@@ -226,7 +234,12 @@ private val tvFilter = listSaver<SearchFilter,String>(
             }
             Column(Modifier.weight(1f).fillMaxHeight().testTag("tv-search-right")) {
                 TvScopes(sites,scope,subset.size,scopeList,scopes,pad.field,if (!input && targetVisible)
-                    result else null,{ chooseScope(it) },::openScopePicker)
+                    result else null,{ chooseScope(it) },::openScopePicker,
+                    repoOnlyAvailable = hasRepoOnly, repoOnlySelected = repoOnly,
+                    onSelectRepoOnly = {
+                        if (!input) seekResult = true
+                        model.selectSearchSites(currentRepoHashes, submit = !input, keepSubset = true)
+                    })
                 if (!input) SearchSummary(model,state,groups.size,filter) { filter=it }
                 if (state.loading && !input) LinearProgressIndicator(Modifier.fillMaxWidth().height(2.dp))
                 BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
@@ -342,28 +355,52 @@ private val tvFilter = listSaver<SearchFilter,String>(
 
 @Composable private fun TvScopes(sites: List<Site>,scope: String,count: Int,list: LazyListState,
                                   selected: FocusRequester,field: FocusRequester,result: FocusRequester?,
-                                  choose: (String)->Unit,open: ()->Unit) {
-    val custom = scope == CUSTOM_SCOPE
-    val selectedIndex = sites.indexOfFirst { it.hash==scope }+1
+                                  choose: (String)->Unit,open: ()->Unit,
+                                  repoOnlyAvailable: Boolean = false, repoOnlySelected: Boolean = false,
+                                  onSelectRepoOnly: (() -> Unit)? = null) {
+    val custom = scope == CUSTOM_SCOPE && !repoOnlySelected
+    val offset = if (repoOnlyAvailable) 2 else 1
+    val rawIndex = sites.indexOfFirst { it.hash==scope }
+    val selectedChip = when {
+        repoOnlySelected -> 1
+        custom -> -1
+        rawIndex < 0 -> 0
+        else -> rawIndex + offset
+    }
     Row(Modifier.fillMaxWidth().testTag("search-scopes"),verticalAlignment=Alignment.CenterVertically) {
         LazyRow(Modifier.weight(1f).focusGroup(),state=list,contentPadding=PaddingValues(6.dp),
             horizontalArrangement=Arrangement.spacedBy(7.dp)) {
-            items(sites.size+1,key={ sites.getOrNull(it-1)?.hash ?: "all" }) { index ->
-                val site = sites.getOrNull(index-1)
-                val active = index==selectedIndex && !custom
-                Box(Modifier.testTag("search-site-$index")
+            items(sites.size + offset, key = { idx ->
+                when {
+                    idx == 0 -> "all"
+                    repoOnlyAvailable && idx == 1 -> "current-repo"
+                    else -> sites[idx - offset].hash
+                }
+            }) { idx ->
+                val isAll = idx == 0
+                val isRepoOnly = repoOnlyAvailable && idx == 1
+                val site = if (!isAll && !isRepoOnly) sites.getOrNull(idx - offset) else null
+                val active = idx == selectedChip
+                Box(Modifier.testTag("search-site-$idx")
                     .then(if(active) Modifier.focusRequester(selected) else Modifier)
                     .focusProperties {
-                        if (index==0) left=field
+                        if (idx==0) left=field
                         if (result!=null) down=result
                     }
                     .heightIn(min=43.dp).widthIn(max=174.dp)
                     .focusRing(glassPill).clip(glassPill)
                     .then(if(active) Modifier.selectedPill(glassPill) else Modifier)
                     .semantics { this.selected=active }
-                    .clickable(role=Role.RadioButton) { choose(site?.hash.orEmpty()) }
+                    .clickable(role=Role.RadioButton) {
+                        if (isRepoOnly) onSelectRepoOnly?.invoke()
+                        else choose(site?.hash.orEmpty())
+                    }
                     .padding(horizontal=13.dp,vertical=6.dp),contentAlignment=Alignment.Center) {
-                    Text(site?.name ?: "全部站点",style=typography.labelLarge,
+                    Text(when {
+                        isAll -> "全部站点"
+                        isRepoOnly -> "仅当前仓"
+                        else -> site?.name.orEmpty()
+                    },style=typography.labelLarge,
                         fontWeight=if (active) FontWeight.Bold else FontWeight.Normal,
                         maxLines=1,overflow=TextOverflow.Ellipsis)
                 }
@@ -374,7 +411,7 @@ private val tvFilter = listSaver<SearchFilter,String>(
             .clickable(role=Role.Button,onClickLabel="选择搜索范围",onClick=open)
             .padding(horizontal=9.dp),verticalAlignment=Alignment.CenterVertically) {
             Icon(Icons.Outlined.FilterList,null,Modifier.size(18.dp),tint=palette.primary)
-            Text(if (custom) " $count 站" else " 范围",style=typography.labelLarge,color=palette.primary)
+            Text(if (scope == CUSTOM_SCOPE) " $count 站" else " 范围",style=typography.labelLarge,color=palette.primary)
         }
     }
 }

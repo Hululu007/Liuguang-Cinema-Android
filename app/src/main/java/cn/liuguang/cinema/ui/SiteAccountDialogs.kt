@@ -59,7 +59,11 @@ import kotlinx.coroutines.*
         fun returnToOriginal(service: LoginSite? = login) {
             if (saving) return
             val fallback = unified?.onFallbackOriginal
-            if (service != null) accounts.setUseOriginalImpl(site.source,service,true)
+            val target = service ?: unified?.login
+            if (target != null) model.catalog.useOriginalSiteImpl(site,target,true)
+            else LoginSite.entries.filter {
+                accounts.repoStatus(site.source,repoSites,it) in setOf(SiteAccess.SHARED,SiteAccess.LINKED)
+            }.forEach { model.catalog.useOriginalSiteImpl(site,it,true) }
             model.dismissUnifiedAuth()
             if (fallback != null) fallback()
             else model.alert("已切换为使用原仓库实现，请重新触发站点操作")

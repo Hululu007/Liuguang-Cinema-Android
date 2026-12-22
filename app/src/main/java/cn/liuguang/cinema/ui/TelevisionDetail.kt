@@ -48,6 +48,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
     val play = remember { FocusRequester() }
     val back = remember { FocusRequester() }
     val episodes = remember { FocusRequester() }
+    val aggregated = remember { FocusRequester() }
+    val aggregateInline = !state.loading && state.error.isEmpty() && shouldAggregateInline(film, site)
     val size = line?.episodes?.size ?: 0
     var episodeFocus by rememberSaveable(film.identity,state.line) { mutableStateOf(false) }
     val returnFocus = remember { TvSheet.entries.associateWith { FocusRequester() } }
@@ -58,7 +60,7 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
     var sheet by rememberSaveable { mutableStateOf<TvSheet?>(null) }
     fun start(i:Int?=null) { if(model.screen==Screen.Detail) model.play(model.currentPlayback(i)) }
     val restoring = model.screen==Screen.Detail && !state.loading && sheet==null
-    LaunchedEffect(restoring,ep!=null) {
+    LaunchedEffect(restoring,ep!=null,state.alternatives.isNotEmpty()) {
         if(!restoring) return@LaunchedEffect
         withFrameNanos { }
         runCatching {
@@ -66,6 +68,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
             if (previous!=null && !episodeFocus && runCatching { returnFocus.getValue(previous).requestFocus() }.getOrDefault(false)) return@runCatching
             if(ep!=null && state.error.isEmpty()) {
                 if(episodeFocus && size>1) episodes.requestFocus() else play.requestFocus()
+            } else if (aggregateInline && state.alternatives.isNotEmpty()) {
+                if (!runCatching { play.requestFocus() }.getOrDefault(false)) aggregated.requestFocus()
             } else back.requestFocus()
         }
     }
@@ -131,6 +135,17 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                             film.webPage.web() -> TvCommand("打开原站",Icons.Outlined.OpenInBrowser,primary=true) {
                                 launchBrowser(context,model,film.webPage)
                             }
+                            state.alternatives.isNotEmpty() -> {
+                                val first = state.alternatives.first()
+                                val firstSite = model.catalog.find(first.site)?.name.orEmpty()
+                                TvCommand(if (firstSite.isNotBlank()) "打开片源 · ${firstSite.take(10)}" else "打开聚合片源",
+                                    Icons.Outlined.PlayArrow,Modifier.focusRequester(play),primary=true) {
+                                    model.open(first,swap=true)
+                                }
+                            }
+                            state.finding -> TvCommand("正在聚合片源…",Icons.Outlined.Search,primary=true) {
+                                model.searchFor(film.name,"")
+                            }
                         }
                         TvCommand(if(fav) "已收藏" else "收藏",if(fav) Icons.Filled.Bookmark else Icons.Outlined.BookmarkBorder) {
                             model.store.toggleFavorite(film)
@@ -149,6 +164,7 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                         if(model.canDownload(state)) TvCommand("下载",Icons.Outlined.Download,focusFor(TvSheet.Download)) { sheet=TvSheet.Download }
                     }
                     if(state.error.isNotEmpty()) Text(state.error,style=typography.bodyMedium,color=pearl)
+                    if(aggregateInline) AggregatedSourcesSection(model,state,tv=true,firstFocus=aggregated)
                 }
             }
             if(size>1 || film.lines.size>1 || related.isNotEmpty()) {

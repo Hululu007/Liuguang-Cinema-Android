@@ -14,7 +14,7 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
     private class Flight(val reload: Boolean, val work: Deferred<Measured>,var users: Int = 0, var changed: Boolean = false)
     private val workers = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val running = HashMap<Key,Flight>()
-    private val ready = LinkedHashMap<Key,Hit>(32,.75f,true)
+    private val ready = LinkedHashMap<Key,Hit>(64,.75f,true)
     private var weight = 0
 
     @Synchronized fun invalidate() {
@@ -58,7 +58,7 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
     }
 
     private fun estimate(page: CatalogPage): Int {
-        if (page.films.isEmpty() && page.categories.isEmpty() || page.films.size > 160 || page.categories.size > 128) return 0
+        if (page.films.isEmpty() && page.categories.isEmpty() || page.films.size > 240 || page.categories.size > 200) return 0
         var cost = page.categories.sumOf { 70 + it.id.length + it.name.length } + (page.filters?.toString()?.length ?: 0)
         if (cost > 1_500_000) return 0
         for (f in page.films) {
@@ -106,7 +106,7 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
                 if (cacheable && cost > 0 && running[key] === flight && !ready.containsKey(key)) {
                     ready[key] = Hit(result,now()+ttl,cost)
                     weight += cost
-                    while (weight > 4_000_000 || ready.size > 64) {
+                    while (weight > 8_000_000 || ready.size > 128) {
                         val iterator = ready.entries.iterator()
                         weight -= iterator.next().value.weight
                         iterator.remove()

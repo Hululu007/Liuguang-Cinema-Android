@@ -77,7 +77,7 @@ object Net {
         .followRedirects(false).followSslRedirects(false)
         .dns(fastDns)
         .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 24 })
-        .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
+        .connectionPool(ConnectionPool(48, 5, TimeUnit.MINUTES))
         .build()
     fun publicAddress(ip: InetAddress): Boolean {
         if (ip.isLoopbackAddress || ip.isLinkLocalAddress || ip.isSiteLocalAddress ||

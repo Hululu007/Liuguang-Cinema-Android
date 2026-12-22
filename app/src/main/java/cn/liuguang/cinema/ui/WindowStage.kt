@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.ui
 
 import android.app.Activity
+import android.content.ContextWrapper
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.tween
@@ -12,6 +13,7 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
@@ -25,8 +27,28 @@ import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.map
 
+internal enum class FoldPosture { Flat, HalfOpenedBook, HalfOpenedTabletop }
+
+internal data class FoldOpticsState(
+    val present: Boolean = false,
+    val posture: FoldPosture = FoldPosture.Flat,
+    val vertical: Boolean = true,
+    val creaseStartDp: Dp = 0.dp,
+    val creaseEndDp: Dp = 0.dp
+) {
+    val halfOpened: Boolean get() = posture != FoldPosture.Flat
+    val creaseCenterDp: Dp get() = (creaseStartDp + creaseEndDp) * .5f
+}
+
+internal val LocalFoldOptics = staticCompositionLocalOf { FoldOpticsState() }
+
 /** Positions are window-relative. Insets are consumed only by the pane touching that edge. */
-internal data class Fold(val vertical: Boolean,val start: Dp,val end: Dp) {
+internal data class Fold(val vertical: Boolean,val start: Dp,val end: Dp, val halfOpened: Boolean = false) {
+    val posture: FoldPosture get() = when {
+        !halfOpened -> FoldPosture.Flat
+        vertical -> FoldPosture.HalfOpenedBook
+        else -> FoldPosture.HalfOpenedTabletop
+    }
     fun valid(w: Dp,h: Dp): Boolean {
         val extent = if (vertical) w else h
         val across = if (vertical) h else w
@@ -43,6 +65,39 @@ internal fun Modifier.secondPane(fold: Fold?) = when {
 }
 internal val LocalFold = compositionLocalOf<Fold?> { null }
 
+@Composable internal fun rememberFoldOptics(tv: Boolean): FoldOpticsState {
+    if (tv) return FoldOpticsState()
+    val context = LocalContext.current
+    val activity = remember(context) {
+        generateSequence(context) { (it as? ContextWrapper)?.baseContext }
+            .filterIsInstance<Activity>().firstOrNull()
+    } ?: return FoldOpticsState()
+    val density = LocalDensity.current
+    val flow = remember(activity, density) {
+        WindowInfoTracker.getOrCreate(activity).windowLayoutInfo(activity).map { info ->
+            val f = info.displayFeatures.filterIsInstance<FoldingFeature>().firstOrNull()
+            if (f == null) FoldOpticsState() else with(density) {
+                val vertical = f.orientation == FoldingFeature.Orientation.VERTICAL
+                val half = f.state == FoldingFeature.State.HALF_OPENED
+                val posture = when {
+                    !half -> FoldPosture.Flat
+                    vertical -> FoldPosture.HalfOpenedBook
+                    else -> FoldPosture.HalfOpenedTabletop
+                }
+                val b = f.bounds
+                FoldOpticsState(
+                    present = true,
+                    posture = posture,
+                    vertical = vertical,
+                    creaseStartDp = if (vertical) b.left.toDp() else b.top.toDp(),
+                    creaseEndDp = if (vertical) b.right.toDp() else b.bottom.toDp()
+                )
+            }
+        }.catch { emit(FoldOpticsState()) }
+    }
+    return flow.collectAsStateWithLifecycle(FoldOpticsState()).value
+}
+
 @Composable internal fun rememberFold(activity: Activity): Fold? {
     val root = LocalLayout.current
     val density = LocalDensity.current
@@ -53,8 +108,9 @@ internal val LocalFold = compositionLocalOf<Fold?> { null }
             }
             if (f == null) null else with(density) {
                 val b = f.bounds
-                if (f.orientation == FoldingFeature.Orientation.VERTICAL) Fold(true,b.left.toDp(),b.right.toDp())
-                else Fold(false,b.top.toDp(),b.bottom.toDp())
+                val half = f.state == FoldingFeature.State.HALF_OPENED
+                if (f.orientation == FoldingFeature.Orientation.VERTICAL) Fold(true,b.left.toDp(),b.right.toDp(),half)
+                else Fold(false,b.top.toDp(),b.bottom.toDp(),half)
             }
         }.catch { emit(null) }
     }

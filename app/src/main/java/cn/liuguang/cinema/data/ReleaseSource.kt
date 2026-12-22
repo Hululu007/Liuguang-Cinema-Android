@@ -5,7 +5,7 @@ import kotlinx.coroutines.*
 import org.json.JSONObject
 
 /** The name, canonical URL and digest come only from the publisher. Mirrors carry APK bytes only. */
-internal data class UpdateOffer(val tag: String, val size: Long = 0L, val sha256: String = "") {
+internal data class UpdateOffer(val tag: String, val size: Long = 0L, val sha256: String = "", val notes: String = "") {
     val version = AndroidRelease.fromStableTag(tag)
     val fileName = "Liuguang-Cinema-Android-${version.name}.apk"
     val url = "${ReleaseSource.WEB}/download/$tag/$fileName"
@@ -27,7 +27,7 @@ internal class ReleaseSource(private val http: UpdateHttp) {
             ensureActive()
             val body = JSONObject(http.metadata("$WEB/latest","application/json"))
             if (body.optBoolean("draft") || body.optBoolean("prerelease")) throw UserProblem("没有可核对的正式版")
-            UpdateOffer(body.getString("tag_name"))
+            UpdateOffer(body.getString("tag_name"), notes = body.optString("body").trim().take(1200))
         }
     }
 
@@ -53,7 +53,8 @@ internal class ReleaseSource(private val http: UpdateHttp) {
 
         fun api(json: JSONObject): UpdateOffer {
             AndroidRelease.read(json)
-            val offer = UpdateOffer(json.getString("tag_name"))
+            val notes = json.optString("body").trim().take(1200)
+            val offer = UpdateOffer(json.getString("tag_name"), notes = notes)
             val assets = json.optJSONArray("assets") ?: return offer
             val matching = (0 until assets.length()).mapNotNull { assets.optJSONObject(it) }
                 .filter { it.optString("name") == offer.fileName }

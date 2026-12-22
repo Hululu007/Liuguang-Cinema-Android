@@ -53,10 +53,13 @@ internal class LivePlaylist(private val origin: String) {
             val names = previous?.lineNames.orEmpty()
             val display = label.trim().takeIf { it.length in 1..48 && it.none(Char::isISOControl) } ?: suffix
             val labels = if (display.isEmpty()) names else names + (link to display)
-            rows[key] = previous?.copy(urls = previous.urls + link,lineNames = labels) ?:
+            val ua = info["http-user-agent"].orEmpty()
+            rows[key] = previous?.copy(urls = previous.urls + link,lineNames = labels,
+                userAgent = previous.userAgent.ifBlank { ua }) ?:
                 Channel(category,name,listOf(link),web(info["tvg-logo"].orEmpty()),
                     info["tvg-id"].orEmpty().ifBlank { info["tvg-name"].orEmpty() }.take(256),
-                    (info["catchup-source"] ?: defaults["catchup-source"]).orEmpty().take(4096),lineNames = labels)
+                    (info["catchup-source"] ?: defaults["catchup-source"]).orEmpty().take(4096),
+                    lineNames = labels, userAgent = ua)
         }
     }
 
@@ -65,13 +68,15 @@ internal class LivePlaylist(private val origin: String) {
         var scope = ""
         var info = emptyMap<String,String>()
         var pending: String? = null
+        var pendingUa = ""
         for (raw in text.lineSequence()) {
             val line = raw.trim()
             if (line.isEmpty()) continue
             if (line.length > 65536) throw UserProblem("直播列表中有过长的行，请核对文件格式")
             when {
                 line.startsWith("#EXT-X-TARGETDURATION:",true) || line.startsWith("#EXT-X-STREAM-INF:",true) ||
-                    line.startsWith("#EXT-X-MEDIA-SEQUENCE:",true) || line.equals("#EXT-X-ENDLIST",true) ->
+                    line.startsWith("#EXT-X-MEDIA-SEQUENCE:",true) ||
+                    line.equals("#EXT-X-ENDLIST",true) && rows.isEmpty() ->
                     throw UserProblem("这是 HLS 视频流，请使用网络播放，或导入包含频道名与地址的列表")
                 line.startsWith("#EXTM3U",true) -> {
                     defaults = attributes(line)
@@ -82,14 +87,21 @@ internal class LivePlaylist(private val origin: String) {
                     val comma = titleSeparator(line)
                     info = attributes(if (comma < 0) line else line.take(comma))
                     pending = (if (comma < 0) "" else line.substring(comma+1)).trim().ifEmpty { info["tvg-name"].orEmpty() }
+                    pendingUa = ""
+                }
+                line.startsWith("#EXTVLCOPT:http-user-agent=",true) -> {
+                    val ua = line.substringAfter('=').trim()
+                    if (ua.length in 1..512 && ua.all { it.code in 32..126 } && !ua.hasSiteMarker()) pendingUa = ua
                 }
                 line.startsWith("#EXTGRP:",true) -> scope = line.substringAfter(':').trim()
                 line.equals("#genre#",true) -> group = DEFAULT_GROUP
                 line.startsWith('#') -> Unit
                 pending != null -> {
                     val category = info["group-title"].orEmpty().ifBlank { scope.ifBlank { group } }
-                    record(pending,category,line,info)
+                    val merged = if (pendingUa.isNotBlank()) info + ("http-user-agent" to pendingUa) else info
+                    record(pending,category,line,merged)
                     pending = null
+                    pendingUa = ""
                     scope = ""
                     info = emptyMap()
                 }

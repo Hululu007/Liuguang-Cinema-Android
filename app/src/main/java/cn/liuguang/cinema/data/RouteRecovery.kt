@@ -41,9 +41,14 @@ internal fun Playback.nextRecovery(site: Site?, attempted: Set<Int>, position: L
         for ((i, row) in film.lines.withIndex()) {
             if (i in excluded) continue
             val part = row.episodes.singleOrNull() ?: continue
-            if (part.name == episode.name && part.url != episode.url && part.url.web() &&
-                (!publicOnly || Net.isPublicEndpoint(part.url))) {
-                return selectEpisode(i,0).copy(headers=playbackScopedHeaders(episode.url,part.url,headers))
+            val nativeLive = !publicOnly && (part.url.startsWith("rtsp://", true) ||
+                part.url.startsWith("rtmp://", true) || part.url.startsWith("rtmps://", true))
+            val allowedUrl = (part.url.web() && (!publicOnly || Net.isPublicEndpoint(part.url))) || nativeLive
+            if (part.name == episode.name && part.url != episode.url && allowedUrl) {
+                return selectEpisode(i,0).copy(
+                    headers = playbackScopedHeaders(episode.url,part.url,headers),
+                    unavailableLines = excluded
+                )
             }
         }
         return null

@@ -157,6 +157,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
     }
 
     fun clearSessions() = sessions.clear()
+    fun warmNative() = sessions.warmNative()
 
     suspend fun read(site: Site, request: CatalogRequest, linked: Boolean = false): String {
         val query = JSONObject().put("op",request.op).put("value",request.value).put("page",request.page)
@@ -302,6 +303,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         var retried = false
         while (true) {
             var attemptToken: String? = null
+            var committedInCall = false
             try {
                 val result = sessions.use(key,stamp,privateMode,native = native,interactive = windowed,
                     api = site.api,optionGroup = optionGroup) { remote,token ->
@@ -324,6 +326,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                             cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(query.optString("flag")) else null,payload,
                             if (native && payload != null) currentCoroutineContext()[ProxyStream] else null,settings,
                             once) {
+                            committedInCall = true
                             // Preserve the writer's native playback proxy. Readers initialized
                             // before a settings action must reread even in another account scope.
                             if (optionGroup != null) sessions.optionsChanged(optionGroup,token.takeIf { operation == "player" })
@@ -333,8 +336,10 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 }
                 checkAccount()
                 val op = query.optString("op")
-                if (windowed && result == DirectoryDetailResult.CLOSED && op in setOf("detail","action","player"))
+                if (windowed && result == DirectoryDetailResult.CLOSED && op in setOf("detail","action","player")) {
+                    if (committedInCall && op == "player") throw DirectoryLoginCommitted()
                     throw DirectoryDismissed()
+                }
                 if (op == "detail") {
                     if (result == DirectoryDetailResult.EMPTY) {
                         if (native && site.recommendationShelf) return ""
@@ -352,7 +357,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 }
                 return result
             } catch (e: CancellationException) {
-                if (e is DirectoryDismissed) throw e
+                if (e is DirectoryDismissed || e is DirectoryLoginCommitted) throw e
                 currentCoroutineContext().ensureActive()
                 throw UserProblem("片源或授权已变化，请重新选择")
             } catch (e: DirectoryPipeException) {
@@ -443,6 +448,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
     }
 
     internal class DirectoryDismissed : CancellationException("已关闭站点窗口")
+    internal class DirectoryLoginCommitted : CancellationException("站点授权已保存")
 
     private suspend fun exchange(remote: IDirectory, session: String, file: File, query: String, window: String, caption: String, mapped: SiteCookieCall?, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?, settings: DirectorySettings?, action: Boolean,
                                  committed: () -> Unit): String {
@@ -594,7 +600,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 completed = true
                 if (dismissed.get()) throw DirectoryDismissed()
                 currentCoroutineContext().ensureActive()
-                if (!raw.startsWith("!directory/") || raw == DirectoryDetailResult.CLOSED)
+                if (!raw.startsWith("!directory/") || raw == DirectoryDetailResult.CLOSED || offered.get())
                     pendingSettings.get()?.let { changes -> if (settings?.save(changes) == true) committed() }
                 mapped?.finish()
                 return raw

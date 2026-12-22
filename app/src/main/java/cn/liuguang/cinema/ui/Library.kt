@@ -20,7 +20,10 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
 import cn.liuguang.cinema.data.*
@@ -197,11 +200,14 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
         if (managing) exitBatch() else { searching = false; term = "" }
     }
     val narrow = LocalDensity.current.fontScale >= 1.15f || layout.width < 345.dp
-    val dates = remember(items,sort,tab,progress,cloud) {
+    var biliHistoryExpanded by rememberSaveable { mutableStateOf(false) }
+    val regularHistory = remember(items, tab) { if (tab == 0) items.filter { it.site != "bili" } else items }
+    val biliHistory = remember(items, tab) { if (tab == 0) items.filter { it.site == "bili" } else emptyList() }
+    val dates = remember(regularHistory,sort,tab,progress,cloud) {
         if (tab != 0 || sort == 1) emptyList() else {
             val zone = ZoneId.systemDefault()
             val today = LocalDate.now(zone)
-            items.map { dateGroup(maxOf(progress.updated(it.identity),cloud?.entry(it.identity)?.at ?: 0L),today,zone) }
+            regularHistory.map { dateGroup(maxOf(progress.updated(it.identity),cloud?.entry(it.identity)?.at ?: 0L),today,zone) }
         }
     }
     Column(Modifier.fillMaxSize()) {
@@ -242,6 +248,8 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
         JoinedPages(tab,tabs.indices.toList(),Modifier.weight(1f),enabled=screen == Screen.Library) { panel ->
             val current = panel == tab
             val items = pageContent(current,items)
+            val regularHistory = pageContent(current,regularHistory)
+            val biliHistory = pageContent(current,biliHistory)
             val dates = pageContent(current,dates)
             val state = pageContent(current,state)
             val tab = panel
@@ -348,15 +356,55 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                             }
                         }
                         if (tab == 0) {
-                            items.forEachIndexed { index, film ->
+                            regularHistory.forEachIndexed { index, film ->
                                 val day = dates.getOrNull(index)
                                 if (day != null && day != dates.getOrNull(index-1)) row("day.$index") {
                                     Text(day,style = typography.labelLarge,color = palette.onSurfaceVariant)
                                 }
                                 row(film.identity) {
-                                    val resume = if (!managing && film.site == "bili") store.resume(film) else progress.read(film.identity)
-                                    HistoryRow(model,film,resume,managing,film.identity in chosen,{ choose(film) },{ removing = film },
-                                        remoteOnly=film.site=="bili" && !savedHistory.contains(film.identity))
+                                    val resume = progress.read(film.identity)
+                                    HistoryRow(model,film,resume,managing,film.identity in chosen,{ choose(film) },{ removing = film })
+                                }
+                            }
+                            if (biliHistory.isNotEmpty()) {
+                                val expanded = biliHistoryExpanded || term.isNotBlank()
+                                val selectedBili = if (managing) biliHistory.count { it.identity in chosen } else 0
+                                row("bili.history.header") {
+                                    Row(
+                                        Modifier.fillMaxWidth().padding(top = if (regularHistory.isNotEmpty()) 6.dp else 0.dp)
+                                            .testTag("bili-history-toggle")
+                                            .focusRing(radius, Optic.Control).clip(radius)
+                                            .glass(radius, Optic.Control, palette.surface.copy(.72f))
+                                            .clickable(role = Role.Button, onClickLabel = if (expanded) "收起 B 站播放记录" else "展开 B 站播放记录") {
+                                                biliHistoryExpanded = !biliHistoryExpanded
+                                            }.padding(horizontal = 14.dp, vertical = 12.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        Icon(Icons.Outlined.SmartDisplay, null, Modifier.size(22.dp), tint = palette.tertiary)
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Text("哔哩哔哩观看记录", style = typography.titleSmall, fontWeight = FontWeight.Bold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                Text("${biliHistory.size} 条" + if (selectedBili > 0) " · 已选 $selectedBili" else "",
+                                                    style = typography.labelMedium, color = palette.secondary)
+                                            }
+                                            if (!expanded) {
+                                                Text("最近：${biliHistory.first().name}", style = typography.bodySmall,
+                                                    color = palette.onSurfaceVariant, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                            }
+                                        }
+                                        Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,
+                                            if (expanded) "收起" else "展开", tint = palette.onSurfaceVariant)
+                                    }
+                                }
+                                if (expanded) {
+                                    biliHistory.forEach { film ->
+                                        row(film.identity) {
+                                            val resume = if (!managing) store.resume(film) else progress.read(film.identity)
+                                            HistoryRow(model,film,resume,managing,film.identity in chosen,{ choose(film) },{ removing = film },
+                                                remoteOnly = !savedHistory.contains(film.identity))
+                                        }
+                                    }
                                 }
                             }
                         } else items(items, key = { it.identity }) { film ->

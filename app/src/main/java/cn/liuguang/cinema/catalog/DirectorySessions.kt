@@ -17,17 +17,35 @@ import kotlinx.coroutines.sync.withPermit
 /** One service connection per verified repository / JAR and caller scope. Queries
  * for a single API are serial. Private and peer sessions serialize the entire JAR. */
 internal class DirectorySessions(private val context: Context) {
-    private val limit = 8
+    private val limit = 10
     private val slots = Semaphore(limit)
     private val locks = Array(127) { Mutex() }
-    private val byComponent = Array(59) { Semaphore(4) }
+    private val byComponent = Array(59) { Semaphore(6) }
     private val live = LinkedHashMap<String,Connection>(limit,1f,true)
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
+    @Volatile private var warmConn: ServiceConnection? = null
     @Volatile var revision = 0L
         private set
 
+    /** Pre-spawn the native helper process ahead of the first JAR spider query. */
+    fun warmNative() {
+        if (warmConn != null) return
+        val conn = object : ServiceConnection {
+            override fun onServiceConnected(name: ComponentName, service: IBinder) = Unit
+            override fun onServiceDisconnected(name: ComponentName) { warmConn = null }
+        }
+        val bound = runCatching {
+            context.bindService(Intent(context, NativeDirectoryService::class.java), conn, Context.BIND_AUTO_CREATE)
+        }.getOrDefault(false)
+        if (bound) warmConn = conn
+    }
+
     fun clear() = synchronized(live) {
         revision++
+        warmConn?.let { conn ->
+            warmConn = null
+            runCatching { context.unbindService(conn) }
+        }
         // Cancelling a live reader may synchronously release its own lease.
         val active = live.values.toList()
         live.clear()

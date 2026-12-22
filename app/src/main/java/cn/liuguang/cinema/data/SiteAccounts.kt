@@ -72,7 +72,7 @@ internal class SiteAccounts(private val store: Vault) {
         private fun repoKey(source: String, login: LoginSite) = "repo:" + source.sha256() + "." + login.name
         private fun originalKey(source: String, login: LoginSite) = "local.siteOriginal." + source.sha256() + "." + login.name
         private fun identity(account: Account) = (account.id + ":" + account.canonicalIdentity()).sha256()
-        private val keyCharacters = Regex("[A-Za-z0-9._-]{6,48}")
+        private val keyCharacters = Regex("[A-Za-z0-9._-]{5,48}")
         private val separators = Regex("[._-]")
         private val driveField = Regex("(uc|quark)\\.(__puus|__pus)",RegexOption.IGNORE_CASE)
         private val cookiePrefix = Regex("^Cookie *: *",RegexOption.IGNORE_CASE)
@@ -84,11 +84,11 @@ internal class SiteAccounts(private val store: Vault) {
             if (!key.matches(keyCharacters)) return null
             driveField.matchEntire(key)?.let { return if (it.groupValues[1].equals("uc",true)) LoginSite.UC else LoginSite.QUARK }
             return when (compact(key)) {
-                "quarkcookie","cookiequark","quarkpancookie","quarkdrivecookie","cookiequarkpan" -> LoginSite.QUARK
-                "uccookie","cookieuc","ucpancookie","ucdrivecookie","cookieucpan" -> LoginSite.UC
-                "baiducookie","cookiebaidu","baidupancookie","bdcookie","baidudrivecookie","cookiebaidupan",
-                "baidubduss","baidupanbduss" -> LoginSite.BAIDU
-                "bilicookie","bilibilicookie","cookiebili","cookiebilibili","bilisessdata","bilibilisessdata" -> LoginSite.BILI
+                "quarkcookie","cookiequark","quarkpancookie","quarkdrivecookie","cookiequarkpan","panquarkcookie","quarkck" -> LoginSite.QUARK
+                "uccookie","cookieuc","ucpancookie","ucdrivecookie","cookieucpan","panuccookie","ucck" -> LoginSite.UC
+                "baiducookie","cookiebaidu","baidupancookie","bdcookie","baidudrivecookie","cookiebaidupan","panbaiducookie",
+                "baidubduss","baidupanbduss","baiduck","bdck" -> LoginSite.BAIDU
+                "bilicookie","bilibilicookie","cookiebili","cookiebilibili","bilisessdata","bilibilisessdata","bilick","bilibilick" -> LoginSite.BILI
                 "aliaccesstoken","alipanaccesstoken","aliyunaccesstoken","aliyundriveaccesstoken" -> LoginSite.ALI
                 else -> null
             }
@@ -204,7 +204,7 @@ internal class SiteAccounts(private val store: Vault) {
     }
 
     fun status(site: Site, login: LoginSite): SiteAccess = synchronized(store) {
-        if (!eligible(site)) return@synchronized SiteAccess.NATIVE
+        if (!eligible(site) || isUsingOriginalImpl(site.source,login)) return@synchronized SiteAccess.NATIVE
         val siteEntry = row(site,login)
         if (siteEntry != null) {
             if (siteEntry.optBoolean("off")) return@synchronized SiteAccess.DETACHED
@@ -540,6 +540,7 @@ internal class SiteAccounts(private val store: Vault) {
     fun bindings(site: Site, jar: String): List<Binding> = synchronized(store) {
         if (!eligible(site) || store.flag("private") || store.string(KEY).isEmpty() || jar != digest(site)) return@synchronized emptyList()
         LoginSite.entries.mapNotNull { login ->
+            if (isUsingOriginalImpl(site.source,login)) return@mapNotNull null
             val row = effectiveRow(site,login) ?: return@mapNotNull null
             if (row.optBoolean("off")) return@mapNotNull null
             val currentStatus = status(site,login)

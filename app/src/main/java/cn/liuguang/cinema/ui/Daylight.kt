@@ -110,7 +110,7 @@ internal val LocalDaylight = staticCompositionLocalOf<Daylight> { error("No pale
 internal val LocalTilt = staticCompositionLocalOf<State<Offset>> { mutableStateOf(Offset.Zero) }
 
 /** Reject acceleration spikes. Rebase after a rotation or resume so a resting phone stays still. */
-internal class TiltFilter {
+internal class TiltFilter(private val damping: Float = 8f) {
     private var baseline: Offset? = null
     private var filtered = Offset.Zero
     private var orientation = -1
@@ -135,18 +135,18 @@ internal class TiltFilter {
         stamp = nanos
         val target = (sample - checkNotNull(baseline)) * 2.25f
         val limited = Offset(target.x.coerceIn(-1f,1f),target.y.coerceIn(-1f,1f))
-        filtered += (limited-filtered) * (1f - exp(-dt*8f))
+        filtered += (limited-filtered) * (1f - exp(-dt * damping.coerceIn(2f, 14f)))
         return filtered
     }
 }
 
-@Composable internal fun rememberTilt(active: Boolean): State<Offset> {
+@Composable internal fun rememberTilt(active: Boolean, damping: Float = 8f): State<Offset> {
     val context = LocalContext.current
     val view = LocalView.current
     val manager = remember(context) { context.getSystemService(Context.SENSOR_SERVICE) as SensorManager }
     val tilt = remember { mutableStateOf(Offset.Zero) }
-    LifecycleResumeEffect(active,manager,view) {
-        val filter = TiltFilter()
+    LifecycleResumeEffect(active, damping, manager, view) {
+        val filter = TiltFilter(damping)
         val sensor = if (active) manager.getDefaultSensor(Sensor.TYPE_GRAVITY)
             ?: manager.getDefaultSensor(Sensor.TYPE_ACCELEROMETER) else null
         val listener = object : SensorEventListener {
@@ -171,20 +171,60 @@ internal class TiltFilter {
     if (contrast) return
     val light = LocalDaylight.current
     val tilt = LocalTilt.current
+    val spec = LocalOpticsSpec.current
+    val fold = LocalFoldOptics.current
     Box(Modifier.matchParentSize().drawWithCache {
         val sky = if (size.minDimension > 0) light.brushes(size) else emptyList()
-        onDrawBehind { sky.forEach { drawRect(it) } }
+        val tvAmbient = if (spec.formFactor == OpticsFormFactor.Tv && size.minDimension > 0) {
+            Brush.radialGradient(
+                0f to light.incident[0].copy(alpha = light.incident[0].alpha * .78f),
+                .52f to light.incident[1].copy(alpha = light.incident[1].alpha * .65f),
+                1f to Color.Transparent,
+                center = Offset(size.width * .32f, size.height * .12f),
+                radius = size.maxDimension * .72f
+            )
+        } else null
+        onDrawBehind {
+            sky.forEach { drawRect(it) }
+            if (tvAmbient != null) drawRect(tvAmbient)
+            if (fold.present && size.minDimension > 0f) {
+                val creasePx = fold.creaseCenterDp.toPx()
+                val band = (if (fold.halfOpened) 46.dp else 28.dp).toPx()
+                val shadowAlpha = (if (light.light) .11f else .22f) * (if (fold.halfOpened) 1.25f else .75f)
+                val sheenAlpha = if (light.light) .18f else .09f
+                val seam = listOf(
+                    0f to Color.Transparent,
+                    .34f to light.tint.copy(alpha = sheenAlpha),
+                    .50f to ink.copy(alpha = shadowAlpha),
+                    .66f to light.tint.copy(alpha = sheenAlpha * .85f),
+                    1f to Color.Transparent
+                )
+                if (fold.vertical && creasePx in 1f..(size.width - 1f)) {
+                    drawRect(
+                        Brush.horizontalGradient(*seam.toTypedArray(), startX = creasePx - band, endX = creasePx + band),
+                        topLeft = Offset(creasePx - band, 0f),
+                        size = Size(band * 2f, size.height)
+                    )
+                } else if (!fold.vertical && creasePx in 1f..(size.height - 1f)) {
+                    drawRect(
+                        Brush.verticalGradient(*seam.toTypedArray(), startY = creasePx - band, endY = creasePx + band),
+                        topLeft = Offset(0f, creasePx - band),
+                        size = Size(size.width, band * 2f)
+                    )
+                }
+            }
+        }
     })
-    if (moving) Box(Modifier.matchParentSize().graphicsLayer().drawWithCache {
-        val radius = (size.minDimension*.52f).coerceIn(180.dp.toPx(),620.dp.toPx())
+    if (moving && spec.tiltGain > 0f) Box(Modifier.matchParentSize().graphicsLayer().drawWithCache {
+        val radius = (size.minDimension * .52f * spec.ambientRadiusScale).coerceIn(180.dp.toPx(), 740.dp.toPx())
         val brush = Brush.radialGradient(0f to light.incident[0], .46f to light.incident[1],
             1f to light.incident[1].copy(0f),center = Offset(radius,radius),radius = radius)
         onDrawBehind {
             val angle = tilt.value
             if (angle.getDistanceSquared() > .0001f) {
-                val x = size.width * (.48f - .40f*angle.x)
-                val y = size.height * (.57f - .36f*angle.y)
-                val strength = min(1f,angle.getDistance()*1.5f)
+                val x = size.width * (.48f - .40f * angle.x * spec.tiltGain)
+                val y = size.height * (.57f - .36f * angle.y * spec.tiltGain)
+                val strength = min(1f, angle.getDistance() * 1.5f * spec.tiltGain)
                 withTransform({
                     translate(x-radius,y-radius)
                     scale(1.12f,1f,Offset(radius,radius))

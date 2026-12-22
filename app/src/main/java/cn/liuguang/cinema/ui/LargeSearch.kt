@@ -26,8 +26,10 @@ import cn.liuguang.cinema.data.*
 /** Browsing a search scope never fires a request. Only confirming it changes the query. */
 @Composable internal fun SearchScopeRail(
     sites: List<Site>, selectedIndex:Int, width:androidx.compose.ui.unit.Dp, state:LazyListState,
-    anchor:FocusRequester, direction:FocusProperties.()->Unit, choose:(String)->Unit
+    anchor:FocusRequester, direction:FocusProperties.()->Unit, choose:(String)->Unit,
+    repoOnlyAvailable: Boolean = false, repoOnlySelected: Boolean = false, onSelectRepoOnly: (() -> Unit)? = null
 ) {
+    val offset = if (repoOnlyAvailable) 2 else 1
     Column(Modifier.width(width).fillMaxHeight().testTag("search-scopes").padding(bottom=14.dp)
         .clip(largeRadius).glass(largeRadius,Optic.Standard).padding(horizontal=9.dp,vertical=7.dp)) {
         Row(Modifier.fillMaxWidth().padding(horizontal=10.dp,vertical=12.dp),
@@ -36,18 +38,37 @@ import cn.liuguang.cinema.data.*
             Text(sites.size.toString(),style=typography.bodyMedium,color=palette.onSurfaceVariant)
         }
         FeedList(Modifier.weight(1f),state,contentPadding=PaddingValues(6.dp),verticalArrangement=Arrangement.spacedBy(7.dp)) {
-            items(sites.size+1,key={ sites.getOrNull(it-1)?.hash ?: "all" }) { index ->
-                val site = sites.getOrNull(index-1)
-                val chosen = index==selectedIndex
+            items(sites.size + offset, key = { idx ->
+                when {
+                    idx == 0 -> "all"
+                    repoOnlyAvailable && idx == 1 -> "current-repo"
+                    else -> sites[idx - offset].hash
+                }
+            }) { idx ->
+                val isAll = idx == 0
+                val isRepoOnly = repoOnlyAvailable && idx == 1
+                val site = if (!isAll && !isRepoOnly) sites.getOrNull(idx - offset) else null
+                val chosen = when {
+                    isRepoOnly -> repoOnlySelected
+                    isAll -> selectedIndex == 0 && !repoOnlySelected
+                    else -> !repoOnlySelected && selectedIndex == (idx - offset + 1)
+                }
                 Row(Modifier.focusProperties(direction).then(if(chosen) Modifier.focusRequester(anchor) else Modifier)
-                    .fillMaxWidth().heightIn(min=50.dp).testTag("search-site-$index")
+                    .fillMaxWidth().heightIn(min=50.dp).testTag("search-site-$idx")
                     .focusRing(controlRadius).clip(controlRadius)
                     .then(if (chosen) Modifier.selectedPill(controlRadius) else Modifier)
                     .semantics { selected=chosen }
-                    .clickable(role=Role.RadioButton) { choose(site?.hash.orEmpty()) }.padding(10.dp),
+                    .clickable(role=Role.RadioButton) {
+                        if (isRepoOnly) onSelectRepoOnly?.invoke()
+                        else choose(site?.hash.orEmpty())
+                    }.padding(10.dp),
                     verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
                     if(chosen) Icon(Icons.Outlined.Check,null,Modifier.size(19.dp),tint=palette.secondary)
-                    Text(site?.name ?: "全部站点",Modifier.weight(1f),style=typography.titleSmall,
+                    Text(when {
+                        isAll -> "全部站点"
+                        isRepoOnly -> "仅当前仓"
+                        else -> site?.name.orEmpty()
+                    },Modifier.weight(1f),style=typography.titleSmall,
                         fontWeight=if (chosen) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines=2,overflow=TextOverflow.Ellipsis)
                 }

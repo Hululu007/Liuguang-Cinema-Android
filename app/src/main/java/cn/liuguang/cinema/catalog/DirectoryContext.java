@@ -220,7 +220,72 @@ final class DirectoryContext extends Application {
         return privateDirectory(scratchRoot,child);
     }
 
+    private final Set<File> syncedCredentialFiles = new HashSet<>();
+    private static final String[][] SHARED_FILE_MAP = {
+        { "quark_cookie", "quark_cookie.txt", "quark.txt" },
+        { "uc_cookie", "uc_cookie.txt", "uc.txt" },
+        { "baidu_cookie", "baidu_cookie.txt", "baidu.txt" },
+        { "bili_cookie", "bili_cookie.txt", "bilibili_cookie.txt" },
+        { "ali_access_token", "ali_access_token.txt", "ali_token.txt" }
+    };
+
+    /** Project explicitly SHARED credentials into ephemeral per-session scratch files so
+     * JAR-first spiders bundling their own com.github.catvod.utils.Path can read them.
+     * Never projects LINKED markers, never runs in isolated/private mode, and clears on revoke/close. */
+    synchronized void syncSharedCredentialFiles(boolean enabled) {
+        if (isolated) return;
+        if (!enabled || currentCookieBridge() == null) {
+            clearSharedCredentialFiles();
+            return;
+        }
+        File files = scratchDir("files");
+        File cache = scratchDir("cache");
+        if (files == null || cache == null) return;
+        File tvDir = privateDirectory(files, "TV");
+        File[] dirs = new File[] { files, tvDir, cache };
+        for (String[] row : SHARED_FILE_MAP) {
+            String value = mapped(row[0], false, null);
+            boolean shareable = value != null && !value.isEmpty() && !value.contains("lg_site=");
+            for (int i = 1; i < row.length; i++) {
+                for (File dir : dirs) {
+                    File target = new File(dir, row[i]);
+                    if (shareable) {
+                        try {
+                            if (Files.isSymbolicLink(target.toPath())) continue;
+                            byte[] bytes = value.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                            try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                                out.write(bytes);
+                            }
+                            chmodOwnerOnly(target, false);
+                            syncedCredentialFiles.add(target);
+                        } catch (Throwable ignored) {}
+                    } else {
+                        if (target.exists() && !Files.isSymbolicLink(target.toPath())) {
+                            target.setWritable(true, true);
+                            target.delete();
+                        }
+                        syncedCredentialFiles.remove(target);
+                    }
+                }
+            }
+        }
+    }
+
+    synchronized void clearSharedCredentialFiles() {
+        if (syncedCredentialFiles.isEmpty()) return;
+        for (File file : syncedCredentialFiles) {
+            try {
+                if (file != null && file.exists() && !Files.isSymbolicLink(file.toPath())) {
+                    file.setWritable(true, true);
+                    file.delete();
+                }
+            } catch (Throwable ignored) {}
+        }
+        syncedCredentialFiles.clear();
+    }
+
     synchronized void cleanupScratch() {
+        clearSharedCredentialFiles();
         stores.clear();
         observers.clear();
         currentWindow = null;
@@ -292,7 +357,7 @@ final class DirectoryContext extends Application {
     @SuppressWarnings("deprecation")
     @Override public synchronized SharedPreferences getSharedPreferences(String name, int mode) {
         if (mode != MODE_PRIVATE && mode != MODE_MULTI_PROCESS) throw new SecurityException();
-        if (name == null || name.length() > 256 || (!stores.containsKey(name) && stores.size() >= 32))
+        if (name == null || name.length() > 256 || (!stores.containsKey(name) && stores.size() >= 128))
             throw new IllegalArgumentException();
         return stores.computeIfAbsent(name, Preferences::new);
     }
@@ -315,6 +380,7 @@ final class DirectoryContext extends Application {
             if (currentCookieBridge() != null) {
                 Set<String> keys = new HashSet<>(out.keySet());
                 Collections.addAll(keys, "quark_cookie", "uc_cookie", "baidu_cookie", "bili_cookie", "bilibili_cookie",
+                        "quark_ck", "uc_ck", "baidu_ck", "bili_ck",
                         "ali_access_token", "cookie", "access_token", "SESSDATA", "BDUSS", "__puus", "__pus");
                 for (String key : keys) {
                     String value = mapped(key, false, null);

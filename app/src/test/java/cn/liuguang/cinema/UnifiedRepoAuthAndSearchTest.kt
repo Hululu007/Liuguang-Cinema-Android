@@ -125,4 +125,60 @@ class UnifiedRepoAuthAndSearchTest {
             batch.cancel()
         }
     }
+
+    @Test fun siteAccountAliasesAndProxyNormalizationCoverRealWorldSpiders() {
+        // Common unambiguous spider cookie preference aliases map cleanly.
+        assertEquals(LoginSite.QUARK, SiteAccounts.alias("quark_ck"))
+        assertEquals(LoginSite.UC, SiteAccounts.alias("uc_ck"))
+        assertEquals(LoginSite.BAIDU, SiteAccounts.alias("baidu_ck"))
+        assertEquals(LoginSite.BAIDU, SiteAccounts.alias("bd_ck"))
+        assertEquals(LoginSite.BILI, SiteAccounts.alias("bili_ck"))
+        assertEquals(LoginSite.QUARK, SiteAccounts.alias("pan_quark_cookie"))
+        // Ambiguous keys stay rejected.
+        assertNull(SiteAccounts.alias("cookie"))
+        assertNull(SiteAccounts.alias("token"))
+        assertNull(SiteAccounts.alias("ucCookieOld"))
+
+        // Local proxy rewrite accepts localhost:9978 and 127.0.0.1:9978 with query params.
+        val rewritten = cn.liuguang.cinema.catalog.LocalProxyEndpoint.split()
+            .route("http://localhost:9978/proxy?do=quark&type=m3u8&fid=abc123")
+        assertEquals("proxy://do=quark&type=m3u8&fid=abc123", rewritten)
+        val rewrittenLoopback = cn.liuguang.cinema.catalog.LocalProxyEndpoint.split()
+            .route("http://127.0.0.1:9978/proxy?do=uc&id=99")
+        assertEquals("proxy://do=uc&id=99", rewrittenLoopback)
+
+        // EpisodeAddress normalizes proxy://?do= and preserves push:// cloud shares cleanly.
+        val site = Site("https://repo.example.org/cfg.json", "s1", "Cloud", 3, "csp_Cloud", jar = "https://repo.example.org/a.jar")
+        val film = Film(site.hash, "v1", "测试", lines = listOf(Line("夸克", listOf(Episode("1", "id1")))))
+        val playback = Playback(film, 0, 0)
+        val proxySpec = EpisodeAddress.extract(site, playback, "id1", """{"url":"proxy://?do=quark&id=1"}""")
+        assertEquals("proxy://do=quark&id=1", proxySpec.choices.first().url)
+        val pushSpec = EpisodeAddress.extract(site, playback, "id1", """{"url":"push://https://pan.quark.cn/s/abcdef123456"}""")
+        assertTrue(pushSpec.choices.first().url.contains("pan.quark.cn/s/abcdef123456"))
+
+        // BootstrapParent keeps Init$* inner classes local to child DEX loaders (fixes native payload Init$Loader collision).
+        val outer = cn.liuguang.cinema.catalog.JarFirstClassLoader(javaClass.classLoader!!) { name ->
+            if (name == "com.github.catvod.spider.Init\$Loader") String::class.java else null
+        }
+        val parent = outer.bootstrapParent()
+        assertThrows(ClassNotFoundException::class.java) { parent.loadClass("com.github.catvod.spider.Init") }
+        assertThrows(ClassNotFoundException::class.java) { parent.loadClass("com.github.catvod.spider.Init\$Loader") }
+        assertThrows(ClassNotFoundException::class.java) { parent.loadClass("com.github.catvod.Init\$Holder") }
+
+        // Helper main-looper shield contains only non-fatal com.github.catvod.* UI faults.
+        val spiderUiNpe = NullPointerException("null Context").apply {
+            stackTrace = arrayOf(
+                StackTraceElement("android.widget.LinearLayout", "<init>", "LinearLayout.java", 242),
+                StackTraceElement("com.github.catvod.spider.merge.D.f", "run", "SourceFile", 591)
+            )
+        }
+        val hostNpe = NullPointerException("host bug").apply {
+            stackTrace = arrayOf(
+                StackTraceElement("cn.liuguang.cinema.catalog.DirectoryService", "onBind", "DirectoryService.kt", 729)
+            )
+        }
+        assertTrue(cn.liuguang.cinema.catalog.DirectoryService.shouldContainHelperMainLooperError(spiderUiNpe))
+        assertFalse(cn.liuguang.cinema.catalog.DirectoryService.shouldContainHelperMainLooperError(hostNpe))
+        assertFalse(cn.liuguang.cinema.catalog.DirectoryService.shouldContainHelperMainLooperError(OutOfMemoryError()))
+    }
 }

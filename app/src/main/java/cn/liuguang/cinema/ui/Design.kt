@@ -178,11 +178,14 @@ fun CinemaTheme(model: CinemaModel, content: @Composable () -> Unit) {
         BoxWithConstraints(Modifier.fillMaxSize().interactiveFrames(interactive && !isPlayer).background(gradient)) {
             val mode = model.layoutMode.resolve(maxWidth.value,maxHeight.value,television,font.fontScale)
             val layout = Layout(maxWidth, maxHeight, mode, model.reduced || systemReduce, model.zoom)
+            val foldOptics = rememberFoldOptics(layout.tv)
+            val opticsSpec = remember(layout.mode, foldOptics) { OpticsDeviceSpec.forDevice(layout, foldOptics) }
             val enabled = !highContrast && model.optics != "off"
             val glass = GlassStyle(optics, !dark, c("Glass"), enabled, enabled && !layout.reduce && !economy && model.optics == "auto")
-            val movable = model.tilt && glass.dynamic && !layout.tv && !isPlayer && model.ready
-            val tilt = rememberTilt(movable)
+            val movable = model.tilt && glass.dynamic && opticsSpec.tiltGain > 0f && !isPlayer && model.ready
+            val tilt = rememberTilt(movable, opticsSpec.tiltDamping.coerceAtLeast(2f))
             CompositionLocalProvider(LocalLayout provides layout, LocalDensity provides font, LocalGlass provides glass,
+                LocalFoldOptics provides foldOptics, LocalOpticsSpec provides opticsSpec,
                 LocalInteractiveFrames provides interactive,
                 LocalDaylight provides sunlight, LocalThemeTokens provides tokens.getJSONObject("themes"),
                 LocalTilt provides tilt, LocalFonts provides fonts,
@@ -218,17 +221,24 @@ internal fun Modifier.focusRing(shape: androidx.compose.ui.graphics.Shape = radi
         layout.tv -> if (day.light) palette.primary else day.brightTrack
         else -> palette.secondary
     }
-    val tvGlow = if (focused && layout.tv) {
-        Modifier.zIndex(2f)
-            .drawBehind {
-                val outline = shape.createOutline(size, layoutDirection, this)
-                drawOutline(outline, outerColor.copy(alpha = if (day.light) 0.24f else 0.34f),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 6.dp.toPx()))
-                drawOutline(outline, Color.Black.copy(alpha = 0.42f),
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.2.dp.toPx()))
-                drawOutline(outline, outerColor,
-                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.4.dp.toPx()))
-            }
+    val tvGlow = if (layout.tv) {
+        val halo by animateFloatAsState(
+            if (focused) 1f else 0f,
+            tween(if (layout.reduce) 0 else 160, easing = glide),
+            label = "电视焦点光晕"
+        )
+        if (halo > 0.01f) {
+            Modifier.zIndex(if (focused) 2f else 1f)
+                .drawBehind {
+                    val outline = shape.createOutline(size, layoutDirection, this)
+                    drawOutline(outline, outerColor.copy(alpha = (if (day.light) 0.28f else 0.40f) * halo),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = (7.dp * halo + 2.dp).toPx()))
+                    drawOutline(outline, Color.Black.copy(alpha = 0.42f * halo),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 3.2.dp.toPx()))
+                    drawOutline(outline, outerColor.copy(alpha = halo),
+                        style = androidx.compose.ui.graphics.drawscope.Stroke(width = 2.5.dp.toPx()))
+                }
+        } else Modifier
     } else if (focused) {
         Modifier.border(2.dp, outerColor, shape)
     } else Modifier

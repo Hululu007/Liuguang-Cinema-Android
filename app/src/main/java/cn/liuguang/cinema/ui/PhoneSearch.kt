@@ -201,6 +201,8 @@ import org.json.JSONArray
     val scopeFocus = remember { FocusRequester() }
     val scopeIndex = scopes.indexOfFirst { it.hash==model.searchScope }+1
     val scopeList = rememberLazyListState(scopeIndex)
+    val hasRepoOnly = currentRepoHashes.isNotEmpty()
+    val repoOnly = custom && hasRepoOnly && model.searchSubset == currentRepoHashes
     val feed = rememberFeed(grid)
     Column(Modifier.fillMaxSize()) {
         Column(Modifier.fillMaxWidth().headerSurface(feather = 10.dp, divider = true)) {
@@ -227,19 +229,28 @@ import org.json.JSONArray
                 Icon(Icons.Outlined.FilterList,null,Modifier.size(18.dp))
                 Text(if(custom) " ${model.searchSubset.size} 站" else " 范围")
             }
-            if (currentRepoHashes.isNotEmpty()) {
-                val repoOnly = custom && model.searchSubset == currentRepoHashes
-                TextButton({
-                    finishTyping()
-                    if (repoOnly) selectScope("") else model.selectSearchSites(currentRepoHashes,submit=!input)
-                },Modifier.focusRing(controlRadius),contentPadding=PaddingValues(horizontal=6.dp)) {
-                    Text(if (repoOnly) "✓ 当前仓" else "仅当前仓",
-                        color = if (repoOnly) palette.primary else palette.onSurfaceVariant)
-                }
-            }
             if (!split) Box(Modifier.weight(1f)) {
-                val choices = remember(scopes) { listOf("全部站点") + scopes.map { it.name } }
-                Tags(choices,if(custom) -1 else scopeIndex) { selectScope(scopes.getOrNull(it-1)?.hash.orEmpty()) }
+                val choices = remember(scopes, hasRepoOnly) {
+                    buildList {
+                        add("全部站点")
+                        if (hasRepoOnly) add("仅当前仓")
+                        scopes.forEach { add(it.name) }
+                    }
+                }
+                val selectedTag = when {
+                    repoOnly -> 1
+                    custom -> -1
+                    scopeIndex == 0 -> 0
+                    else -> scopeIndex + if (hasRepoOnly) 1 else 0
+                }
+                Tags(choices, selectedTag) { chosen ->
+                    finishTyping()
+                    when {
+                        chosen == 0 -> selectScope("")
+                        hasRepoOnly && chosen == 1 -> model.selectSearchSites(currentRepoHashes, submit = !input, keepSubset = true)
+                        else -> selectScope(scopes.getOrNull(chosen - if (hasRepoOnly) 2 else 1)?.hash.orEmpty())
+                    }
+                }
             }
         }
         }
@@ -252,7 +263,21 @@ import org.json.JSONArray
             else -> 3
         }
         Row(Modifier.fillMaxSize().then(if(split) Modifier.padding(start=margin,top=9.dp) else Modifier)) {
-            if (split) SearchScopeRail(scopes,scopeIndex,side,scopeList,scopeFocus,{},::selectScope)
+            if (split) SearchScopeRail(
+                scopes,
+                if (custom) -1 else scopeIndex,
+                side,
+                scopeList,
+                scopeFocus,
+                {},
+                ::selectScope,
+                repoOnlyAvailable = hasRepoOnly,
+                repoOnlySelected = repoOnly,
+                onSelectRepoOnly = {
+                    finishTyping()
+                    model.selectSearchSites(currentRepoHashes, submit = !input, keepSubset = true)
+                }
+            )
             Box(Modifier.weight(1f).fillMaxHeight()) {
                 LazyVerticalGrid(GridCells.Fixed(columns),Modifier.fillMaxSize().testTag("search-list").then(feed.input),
                     state=grid,contentPadding = PaddingValues(start=margin,end=margin,top=if(split) 8.dp else margin,

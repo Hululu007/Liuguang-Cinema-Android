@@ -277,7 +277,14 @@ internal fun LazyListScope.section(id: String, block: @Composable ColumnScope.()
             section("updates") {
                 Section("更新")
                 Panel {
-                    SavedToggle(model,"updates.autoCheck","启动时自动检查更新","默认开启；无痕或离线时跳过，冷启动静默检查一次",true)
+                    val rev by model.store.revision.collectAsState()
+                    val autoCheck = remember(rev) {
+                        model.store.flag(AUTO_UPDATE_KEY, true) && !model.store.flag(NEVER_CHECK_UPDATE_KEY)
+                    }
+                    Toggle("启动时自动检查更新", "默认开启；无痕或离线时跳过，冷启动静默检查一次", autoCheck) { on ->
+                        model.store.put(AUTO_UPDATE_KEY, on)
+                        if (on) model.store.put(NEVER_CHECK_UPDATE_KEY, false)
+                    }
                 }
             }
             section("system") {

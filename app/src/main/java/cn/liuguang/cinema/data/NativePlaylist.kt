@@ -31,9 +31,9 @@ internal object NativePlaylist {
     // A token in an explicitly direct slot is not a URL. Never decode it
     // or send it to a parser. The normal same-episode policy can try a
     // different authorized line on the same site.
-    private val opaque = Regex("""[A-Za-z0-9+_-][A-Za-z0-9/+_-]{63,4095}={0,2}""")
+    private val opaque = Regex("""[A-Za-z0-9+_-][A-Za-z0-9/+_-]{15,4095}={0,2}""")
     fun isOpaque(value: String) = opaque.matches(value) && !value.startsWith("http",true) &&
-        value.any(Char::isDigit) && value.any(Char::isLetter)
+        !value.contains("://") && value.any(Char::isDigit) && value.any(Char::isLetter)
 
     fun candidate(value: String): Boolean {
         val target = value.toHttpUrlOrNull() ?: return false

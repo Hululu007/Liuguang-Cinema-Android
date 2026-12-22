@@ -195,7 +195,19 @@ import cn.liuguang.cinema.data.*
                         runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,film.webPage.toUri())) }
                             .onFailure { model.alert("设备没有可用的浏览器") }
                     }
-                    else -> CinemaButton("搜索其他来源",Icons.Outlined.Search,Modifier.weight(1f)) { model.searchFor(film.name,"") }
+                    state.alternatives.isNotEmpty() -> {
+                        val first = state.alternatives.first()
+                        val firstSite = model.catalog.find(first.site)?.name.orEmpty()
+                        val wideCta = !compressed && !small && layout.width.value >= 465f * scale && firstSite.length <= 6
+                        CinemaButton(if (wideCta && firstSite.isNotBlank()) "打开 · $firstSite" else "打开首条片源",
+                            Icons.Filled.PlayArrow,Modifier.weight(1f)) { model.open(first,swap = true) }
+                    }
+                    state.finding -> Row(Modifier.heightIn(min = 50.dp).weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp,Alignment.CenterHorizontally),verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(Modifier.size(20.dp),color = pearl,strokeWidth = 2.dp)
+                        Text("正在聚合片源…",color = pearl,style = typography.titleSmall)
+                    }
+                    else -> CinemaButton("搜索相关片源",Icons.Outlined.Search,Modifier.weight(1f)) { model.searchFor(film.name,"") }
                 }
                 if (!compressed) controls()
             }
@@ -257,8 +269,11 @@ import cn.liuguang.cinema.data.*
                     if (film.lines.size > 1) Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                         Text("线路",Modifier.padding(end = 10.dp),style = typography.labelLarge,color = palette.onSurfaceVariant)
                         Box(Modifier.weight(1f)) { Tags(film.lines.map { it.name },state.line) { model.chooseLine(it) } }
-                    } else if (film.lines.isEmpty() && !state.loading && state.error.isBlank()) Hint("当前来源只提供作品资料，可以搜索其他片源。")
+                    }
                 }
+            }
+            if (!state.loading && state.error.isBlank() && shouldAggregateInline(film,site)) item("aggregated") {
+                AggregatedSourcesSection(model,state,modifier = Modifier.padding(horizontal = LocalLayout.current.edge, vertical = 6.dp))
             }
             if (film.lines.isNotEmpty()) item("episodes") {
                 Column(Modifier.fillMaxWidth().padding(horizontal = LocalLayout.current.edge).padding(top = 6.dp),

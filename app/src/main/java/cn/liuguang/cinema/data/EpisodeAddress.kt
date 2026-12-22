@@ -223,7 +223,10 @@ internal object EpisodeAddress {
             (!layer.has("success") || layer.text("success").lowercase() in setOf("true","1")) &&
             listOf("login","auth","permission","needLogin","needAuth").none(layer::has) &&
             listOf("msg","message","error","reason").all { key ->
-                layer.text(key).lowercase() in setOf("","解析失败","播放地址为空","未找到播放地址","成功","ok","success")
+                layer.text(key).lowercase() in setOf(
+                    "","解析失败","播放地址为空","未找到播放地址","暂无播放地址","暂无地址",
+                    "获取播放地址失败","无法解析","线路失效","成功","ok","success"
+                )
             }
 
     internal fun extract(site: Site, request: Playback, from: String, text: String): Extracted {
@@ -291,8 +294,9 @@ internal object EpisodeAddress {
         fun normalize(raw: String, parser: Boolean = false): String? {
             val trimmed = raw.trim()
             if (trimmed.length !in 1..16384 || trimmed.any(Char::isISOControl) || trimmed.hasSiteMarker()) return null
-            if (prefix.isEmpty() && (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true) || isDirectStreamProtocol(trimmed)))
-                return trimmed
+            if (prefix.isEmpty() && (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true) || isDirectStreamProtocol(trimmed))) {
+                return if (trimmed.startsWith("proxy://?", true)) "proxy://" + trimmed.substring(9) else trimmed
+            }
             // TVBox Result.getRealUrl is playUrl + url; playUrl is not a second quality.
             val target = if (prefix.isEmpty() && !parse && !jx && !parser && site.isSpider && !site.fromPeer &&
                 restricted) directPlaylist(trimmed) ?: return null else prefix + trimmed
@@ -832,7 +836,8 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                     }
                     unsupported = NativePlaylist.isOpaque(value)
                 }
-                val headerOrigin = id.takeIf(String::web) ?: parsed.parseUrl
+                val spiderOwned = site.requiresDirectory && !site.fromPeer
+                val headerOrigin = if (spiderOwned) parsed.parseUrl else (id.takeIf(String::web) ?: parsed.parseUrl)
                 val baseHeaders = playbackHeaders(site, headerOrigin, parsed.parseUrl,
                     parsed.choiceHeaders[parsed.parseUrl] ?: parsed.headers)
                 val target = parsed.parseUrl
@@ -845,23 +850,28 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                     })
                 } else if (parsed.choices.isNotEmpty()) {
                     val first = parsed.choices.first().url
-                    BiliWebPage.parse(first)?.let { return publicBili(site,request,it) }
-                    if (CloudShare.parse(first) != null || MagnetStream.isMagnet(first)) {
-                        return request.copy(stream = first, resolvedIndex = request.index, publicOnly = publicOnly)
+                    val unwrapped = if (first.startsWith("push://", true)) first.substring(7).trim() else first
+                    BiliWebPage.parse(unwrapped)?.let { return publicBili(site,request,it) }
+                    if (CloudShare.parse(unwrapped) != null || MagnetStream.isMagnet(unwrapped)) {
+                        return request.copy(stream = unwrapped, resolvedIndex = request.index, publicOnly = publicOnly)
                     }
                     val finalUrl = mapProxy(first, site)
                     if (finalUrl.web() || finalUrl.startsWith("rtsp://", true) ||
                         finalUrl.startsWith("rtmp://", true) || finalUrl.startsWith("rtmps://", true)) {
                         if (finalUrl.web() && !permitted(finalUrl)) throw UserProblem("此站点没有返回公开媒体地址")
-                        val qualities = parsed.choices.associate { choice -> mapProxy(choice.url, site) to
-                            playbackHeaders(site, headerOrigin, choice.url, parsed.choiceHeaders[choice.url] ?: parsed.headers) }
+                        val qualities = parsed.choices.associate { choice ->
+                            val rowOrigin = if (spiderOwned) choice.url else headerOrigin
+                            mapProxy(choice.url, site) to
+                                playbackHeaders(site, rowOrigin, choice.url, parsed.choiceHeaders[choice.url] ?: parsed.headers)
+                        }
                         return playbackWith(request, site, first, baseHeaders, parsed.choices,
                             parsed.danmaku, parsed.subtitle, publicOnly, qualities, onQualities)
                     }
                 }
             }
         }
-        if (site.requiresDirectory && !site.fromPeer && (CloudShare.parse(id) != null || MagnetStream.isMagnet(id))) {
+        val unwrappedId = if (id.startsWith("push://", true)) id.substring(7).trim() else id
+        if (site.requiresDirectory && !site.fromPeer && (CloudShare.parse(unwrappedId) != null || MagnetStream.isMagnet(unwrappedId))) {
             // An explicit handoff is handled above. Never convert an error,
             // empty result or refused parse into a host download.
             if (playerError is UserProblem) throw playerError
@@ -869,9 +879,9 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
             if (unsupported) throw UnsupportedDirectAddress()
             throw UserProblem("本站没有交回可用地址，请核对本站的授权、下载任务和播放方案")
         }
-        if (CloudShare.parse(id) != null || MagnetStream.isMagnet(id) ||
+        if (CloudShare.parse(unwrappedId) != null || MagnetStream.isMagnet(unwrappedId) ||
             id.startsWith("rtsp://", true) || id.startsWith("rtmp://", true) || id.startsWith("rtmps://", true)) {
-            return request.copy(stream = id, resolvedIndex = request.index, publicOnly = publicOnly)
+            return request.copy(stream = unwrappedId, resolvedIndex = request.index, publicOnly = publicOnly)
         }
         if (id.web()) {
             if (EpisodeAddress.needsLookup(site, id) || !id.mediaUrl()) {

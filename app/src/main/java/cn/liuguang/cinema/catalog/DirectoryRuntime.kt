@@ -81,12 +81,15 @@ internal open class JarFirstClassLoader(
     // this archive only. Its own bootstrap and split proxy must remain local.
     private class BootstrapParent(val owner: JarFirstClassLoader) : ClassLoader(owner.host) {
         override fun loadClass(name: String, resolve: Boolean): Class<*> {
-            if (name == "com.github.catvod.spider.Proxy" && owner.hasProxyBridge())
+            if ((name == "com.github.catvod.spider.Proxy" || name.startsWith("com.github.catvod.spider.Proxy$")) &&
+                owner.hasProxyBridge())
                 throw ClassNotFoundException(name)
             return super.loadClass(name, resolve)
         }
         override fun findClass(name: String): Class<*> {
-            if (preferParent(name) || name == "com.github.catvod.spider.Init" || name == "com.github.catvod.Init")
+            if (preferParent(name) ||
+                name == "com.github.catvod.spider.Init" || name.startsWith("com.github.catvod.spider.Init$") ||
+                name == "com.github.catvod.Init" || name.startsWith("com.github.catvod.Init$"))
                 throw ClassNotFoundException(name)
             return owner.loadClass(name)
         }
@@ -289,6 +292,7 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
     private val app = DirectoryContext(baseContext, isolated)
     val transport = DirectoryTransport()
     fun cookieBridge(network: IReadPublic?) = app.setCookieBridge(network)
+    fun syncSharedCredentials(enabled: Boolean) = app.syncSharedCredentialFiles(enabled)
     fun editSettings(edits: DirectoryOptions.Edits?) = app.editSettings(edits)
     fun openWindow(ticket: String, bridge: IReadPublic, edits: DirectoryOptions.Edits?) =
         if (isolated) null else DirectoryWindow.open(ticket,app,bridge,app.hasCookieBridge(),edits)
@@ -337,6 +341,7 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
                 try {
                     transport.bootstrap { initialize(created) }
                 } finally {
+                    DirectoryService.ensureHelperThreadShield()
                     if (!isolated) network.initializing(false)
                 }
                 app.setArchiveLoader(created)

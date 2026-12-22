@@ -591,6 +591,9 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
             }
         }
         if (model.ready && !activity.inPip) SiteAccountDialogs(model)
+        if (model.ready && !activity.inPip && !player) model.updateDialogOffer?.let { offer ->
+            key(offer.tag) { UpdateOfferDialog(model, offer) }
+        }
         if (!activity.inPip && !headerNotice) {
             if(tvHome) SnackbarHost(notices,Modifier.align(Alignment.CenterEnd).padding(end=layout.safeTv)
                 .widthIn(max=layout.width*.42f))

@@ -4,13 +4,13 @@
 
 [下载正式版](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest) · [Windows 版](https://github.com/binchen6/Liuguang-Cinema) · [三方许可与重建说明](THIRD_PARTY.md) · [用户协议](app/src/main/assets/legal/用户协议.md)
 
-官方 APK 的签名证书 SHA-256 为 `ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429`。证书用于识别签名人，每个安装包本身的摘要请看同名 `.sha256` 文件。 [3.2.1 更新记录](CHANGELOG.md) · [测试与发布](CONTRIBUTING.md)
+官方 APK 的签名证书 SHA-256 为 `ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429`。证书用于识别签名人，每个安装包本身的摘要请看同名 `.sha256` 文件。 [3.2.2 更新记录](CHANGELOG.md) · [测试与发布](CONTRIBUTING.md)
 
 ## 安装与升级
 
 从[发布页](https://github.com/binchen6/Liuguang-Cinema-Android/releases/latest)下载 APK，交给系统安装器确认。旧版可在「我的 → 关于流光影院 → 检查更新」查看新版本，电视也可扫码。若 GitHub 无法解析，在「外观与偏好」搜索 DNS。默认只用系统解析，可按需启用公网备用解析，局域网地址仍使用系统网络。
 
-**升级请保留应用和数据。** 从官方 3.2.0 或 3.0.6 升级到 3.2.1 时，在同一设备和 Android 用户下直接覆盖安装。请勿先卸载或清空数据，以保留仓库、进度、收藏、设置和电脑配对。遇到签名不一致请先核对来源。
+**升级请保留应用和数据。** 从官方 3.2.1（或 3.2.0 / 3.0.6）升级到 3.2.2 时，在同一设备和 Android 用户下直接覆盖安装。请勿先卸载或清空数据，以保留仓库、进度、收藏、设置和电脑配对。遇到签名不一致请先核对来源。
 
 ## 第一次打开
 
@@ -194,4 +194,4 @@ Windows 可使用 `gradlew.bat`。四项资源脚本从公开来源下载并验�
 
 调试安装包在 `app/build/outputs/apk/debug/`，包名带 `.debug`。正式版包名为 `cn.liuguang.cinema`。运行设备测试前先读[测试与发布](CONTRIBUTING.md)。安装包与对应原生组件源码同页提供，请核对旁边的 SHA-256 文件。
 
-应用使用 FFmpeg 项目代码，FFmpeg 采用 LGPL 2.1 或更高版本。[原生源码下载](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.2.1/Liuguang-Cinema-Android-3.2.1-native-sources.zip) · [本项目原创代码许可](LICENSE)
+应用使用 FFmpeg 项目代码，FFmpeg 采用 LGPL 2.1 或更高版本。[原生源码下载](https://github.com/binchen6/Liuguang-Cinema-Android/releases/download/v3.2.2/Liuguang-Cinema-Android-3.2.2-native-sources.zip) · [本项目原创代码许可](LICENSE)

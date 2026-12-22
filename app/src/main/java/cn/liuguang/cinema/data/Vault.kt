@@ -396,7 +396,8 @@ class Vault(context: Context) {
             AliSpaces.clearDiscoveryCache()
             driveRevision.value++
         }
-        if (changed && (name == "bili.session" || accountAccessChanged || name == "private" || name == SiteAccounts.KEY)) {
+        if (changed && (name == "bili.session" || accountAccessChanged || name == "private" ||
+            name == SiteAccounts.KEY || name.startsWith("local.siteOriginal."))) {
             siteAccountRevision.value++
         }
         if (changed) when (name) {

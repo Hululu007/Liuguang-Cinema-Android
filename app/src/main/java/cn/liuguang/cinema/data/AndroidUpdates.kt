@@ -10,12 +10,25 @@ import kotlinx.coroutines.flow.asStateFlow
 
 internal enum class UpdateStage { Idle, Check, Current, Offer, Download, Paused, Ready, Verify, Error }
 internal const val AUTO_UPDATE_KEY = "updates.autoCheck"
-internal fun autoCheckAllowed(enabled: Boolean, privateMode: Boolean, online: Boolean): Boolean =
-    enabled && !privateMode && online
+internal const val SKIPPED_UPDATE_KEY = "updates.skippedVersion"
+internal const val NEVER_CHECK_UPDATE_KEY = "updates.neverCheck"
+internal fun autoCheckAllowed(enabled: Boolean, privateMode: Boolean, online: Boolean, neverCheck: Boolean = false): Boolean =
+    enabled && !neverCheck && !privateMode && online
+internal fun shouldPromptUpdate(
+    offer: UpdateOffer?,
+    currentCode: Int,
+    skippedCode: Int,
+    neverCheck: Boolean,
+    manual: Boolean
+): Boolean {
+    if (offer == null || offer.version.code <= currentCode) return false
+    if (manual) return true
+    return !neverCheck && offer.version.code > skippedCode
+}
 internal data class UpdateState(
     val stage: UpdateStage = UpdateStage.Idle, val offer: UpdateOffer? = null, val message: String = "",
     val progress: UpdateProgress? = null, val direct: Boolean = false, val file: File? = null,
-    val dnsProblem: Boolean = false
+    val dnsProblem: Boolean = false, val manual: Boolean = false
 ) {
     val busy get() = stage==UpdateStage.Check || stage==UpdateStage.Download || stage==UpdateStage.Verify
 }
@@ -36,14 +49,14 @@ internal class AndroidUpdates(
 
     fun check(silent: Boolean = false) {
         if (active != null || state.value.busy) return
-        if (!silent) mutable.value = UpdateState(UpdateStage.Check)
+        if (!silent) mutable.value = UpdateState(UpdateStage.Check, manual = true)
         active = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val offer = source.latest()
                 mutable.value = if (offer.version.code > BuildConfig.VERSION_CODE)
-                    UpdateState(UpdateStage.Offer,offer,"有新版本 ${offer.version.name}")
+                    UpdateState(UpdateStage.Offer,offer,"有新版本 ${offer.version.name}", manual = !silent)
                 else if (silent) UpdateState()
-                else UpdateState(UpdateStage.Current,message="已是最新正式版")
+                else UpdateState(UpdateStage.Current,message="已是最新正式版", manual = true)
             } catch (e: CancellationException) {
                 mutable.value=UpdateState()
                 throw e
@@ -57,8 +70,8 @@ internal class AndroidUpdates(
     }
 
     /** Cold-start silent check; callers enforce private/offline/opt-out policy. */
-    fun autoCheck(enabled: Boolean, privateMode: Boolean, online: Boolean) {
-        if (autoCheckAllowed(enabled, privateMode, online)) check(silent = true)
+    fun autoCheck(enabled: Boolean, privateMode: Boolean, online: Boolean, neverCheck: Boolean = false) {
+        if (autoCheckAllowed(enabled, privateMode, online, neverCheck)) check(silent = true)
     }
 
     fun download(direct: Boolean) {

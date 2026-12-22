@@ -91,9 +91,9 @@ import androidx.compose.ui.platform.testTag
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
                 val text = if (uri == null) pasted else MediaExtras.readText(context, uri)
-                val listing = LiveCodec.channels(LiveSource("",url,inline = text))
+                val listing = LiveCodec.channels(LiveSource("",url,inline = text), bypassCache = true)
                 ensureActive()
-                if (model.showing(Screen.Live)) insert(url,text,listing)
+                if (adding || model.showing(Screen.Live)) insert(url,text,listing)
             } catch (ex: Exception) {
                 if (ex is CancellationException) throw ex
                 validation = ex.forUser()
@@ -109,31 +109,57 @@ import androidx.compose.ui.platform.testTag
     }
     val activePage = model.showing(Screen.Live)
     var loaded by remember(source) { mutableIntStateOf(-1) }
+    var epgLoadedUrl by remember(source) { mutableStateOf("") }
+    var epgJob by remember(source) { mutableStateOf<Job?>(null) }
+    val preferredLines = remember(source) { mutableStateMapOf<String, Int>() }
     LaunchedEffect(source,force,activePage) {
         if (!activePage) checking?.cancel()
         if (!activePage || source == null || loaded == force) return@LaunchedEffect
         val activeForce = force
+        val bypass = activeForce > 0
         busy = true
         error = ""
         epgError = ""
+        val upfrontGuide = override.ifBlank { source.epg }
+        fun startGuide(url: String) {
+            if (url.isBlank()) {
+                epgJob?.cancel()
+                epg = emptyMap()
+                epgLoadedUrl = ""
+                return
+            }
+            if (!bypass && epgLoadedUrl == url && epg.isNotEmpty()) return
+            epgJob?.cancel()
+            val peerOnly = source.publicOnly && override.isBlank()
+            epgJob = scope.launch {
+                try {
+                    val map = LiveCodec.guideIndexFrom(url, peerOnly, bypassCache = bypass)
+                    ensureActive()
+                    epg = map
+                    epgLoadedUrl = url
+                    epgError = ""
+                } catch (ex: Exception) {
+                    if (ex is CancellationException) throw ex
+                    epgError = "节目单更新失败，直播可继续使用"
+                }
+            }
+        }
+        if (upfrontGuide.isNotBlank()) startGuide(upfrontGuide)
         try {
             val prepared = verified
             verified = null
-            val listing = if (prepared?.first == source.key && source in local) prepared.second else LiveCodec.channels(source)
+            val listing = if (prepared?.first == source.key && source in local) prepared.second
+                else LiveCodec.channels(source, bypassCache = bypass)
             ensureActive()
             if (activeForce != force) return@LaunchedEffect
             list = withContext(Dispatchers.Default) {
                 listing.channels.onEach { it.key }
             }
             if (group != "收藏" && list.none { it.group == group }) group = "全部"
-            busy = false
-            val guide = override.ifBlank { source.epg }.ifBlank { listing.guide }
-            epg = emptyMap()
-            if (guide.isNotBlank()) try {
-                val guides = LiveCodec.guideFrom(guide,source.publicOnly && override.isBlank())
-                epg = withContext(Dispatchers.Default) { guides.groupBy { it.channel } }
-            } catch (ex: Exception) { if (ex is CancellationException) throw ex else epgError = "节目单更新失败，直播可继续使用" }
             loaded = activeForce
+            busy = false
+            val finalGuide = upfrontGuide.ifBlank { listing.guide }
+            if (finalGuide != upfrontGuide) startGuide(finalGuide)
         } catch (ex: Exception) { if (ex is CancellationException) throw ex else error = ex.forUser() }
         finally { busy = false }
     }
@@ -153,7 +179,16 @@ import androidx.compose.ui.platform.testTag
             }
         }
     }
-    fun match(station: Channel) = matches[station.tvgId] ?: matches[station.name]
+    fun match(station: Channel): Programme? {
+        if (matches.isEmpty()) return null
+        matches[station.tvgId]?.let { return it }
+        matches[station.name]?.let { return it }
+        val normId = LiveCodec.normalizeChannelKey(station.tvgId)
+        if (normId.isNotEmpty()) matches["~$normId"]?.let { return it }
+        val normName = LiveCodec.normalizeChannelKey(station.name)
+        if (normName.isNotEmpty()) matches["~$normName"]?.let { return it }
+        return null
+    }
     val shown = remember(list,group,filter,favorite,matches) { list.filter {
         (group == "全部" || group == "收藏" && it.key in favorite || it.group == group) &&
             (it.name.contains(filter,true) || match(it) != null)
@@ -162,7 +197,7 @@ import androidx.compose.ui.platform.testTag
     val savedCount = remember(list,favorite) { if (favorite.isEmpty()) 0 else list.count { it.key in favorite } }
     val compact = layout.compactCatalog
     val dual = layout.wide && layout.height >= 420.dp
-    fun programmes(channel: Channel) = epg[channel.tvgId] ?: epg[channel.name].orEmpty()
+    fun programmes(channel: Channel) = LiveCodec.programmesFor(epg, channel)
     fun select(value: LiveSource) {
         id = value.key
         store.put("live.source", id)
@@ -173,9 +208,11 @@ import androidx.compose.ui.platform.testTag
         favorite = if (key in favorite) favorite - key else favorite + key
         store.put("live.favorites", JSONArray(favorite.toList()))
     }
-    fun tune(channel: Channel, line: Int = 0) {
+    fun tune(channel: Channel, line: Int? = null) {
+        val chosenLine = (line ?: preferredLines[channel.key] ?: 0).coerceIn(0, (channel.urls.size - 1).coerceAtLeast(0))
+        if (line != null) preferredLines[channel.key] = chosenLine
         val queue = if (channel in shown && shown.size > 1) shown else list
-        model.play(LiveCodec.playback(channel,line,Broadcast(queue,source?.key.orEmpty(),epg)))
+        model.play(LiveCodec.playback(channel,chosenLine,Broadcast(queue,source?.key.orEmpty(),epg)))
     }
     fun openFile() {
         runCatching { selectFile.launch(arrayOf("*/*")) }.onFailure { model.alert("系统没有文件选择器，可订阅直播链接或从仓库读取") }

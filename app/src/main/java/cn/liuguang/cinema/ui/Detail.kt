@@ -15,7 +15,11 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.*
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import cn.liuguang.cinema.*
@@ -39,6 +43,103 @@ import cn.liuguang.cinema.data.*
 internal fun CinemaModel.canDownload(state: DetailState): Boolean {
     val site = catalog.find(state.film.site)
     return state.film.lines.getOrNull(state.line)?.episodes?.any { it.url.web() || EpisodeAddress.needsLookup(site,it.url) } == true
+}
+
+internal fun shouldAggregateInline(film: Film, site: Site?): Boolean =
+    film.lines.isEmpty() || site?.curated == true || site?.recommendationShelf == true || site?.ownRecommendations == true
+
+/** Inline auto-aggregated playable sources for piandan / list / metadata detail pages. */
+@Composable internal fun AggregatedSourcesSection(
+    model: CinemaModel,
+    state: DetailState,
+    tv: Boolean = false,
+    firstFocus: FocusRequester? = null,
+    modifier: Modifier = Modifier
+) {
+    val film = state.film
+    val labels = rememberSourceLabels(model, state.alternatives)
+    val surface = if (tv) Optic.Cinema else Optic.Card
+    val titleColor = if (tv) pearl else palette.onSurface
+    val subColor = if (tv) pearl.copy(.82f) else palette.onSurfaceVariant
+    Column(
+        modifier.fillMaxWidth().testTag("detail-aggregated-sources"),
+        verticalArrangement = Arrangement.spacedBy(if (tv) 10.dp else 8.dp)
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(
+                if (state.alternatives.isNotEmpty()) "聚合片源 · ${state.alternatives.size}" else "聚合片源",
+                Modifier.weight(1f),
+                style = if (tv) typography.titleLarge else typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = titleColor
+            )
+            if (!state.finding) {
+                TextButton({ model.findSources(refresh = true) }, Modifier.focusRing(controlRadius, surface)) {
+                    Text("重新聚合", color = if (tv) pearl else palette.secondary)
+                }
+            }
+            TextButton({ model.searchFor(film.name, "") }, Modifier.focusRing(controlRadius, surface)) {
+                Text("全部搜索", color = if (tv) pearl else palette.secondary)
+            }
+        }
+        if (state.finding) {
+            LinearProgressIndicator(Modifier.fillMaxWidth())
+            Text(
+                if (state.alternatives.isEmpty()) "正在自动聚合当前仓库与全站可播片源…" else "已找到 ${state.alternatives.size} 个片源，继续搜索更多站点…",
+                style = typography.bodySmall,
+                color = subColor
+            )
+        }
+        if (state.alternatives.isNotEmpty()) {
+            if (tv) {
+                LazyRow(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp)
+                ) {
+                    itemsIndexed(state.alternatives, key = { _, it -> it.identity }) { idx, target ->
+                        val label = labels.getValue(target.identity)
+                        Column(
+                            Modifier.widthIn(min = 196.dp, max = 280.dp)
+                                .then(if (idx == 0 && firstFocus != null) Modifier.focusRequester(firstFocus) else Modifier)
+                                .focusRing(radius, Optic.Cinema).clip(radius).glass(radius, Optic.Cinema)
+                                .clickable(role = Role.Button, onClickLabel = "切换到${label.name}") {
+                                    model.open(target, swap = true)
+                                }.padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Text(label.name, style = typography.titleMedium, fontWeight = FontWeight.SemiBold, color = pearl, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (label.description.isNotBlank()) {
+                                Text(label.description, style = typography.bodySmall, color = pearl.copy(.82f), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    state.alternatives.take(12).forEach { target ->
+                        val label = labels.getValue(target.identity)
+                        Entry(label.name, label.description.ifBlank { "点击切换并播放此片源" }, Icons.Outlined.PlayCircle) {
+                            model.open(target, swap = true)
+                        }
+                    }
+                    if (state.alternatives.size > 12) {
+                        TextButton({ model.searchFor(film.name, "") }, Modifier.focusRing(controlRadius)) {
+                            Text("查看全部 ${state.alternatives.size} 个聚合片源")
+                        }
+                    }
+                }
+            }
+        } else if (!state.finding) {
+            if (tv) {
+                Text("暂未自动匹配到同片名可播片源，可点击上方「全部搜索」手动查找。", style = typography.bodyMedium, color = subColor)
+            } else {
+                Hint("暂未自动匹配到可播片源，可重新聚合或搜索同名作品。", "搜索同名作品") {
+                    model.searchFor(film.name, "")
+                }
+            }
+        }
+    }
 }
 
 /** Phone, tablet and TV share exactly the same resolved alternatives and explicit refresh action. */
@@ -119,7 +220,18 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
                     runCatching { context.startActivity(Intent(Intent.ACTION_VIEW,film.webPage.toUri())) }
                         .onFailure { model.alert("设备没有可用的浏览器") }
                 }
-                else -> Hint("当前来源只提供作品资料，可以搜索其他片源。")
+                state.alternatives.isNotEmpty() -> {
+                    val first = state.alternatives.first()
+                    val firstSite = model.catalog.find(first.site)?.name.orEmpty()
+                    Action(if (firstSite.isNotBlank()) "打开聚合片源 · $firstSite" else "打开聚合片源",
+                        Icons.Filled.PlayArrow,true,modifier=Modifier.fillMaxWidth()) { model.open(first,swap=true) }
+                }
+                state.finding -> Row(Modifier.fillMaxWidth().padding(vertical=6.dp),
+                    horizontalArrangement=Arrangement.spacedBy(10.dp),verticalAlignment=Alignment.CenterVertically) {
+                    CircularProgressIndicator(Modifier.size(20.dp),strokeWidth=2.dp)
+                    Text("正在自动聚合相关片源…",style=typography.bodyMedium,color=palette.onSurfaceVariant)
+                }
+                else -> Action("搜索相关片源",Icons.Outlined.Search,true,modifier=Modifier.fillMaxWidth()) { model.searchFor(film.name,"") }
             }
             BiliDetailAccess(model,state)
             FlowRow(Modifier.fillMaxWidth(),horizontalArrangement=Arrangement.spacedBy(9.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -164,6 +276,9 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
                         Column(Modifier.fillMaxWidth(),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                             EpisodeShelf(model,film,state.line,state.index) { i -> model.play(model.currentPlayback(i)) }
                         }
+                    }
+                    if (!state.loading && state.error.isBlank() && shouldAggregateInline(film,site)) item("aggregated") {
+                        AggregatedSourcesSection(model,state)
                     }
                     if (line==null || line.episodes.size<2) item("art") {
                         if(split) Box(Modifier.fillMaxWidth().aspectRatio(2.28f).clip(largeRadius)) {

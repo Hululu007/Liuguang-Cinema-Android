@@ -29,6 +29,103 @@ import kotlin.math.*
 internal enum class Optic(val ambient: Float, val gain: Float) {
     Standard(1f,1f), Cinema(.95f,1.04f), Rail(.74f,.86f), Card(.88f,.96f), Control(.92f,1.06f)
 }
+
+internal enum class OpticsFormFactor { Phone, Tablet, Foldable, Tv }
+
+/** Form-factor calibrated optical lighting parameters for Phone, Tablet, Foldable and TV. */
+internal data class OpticsDeviceSpec(
+    val formFactor: OpticsFormFactor,
+    val specularGain: Float,
+    val ambientRadiusScale: Float,
+    val rimGain: Float,
+    val causticGain: Float,
+    val tiltGain: Float,
+    val tiltDamping: Float,
+    val pressScaleFactor: Float,
+    val focusSpotlight: Float,
+    val hoverEnabled: Boolean,
+    val creaseAttenuation: Float
+) {
+    companion object {
+        fun forDevice(layout: Layout, fold: FoldOpticsState = FoldOpticsState()): OpticsDeviceSpec = when {
+            layout.tv -> OpticsDeviceSpec(
+                formFactor = OpticsFormFactor.Tv,
+                specularGain = 1.08f,
+                ambientRadiusScale = 1.38f,
+                rimGain = 1.26f,
+                causticGain = 1.22f,
+                tiltGain = 0f,
+                tiltDamping = 0f,
+                pressScaleFactor = 0.65f,
+                focusSpotlight = 1.28f,
+                hoverEnabled = false,
+                creaseAttenuation = 0f
+            )
+            fold.present -> OpticsDeviceSpec(
+                formFactor = OpticsFormFactor.Foldable,
+                specularGain = if (fold.halfOpened) 0.94f else 0.98f,
+                ambientRadiusScale = if (fold.halfOpened) 1.15f else 1.24f,
+                rimGain = if (fold.halfOpened) 1.12f else 1.02f,
+                causticGain = if (fold.halfOpened) 0.92f else 1.0f,
+                tiltGain = if (fold.halfOpened) 0.45f else 0.72f,
+                tiltDamping = if (fold.halfOpened) 5.2f else 6.5f,
+                pressScaleFactor = 0.86f,
+                focusSpotlight = 0.96f,
+                hoverEnabled = true,
+                creaseAttenuation = if (fold.halfOpened) 0.48f else 0.28f
+            )
+            layout.tablet -> OpticsDeviceSpec(
+                formFactor = OpticsFormFactor.Tablet,
+                specularGain = 0.94f,
+                ambientRadiusScale = 1.32f,
+                rimGain = 0.96f,
+                causticGain = 0.95f,
+                tiltGain = 0.58f,
+                tiltDamping = 5.5f,
+                pressScaleFactor = 0.78f,
+                focusSpotlight = 0.96f,
+                hoverEnabled = true,
+                creaseAttenuation = 0f
+            )
+            else -> OpticsDeviceSpec(
+                formFactor = OpticsFormFactor.Phone,
+                specularGain = if (layout.small) 0.98f else 1.04f,
+                ambientRadiusScale = if (layout.small) 0.92f else 1.0f,
+                rimGain = 1.05f,
+                causticGain = 1.02f,
+                tiltGain = if (layout.small) 0.85f else 1.0f,
+                tiltDamping = 8.5f,
+                pressScaleFactor = 1.0f,
+                focusSpotlight = 0.85f,
+                hoverEnabled = false,
+                creaseAttenuation = 0f
+            )
+        }
+    }
+}
+
+internal fun opticsCreaseFalloff(
+    positionPx: Float,
+    creaseStartPx: Float,
+    creaseEndPx: Float,
+    maxAttenuation: Float,
+    falloffSpanPx: Float
+): Float {
+    if (maxAttenuation <= 0f || falloffSpanPx <= 0f) return 1f
+    val distance = when {
+        positionPx < creaseStartPx -> creaseStartPx - positionPx
+        positionPx > creaseEndPx -> positionPx - creaseEndPx
+        else -> 0f
+    }
+    if (distance >= falloffSpanPx) return 1f
+    val t = (distance / falloffSpanPx).coerceIn(0f, 1f)
+    val smooth = .5f - .5f * cos(t * PI.toFloat())
+    return (1f - maxAttenuation * (1f - smooth)).coerceIn(0f, 1f)
+}
+
+internal val LocalOpticsSpec = staticCompositionLocalOf {
+    OpticsDeviceSpec.forDevice(Layout(390.dp, 860.dp, cn.liuguang.cinema.data.LayoutMode.Phone, false, "中"))
+}
 internal data class Response(val hover: Float, val bend: Float, val ripple: Float, val enter: Int, val exit: Int)
 internal val glide = CubicBezierEasing(.22f,1f,.36f,1f)
 internal val releaseLight = CubicBezierEasing(.16f,1f,.30f,1f)
@@ -80,6 +177,7 @@ internal val LocalCinema = staticCompositionLocalOf { false }
     val style = LocalGlass.current
     val sky = LocalDaylight.current
     val tilt = LocalTilt.current
+    val spec = LocalOpticsSpec.current
     val chrome = profile == Optic.Rail || profile == Optic.Standard
     val glassControl = profile == Optic.Control && (!tint.isSpecified || tint.alpha < .80f)
     val baseAlpha = when (profile) {
@@ -111,17 +209,19 @@ internal val LocalCinema = staticCompositionLocalOf { false }
             }
             drawOutline(outline,stroke,style = line)
             if (style.enabled) {
-                drawOutline(outline,if (profile == Optic.Cinema) edge else sky.edge,alpha = profile.ambient,style = bevel)
+                drawOutline(outline,if (profile == Optic.Cinema) edge else sky.edge,
+                    alpha = (profile.ambient * spec.rimGain).coerceIn(0f, 1f),style = bevel)
                 if (chrome) {
-                    drawOutline(outline,sky.inner,.48f,style = line)
-                    drawOutline(outline,sky.caustic,if (profile == Optic.Rail) .46f else .22f,style = bevel)
-                    if (profile == Optic.Rail && style.dynamic) {
+                    drawOutline(outline,sky.inner,(.48f * spec.rimGain).coerceIn(0f, .85f),style = line)
+                    drawOutline(outline,sky.caustic,((if (profile == Optic.Rail) .46f else .22f) * spec.causticGain).coerceIn(0f, .85f),style = bevel)
+                    if (profile == Optic.Rail && style.dynamic && spec.tiltGain > 0f) {
                         val angle = tilt.value
                         withTransform({
-                            translate((.25f+angle.x*.23f)*w,0f)
-                            scale(1f,h/w * (1.6f + .75f*angle.y),Offset.Zero)
+                            translate((.25f+angle.x*.23f*spec.tiltGain)*w,0f)
+                            scale(1f,h/w * (1.6f + .75f*angle.y*spec.tiltGain),Offset.Zero)
                         }) {
-                            drawRect(flare,alpha = if (style.light) .36f else .21f,size = androidx.compose.ui.geometry.Size(w*.5f,w*.25f))
+                            drawRect(flare,alpha = ((if (style.light) .36f else .21f) * spec.tiltGain).coerceIn(0f, .55f),
+                                size = androidx.compose.ui.geometry.Size(w*.5f,w*.25f))
                         }
                     }
                 }
@@ -138,6 +238,7 @@ private class TouchLight {
     var drag by mutableStateOf(false)
     val opacity = Animatable(0f)
     val contact = Animatable(0f)
+    val focusSweep = Animatable(0f)
 }
 
 internal fun opticsFresnel(cosine: Float): Float {
@@ -148,6 +249,7 @@ internal fun opticsFresnel(cosine: Float): Float {
 @Composable internal fun Modifier.opticalTouch(shape: Shape, profile: Optic, focused: Boolean): Modifier {
     val style = LocalGlass.current
     if (!style.dynamic) return this
+    val spec = LocalOpticsSpec.current
     val behavior = style.tokens.profiles.getValue(profile)
     val light = style.light && profile != Optic.Cinema
     val mode = style.tokens.ramps.getValue(if (profile == Optic.Cinema) "cinema" else if (light) "light" else "dark")
@@ -160,11 +262,20 @@ internal fun opticsFresnel(cosine: Float): Float {
                 tween(if (inside) behavior.enter else behavior.exit, easing = if (inside) glide else releaseLight))
         }
     }
-    LaunchedEffect(focused) {
-        if (focused) { spot.point = Offset.Unspecified; fade(true) }
-        else if (spot.opacity.value > 0 && !spot.hold) fade(false)
+    LaunchedEffect(focused, spec.formFactor) {
+        if (focused) {
+            spot.point = Offset.Unspecified
+            fade(true)
+            if (spec.formFactor == OpticsFormFactor.Tv) {
+                spot.focusSweep.snapTo(0f)
+                spot.focusSweep.animateTo(1f, tween(280, easing = glide))
+            }
+        } else {
+            if (spot.opacity.value > 0 && !spot.hold) fade(false)
+            if (spec.formFactor == OpticsFormFactor.Tv) spot.focusSweep.snapTo(0f)
+        }
     }
-    return pointerInput(profile) {
+    return pointerInput(profile, spec.hoverEnabled) {
         awaitPointerEventScope {
             var origin = Offset.Zero
             var last = Offset.Zero
@@ -177,7 +288,10 @@ internal fun opticsFresnel(cosine: Float): Float {
                 val p = cursor.position
                 val mouse = cursor.type == PointerType.Mouse || cursor.type == PointerType.Stylus
                 val inside = p.x in 0f..size.width.toFloat() && p.y in 0f..size.height.toFloat()
-                if (mouse && event.type == PointerEventType.Enter) { hover = true; fade(true) }
+                if (mouse && (event.type == PointerEventType.Enter || (spec.hoverEnabled && event.type == PointerEventType.Move && inside && !hover))) {
+                    hover = true
+                    fade(true)
+                }
                 if (cursor.changedToDownIgnoreConsumed()) {
                     active = cursor.id
                     spot.hold = true
@@ -206,7 +320,7 @@ internal fun opticsFresnel(cosine: Float): Float {
             }
         }
     }.graphicsLayer {
-        val scale = 1f - spot.contact.value * when (profile) {
+        val scale = 1f - spot.contact.value * spec.pressScaleFactor * when (profile) {
             Optic.Control -> .032f
             Optic.Card -> .022f
             Optic.Rail -> .038f
@@ -219,11 +333,12 @@ internal fun opticsFresnel(cosine: Float): Float {
         val w = size.width.coerceAtLeast(1f)
         val h = size.height.coerceAtLeast(1f)
         val unit = density
-        val radius = (max(w,h) * if (light) .64f else .50f).coerceIn(100f*unit, (if (light) 400f else 340f)*unit)
+        val radius = (max(w,h) * (if (light) .64f else .50f) * spec.ambientRadiusScale)
+            .coerceIn(100f*unit, (if (light) 440f else 380f)*unit)
         val lens = (min(w,h) * if (light) .78f else .54f).coerceIn(30f*unit,(if (light) 148f else 100f)*unit)
-        val rim = (min(w,h) * if (light) 1.04f else .90f).coerceIn(74f*unit,240f*unit)
-        val span = (w * if (light) .42f else .31f).coerceIn(40f*unit,185f*unit)
-        val thickness = max(1f,1.4f * unit)
+        val rim = (min(w,h) * if (light) 1.04f else .90f).coerceIn(74f*unit,260f*unit)
+        val span = (w * (if (light) .42f else .31f) * spec.ambientRadiusScale.coerceAtMost(1.25f)).coerceIn(40f*unit,210f*unit)
+        val thickness = max(1f, (if (spec.formFactor == OpticsFormFactor.Tv) 1.75f else 1.4f) * unit)
         val outline = shape.createOutline(size,layoutDirection,this)
         val path = Path().apply { addOutline(outline) }.asAndroidPath()
         val ink = Paint(Paint.ANTI_ALIAS_FLAG)
@@ -245,9 +360,15 @@ internal fun opticsFresnel(cosine: Float): Float {
         }
         onDrawWithContent {
             drawContent()
-            val power = spot.opacity.value * profile.gain
+            val focusBoost = if (hasFocus && !spot.hold && spot.point == Offset.Unspecified) spec.focusSpotlight else 1f
+            val foldSoften = 1f - spec.creaseAttenuation * 0.22f
+            val power = (spot.opacity.value * profile.gain * spec.specularGain * focusBoost * foldSoften).coerceIn(0f, 1.35f)
             if (power <= .002f) return@onDrawWithContent
-            val p = spot.point.takeIf { it.isSpecified } ?: Offset(w*.38f,h*.28f)
+            val sweep = spot.focusSweep.value
+            val defaultPoint = if (spec.formFactor == OpticsFormFactor.Tv)
+                Offset(w * (.22f + .22f * sweep), h * (.22f + .08f * sweep))
+            else Offset(w * .38f, h * .28f)
+            val p = spot.point.takeIf { it.isSpecified } ?: defaultPoint
             val dx = p.x*2f/w - 1f
             val dy = p.y*2f/h - 1f
             val ci = .65f / sqrt(.4225f + dx*dx + dy*dy)
@@ -260,11 +381,11 @@ internal fun opticsFresnel(cosine: Float): Float {
             val shift = (1f + 7f * specular)*unit
             val trail = spot.velocity.x.coerceIn(-unit*10,unit*10)
             val canvas = drawContext.canvas.nativeCanvas
-            beam(canvas,0,p.x-dx*bend-trail,p.y-dy*bend,r,r*if (light) .94f else .86f,power)
-            beam(canvas,1,p.x,p.y,core*1.12f,core*.88f,power*(.68f+behavior.ripple*press))
-            beam(canvas,2,p.x+dx*shift,p.y+dy*shift,rim,rim,power*min(1f,.56f+2.95f*specular+.12f*press),true)
-            beam(canvas,3,p.x,.5f,span,unit*(if (light) 22 else 15),power*(.28f+(1f-p.y/h)*.68f),true)
-            beam(canvas,4,w-(w-p.x)*.88f,h-1f,span*.8f,unit*(if (light) 18 else 13),power*(.22f+p.y/h*.56f),true)
+            beam(canvas,0,p.x-dx*bend-trail,p.y-dy*bend,r,r*if (light) .94f else .86f,min(1f, power))
+            beam(canvas,1,p.x,p.y,core*1.12f,core*.88f,min(1f, power*(.68f+behavior.ripple*press)))
+            beam(canvas,2,p.x+dx*shift,p.y+dy*shift,rim,rim,min(1f, power*spec.rimGain*min(1f,.56f+2.95f*specular+.12f*press)),true)
+            beam(canvas,3,p.x,.5f,span,unit*(if (light) 22 else 15),min(1f, power*spec.causticGain*(.28f+(1f-p.y/h)*.68f)),true)
+            beam(canvas,4,w-(w-p.x)*.88f,h-1f,span*.8f,unit*(if (light) 18 else 13),min(1f, power*spec.causticGain*(.22f+p.y/h*.56f)),true)
         }
     }
 }

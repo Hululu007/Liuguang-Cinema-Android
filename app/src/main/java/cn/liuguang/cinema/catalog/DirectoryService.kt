@@ -416,6 +416,7 @@ open class DirectoryService : Service() {
                     runtime = lease.value
                     val mapped = !isolated && request.optBoolean("_cookieMap")
                     runtime.cookieBridge(if (mapped) network else null)
+                    runtime.syncSharedCredentials(mapped)
                     val native = if (isolated) null else nativeClient(request.optString("_directoryDns"))
                     val single = native != null && (request.optBoolean("_singleAttempt") || request.optString("op") == "action")
                     val route = if (native == null || mapped) transport(network,native)
@@ -455,9 +456,15 @@ open class DirectoryService : Service() {
                         val possible = "/proxy" in raw && ("127.0.0.1:" in raw || "localhost:" in raw)
                         val endpoint = proxyEndpoint(discover = possible)
                         val mapped = endpoint?.player(raw) ?: raw
-                        if (!isolated && possible && mapped===raw && "127.0.0.1:-1" in raw) {
+                        if (!isolated && possible && mapped === raw) {
                             val owner = com.github.catvod.Init.context()?.classLoader as? JarFirstClassLoader
-                            owner?.let { LocalProxyEndpoint.instanceCallback(spider,it::owns) }?.player(raw) ?: raw
+                            when {
+                                "127.0.0.1:-1" in raw -> owner?.let { LocalProxyEndpoint.instanceCallback(spider, it::owns) }?.player(raw) ?: raw
+                                ("127.0.0.1:9978/proxy?do=" in raw || "localhost:9978/proxy?do=" in raw) &&
+                                    owner != null && LocalProxyEndpoint.hasProxyHandler(spider, owner::owns) ->
+                                    LocalProxyEndpoint.split().player(raw)
+                                else -> mapped
+                            }
                         } else mapped
                     } else raw
                     window?.awaitDialog()
@@ -473,7 +480,7 @@ open class DirectoryService : Service() {
                     val data = value.toByteArray()
                     require(data.size <= 8 * 1024 * 1024)
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    val valid = !value.startsWith("!directory/") || value == DirectoryDetailResult.CLOSED
+                    val valid = !value.startsWith("!directory/") || value == DirectoryDetailResult.CLOSED || window?.presented == true
                     if (valid) edits?.changes()?.let { check(network.stageSettings(it)) }
                     else if (editing) lease.discard()
                     ParcelFileDescriptor.AutoCloseOutputStream(result).use { it.write(data) }
@@ -716,7 +723,8 @@ open class DirectoryService : Service() {
 
     override fun onCreate() {
         super.onCreate()
-        installHelperThreadShield()
+        ensureHelperThreadShield()
+        installHelperMainLooperShield()
     }
 
     override fun onBind(intent: Intent) = binder
@@ -732,7 +740,19 @@ open class DirectoryService : Service() {
     }
 
     companion object {
-        private val threadShieldInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val mainLooperShieldInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+        @Volatile private var previousUncaughtHandler: Thread.UncaughtExceptionHandler? = null
+        private val helperUncaughtHandler = Thread.UncaughtExceptionHandler { thread, error ->
+            val main = runCatching { android.os.Looper.getMainLooper()?.thread }.getOrNull()
+            if (shouldContainHelperThreadError(thread, main, error)) {
+                android.util.Log.w(
+                    "DirectoryService",
+                    "Contained uncaught ${error.javaClass.simpleName} on helper thread ${thread.name}"
+                )
+            } else {
+                previousUncaughtHandler?.uncaughtException(thread, error)
+            }
+        }
 
         /** Contain non-fatal errors (e.g. optional native LinkageError or RuntimeException)
          * thrown by third-party spider daemon threads so they cannot kill :directory / :directory_native
@@ -744,18 +764,47 @@ open class DirectoryService : Service() {
             error: Throwable
         ): Boolean = thread !== mainThread && error !is VirtualMachineError
 
-        private fun installHelperThreadShield() {
-            if (!threadShieldInstalled.compareAndSet(false, true)) return
-            val previous = Thread.getDefaultUncaughtExceptionHandler()
-            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
-                val main = runCatching { android.os.Looper.getMainLooper()?.thread }.getOrNull()
-                if (shouldContainHelperThreadError(thread, main, error)) {
-                    android.util.Log.w(
-                        "DirectoryService",
-                        "Contained uncaught ${error.javaClass.simpleName} on helper thread ${thread.name}"
-                    )
-                } else {
-                    previous?.uncaughtException(thread, error)
+        /** Contain non-fatal UI exceptions posted directly to the helper process's main looper
+         * by third-party spiders (e.g. constructing a View with null Activity during headless queries).
+         * Only frames originating from com.github.catvod.* are contained; host/framework errors propagate. */
+        internal fun shouldContainHelperMainLooperError(error: Throwable): Boolean {
+            if (error is VirtualMachineError) return false
+            var current: Throwable? = error
+            var depth = 0
+            while (current != null && depth++ < 8) {
+                if (current.stackTrace.any { it.className.startsWith("com.github.catvod.") }) return true
+                current = current.cause
+            }
+            return false
+        }
+
+        /** Re-assert the helper process thread shield after third-party Init.init, since some
+         * archives replace Thread.defaultUncaughtExceptionHandler during bootstrap. */
+        @Synchronized internal fun ensureHelperThreadShield() {
+            val current = Thread.getDefaultUncaughtExceptionHandler()
+            if (current === helperUncaughtHandler) return
+            if (previousUncaughtHandler == null) previousUncaughtHandler = current
+            Thread.setDefaultUncaughtExceptionHandler(helperUncaughtHandler)
+        }
+
+        private fun installHelperMainLooperShield() {
+            if (!mainLooperShieldInstalled.compareAndSet(false, true)) return
+            val looper = android.os.Looper.getMainLooper() ?: return
+            android.os.Handler(looper).post {
+                while (true) {
+                    try {
+                        android.os.Looper.loop()
+                        break
+                    } catch (error: Throwable) {
+                        if (shouldContainHelperMainLooperError(error)) {
+                            android.util.Log.w(
+                                "DirectoryService",
+                                "Contained third-party main-looper ${error.javaClass.simpleName}"
+                            )
+                        } else {
+                            throw error
+                        }
+                    }
                 }
             }
         }

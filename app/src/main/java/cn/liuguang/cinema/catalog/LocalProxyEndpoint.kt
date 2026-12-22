@@ -53,10 +53,10 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
         // -1 cannot be contacted as a socket. A verified instance which implements
         // the proxy contract can handle its own public media request in process.
         // This proof does not grant any bound port or register a global relay.
-        fun instanceCallback(spider: com.github.catvod.crawler.Spider, owns: (Class<*>) -> Boolean): LocalProxyEndpoint? {
+        fun hasProxyHandler(spider: com.github.catvod.crawler.Spider, owns: (Class<*>) -> Boolean): Boolean {
             val type = spider.javaClass
-            if (!owns(type)) return null
-            val handler = try {
+            if (!owns(type)) return false
+            return try {
                 listOf("proxyLocal","proxy").any { name ->
                     val method = type.getMethod(name,Map::class.java)
                     method.declaringClass != com.github.catvod.crawler.Spider::class.java &&
@@ -65,10 +65,12 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
                 }
             } catch (_: ReflectiveOperationException) { false }
             catch (_: LinkageError) { false }
-            return if (handler) LocalProxyEndpoint(unbound,checked=true,mediaOnly=true) else null
         }
+        fun instanceCallback(spider: com.github.catvod.crawler.Spider, owns: (Class<*>) -> Boolean): LocalProxyEndpoint? =
+            if (hasProxyHandler(spider, owns)) LocalProxyEndpoint(unbound,checked=true,mediaOnly=true) else null
         private const val unbound = "http://127.0.0.1:-1/proxy?do="
         private const val legacy = "http://127.0.0.1:9978/proxy?do="
+        private const val legacyLocalhost = "http://localhost:9978/proxy?do="
         private val slot = Regex("[a-zA-Z0-9._-]{1,64}")
         private val scheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
         private fun safeArgument(value: String): Boolean =
@@ -98,6 +100,7 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
                 declared != null -> declared.takeIf { raw.startsWith(it) } ?: return raw
                 raw.startsWith(unbound) -> unbound
                 raw.startsWith(legacy) -> legacy
+                raw.startsWith(legacyLocalhost) -> legacyLocalhost
                 else -> return raw
             }
             val query = raw.substring(prefix.length)
@@ -144,22 +147,31 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
         // Older SDKs expose a base address and port instead of getProxyUrlDo.
         // Both must belong to the same class as proxy(Map), and agree exactly.
         // Only the /proxy?do= protocol on that origin can enter this callback.
+        private val baseUrlPattern = Regex("""http://(127\.0\.0\.1|localhost):(-1|0|[1-9][0-9]{0,4})(?:/|/proxy|/proxy\?do=)?""")
         private fun declaredBase(type: Class<*>): LocalProxyEndpoint? {
-            val portMethod = type.getDeclaredMethod("getPort")
             val baseMethod = try { type.getDeclaredMethod("getUrl") }
                 catch (_: NoSuchMethodException) { type.getDeclaredMethod("getUrl",java.lang.Boolean.TYPE) }
-            if (!exported(portMethod) || !exported(baseMethod) || portMethod.returnType != Integer.TYPE ||
-                baseMethod.returnType != String::class.java) return null
-            val port = portMethod.invoke(null) as Int
-            if (port !in -1..65535) return null
+            if (!exported(baseMethod) || baseMethod.returnType != String::class.java) return null
+            val portMethod = try { type.getDeclaredMethod("getPort") } catch (_: NoSuchMethodException) { null }
+            if (portMethod != null) {
+                if (!exported(portMethod) || portMethod.returnType != Integer.TYPE) return null
+                val port = portMethod.invoke(null) as Int
+                if (port !in -1..65535) return null
+                val base = (if (baseMethod.parameterCount == 0) baseMethod.invoke(null)
+                    else baseMethod.invoke(null,true)) as? String ?: return null
+                for (host in listOf("127.0.0.1","localhost")) {
+                    val origin = "http://$host:$port"
+                    if (base == origin || base == "$origin/" || base == "$origin/proxy" || base == "$origin/proxy?do=")
+                        return LocalProxyEndpoint("$origin/proxy?do=",checked = true)
+                }
+                return null
+            }
             val base = (if (baseMethod.parameterCount == 0) baseMethod.invoke(null)
                 else baseMethod.invoke(null,true)) as? String ?: return null
-            for (host in listOf("127.0.0.1","localhost")) {
-                val origin = "http://$host:$port"
-                if (base == origin || base == "$origin/" || base == "$origin/proxy" || base == "$origin/proxy?do=")
-                    return LocalProxyEndpoint("$origin/proxy?do=",checked = true)
-            }
-            return null
+            val match = baseUrlPattern.matchEntire(base) ?: return null
+            val port = match.groupValues[2].toIntOrNull() ?: return null
+            if (port !in -1..65535) return null
+            return LocalProxyEndpoint("http://${match.groupValues[1]}:$port/proxy?do=",checked = true)
         }
 
         private fun exported(method: Method) =

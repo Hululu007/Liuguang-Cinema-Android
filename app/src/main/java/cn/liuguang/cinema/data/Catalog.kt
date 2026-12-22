@@ -93,6 +93,11 @@ class Catalog(context: Context, private val store: Vault) {
         accountChanged(login)
     }
 
+    @Synchronized internal fun useOriginalSiteImpl(site: Site, login: LoginSite, original: Boolean) {
+        siteAccounts.setUseOriginalImpl(site.source,login,original)
+        accountChanged(login)
+    }
+
     private suspend fun refreshSiteAccount(site: Site) {
         if (!SiteAccounts.eligible(site) || store.string(SiteAccounts.KEY).isEmpty() || store.flag("private")) return
         val jar = siteGrant(site) ?: return
@@ -570,6 +575,16 @@ class Catalog(context: Context, private val store: Vault) {
         }
         if (find(site.hash) !== site || revision != lookupRevision) throw UserProblem("片源或授权已变化，请重新选择站点")
         authorized(site)
+    }
+
+    /** Pre-spawn the native helper process and pre-stage the active repo's local components. */
+    internal fun warmActive(site: Site?) {
+        val currentSites = sites()
+        if (currentSites.any { it.requiresDirectory && !it.fromPeer && !it.script }) {
+            host.warmNative()
+        }
+        val activeRepo = site?.let(::repositoryFor) ?: entries.value.firstOrNull()
+        if (activeRepo != null) prewarmLocal(listOf(activeRepo))
     }
 
     /** Three independent components at a time; failed downloads remain retryable on demand. */

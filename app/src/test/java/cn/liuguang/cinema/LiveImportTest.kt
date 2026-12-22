@@ -123,4 +123,32 @@ https://example.org/a.m3u8#http://localhost/b.m3u8
             assertThrows(UserProblem::class.java) { LiveCodec.parse(value,origin) }
         }
     }
+
+    @Test fun xmltvChannelDisplayNamesAndIptvEndlistAndVlcUaWorkCleanly() {
+        val m3u = """#EXTM3U
+#EXTINF:-1 tvg-id="" group-title="央视",CCTV-1 高清
+#EXTVLCOPT:http-user-agent=CustomPlayer/2.0
+https://example.org/cctv1.m3u8
+#EXT-X-ENDLIST"""
+        val listing = LiveCodec.parse(m3u, origin)
+        assertEquals(1, listing.channels.size)
+        val ch = listing.channels.single()
+        assertEquals("CustomPlayer/2.0", ch.userAgent)
+        assertEquals(mapOf("User-Agent" to "CustomPlayer/2.0"), LiveCodec.playback(ch).headers)
+
+        val xml = """<tv>
+<channel id="1042"><display-name>CCTV1</display-name><display-name>CCTV-1 综合</display-name></channel>
+<programme channel="1042" start="20261222190000 +0800" stop="20261222193000 +0800"><title>新闻联播</title></programme>
+</tv>"""
+        val indexed = LiveCodec.guideIndex(xml)
+        val matched = LiveCodec.programmesFor(indexed, ch)
+        assertEquals(1, matched.size)
+        assertEquals("新闻联播", matched.single().title)
+
+        // Custom catchup template ${(b)yyyyMMddHHmmss}
+        val withReplay = ch.copy(replay = "?start=\${(b)yyyyMMddHHmmss}&end=\${(e)yyyyMMddHHmmss}")
+        val url = LiveCodec.replay(withReplay, matched.single(), matched.single().end + 60_000L)
+        assertNotNull(url)
+        assertTrue(url!!.contains("start=") && url.contains("end="))
+    }
 }

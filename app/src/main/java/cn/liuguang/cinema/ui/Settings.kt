@@ -53,7 +53,7 @@ internal data class Preference(val page: Screen, val icon: ImageVector, val note
         Preference(Screen.About, Icons.Outlined.Info, "版本 ${BuildConfig.VERSION_NAME} · 许可与帮助")
     )
     when {
-        layout.tv -> TvRoom(model,items)
+        layout.tv && layout.rail -> TvRoom(model,items)
         layout.tablet && layout.rail -> TabletRoom(model,items)
         else -> PhoneMine(model,items)
     }

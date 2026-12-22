@@ -7,7 +7,7 @@ import org.json.JSONObject
  * returned it. Home, search and detail cannot nominate a category for it. */
 internal fun JSONObject.categoryFilters(category: String): JSONObject? {
     optJSONObject("filters")?.let { return it }
-    if (category.isBlank() || category.length > 8192 || category.any(Char::isISOControl)) return null
+    if (category.isBlank() || category.length > 65536 || category.any(Char::isISOControl)) return null
     val raw = optJSONArray("filters") ?: return null
     if (raw.length() > 32) return null
     val keys = mutableSetOf<String>()

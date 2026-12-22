@@ -12,7 +12,6 @@ import androidx.compose.ui.window.DialogProperties
 import cn.liuguang.cinema.CinemaModel
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
-import java.net.URI
 
 /** Keep permission prompts in the host, outside all site-provided markup. */
 @Composable internal fun SiteAccountDialogs(model: CinemaModel) {
@@ -23,218 +22,241 @@ import java.net.URI
         key(change) { SiteChangeDialog(model,change) }
         return
     }
-    val site = model.managingSite ?: return
+    val unified = model.unifiedAuth
+    val site = unified?.site ?: model.managingSite ?: return
     val version by model.store.revision.collectAsState()
     val generation by model.catalog.generation.collectAsState()
+    val repo = remember(site,generation) { model.catalog.repositoryFor(site) }
+    val repoSites = remember(repo,site,generation) {
+        (repo?.sites ?: listOf(site)).filter { SiteAccounts.eligible(it) }
+    }
+    val repoName = repo?.name?.ifBlank { site.name } ?: site.name
     val jar = remember(site,version,generation) { model.catalog.siteGrant(site) }
-    if (jar == null || model.store.flag("private")) {
-        LaunchedEffect(site) { model.managingSite = null; model.alert("请在本机普通模式打开已启用的站点") }
+    if (model.store.flag("private") || site.fromPeer || !SiteAccounts.eligible(site)) {
+        LaunchedEffect(site,unified) {
+            model.dismissUnifiedAuth()
+            unified?.onFallbackOriginal?.invoke() ?: model.alert("请在本机普通模式打开已启用的站点")
+        }
         return
     }
-    key(site,jar) {
-        var selected by remember { mutableStateOf<LoginSite?>(null) }
+    key(site,unified,jar) {
+        var selected by remember(unified) { mutableStateOf(unified?.login) }
         var signingIn by remember { mutableStateOf<Consent?>(null) }
+        var autoLoginTried by remember(unified) { mutableStateOf(false) }
         var saving by remember { mutableStateOf(false) }
         var failure by remember { mutableStateOf("") }
         var retry by remember { mutableStateOf<SpiderActionRequest?>(null) }
+        var preferDirectReuse by remember { mutableStateOf(true) }
         val login = selected
+        fun closeAll() {
+            if (!saving) model.dismissUnifiedAuth()
+        }
         fun dismiss() {
             if (!saving) {
-                if (login != null) selected = null else model.managingSite = null
+                if (login != null && unified?.login == null) selected = null else closeAll()
             }
+        }
+        fun returnToOriginal(service: LoginSite? = login) {
+            if (saving) return
+            val fallback = unified?.onFallbackOriginal
+            if (service != null) accounts.setUseOriginalImpl(site.source,service,true)
+            model.dismissUnifiedAuth()
+            if (fallback != null) fallback()
+            else model.alert("已切换为使用原仓库实现，请重新触发站点操作")
         }
         fun applied(retryAllowed: Boolean) {
             failure = ""
+            val after = unified?.onAuthorized
+            if (retryAllowed && after != null) {
+                model.dismissUnifiedAuth()
+                after()
+                return
+            }
             selected = null
             retry = model.spiderAction?.takeIf { retryAllowed && it.site === site && it.onAuthorized != null }
         }
+        // When entering for a specific service and the app is not signed in yet,
+        // automatically open the app's unified login page.
+        LaunchedEffect(login,autoLoginTried) {
+            if (login != null && !autoLoginTried && signingIn == null && accounts.label(login).isEmpty()) {
+                autoLoginTried = true
+                signingIn = synchronized(model.store) {
+                    Consent(model.store.loginRevision(login),model.store.siteAccountRevision.value,"")
+                }
+            }
+        }
         val signIn = signingIn
         if (login != null && signIn != null) {
-            // Remove the consent form while logging in. On return, capture a
-            // fresh owner and revision; never carry selected components over.
-            HostLogin(model,site,jar,login,signIn,{ signingIn = null }) {
+            HostLogin(
+                model = model,
+                site = site,
+                jar = jar.orEmpty(),
+                login = login,
+                snapshot = signIn,
+                fallbackLabel = "返回原仓库实现",
+                onFallback = { returnToOriginal(login) },
+                close = {
+                    signingIn = null
+                    if (unified?.login != null && accounts.label(login).isEmpty()) closeAll()
+                }
+            ) {
                 signingIn = null
                 retry = null
-                val active = accounts.status(site,login)
+                val active = accounts.repoStatus(site.source,repoSites,login)
                 if (active in setOf(SiteAccess.LINKED,SiteAccess.SHARED)) {
                     applied(true)
-                    model.alert("本机已登录，已保留原有授权")
-                } else model.alert("本机已登录。请核对本站授权方式")
+                    model.alert("本机已登录，已保留当前仓库授权")
+                } else model.alert("本机已登录，请确认授权复用给当前仓库")
             }
-        } else Form(if (login == null) "本站账号" else login.label,::dismiss) {
-            Text(site.name.take(80),style=typography.titleMedium)
+        } else Form(if (login == null) "应用统一授权" else "${login.label} · 统一授权",::dismiss) {
+            Text("仓库：${repoName.take(64)}",style=typography.titleMedium)
+            Text("仓库级复用 · 当前仓库共 ${repoSites.size} 个兼容站点（非单站点）",
+                style=typography.bodySmall,color=palette.onSurfaceVariant)
+            if (unified?.reason?.isNotBlank() == true) {
+                Text(unified.reason,style=typography.bodySmall,color=palette.primary)
+            }
             if (login == null) {
                 val blocked = retry
                 if (blocked != null && model.spiderAction === blocked)
                     Action("重试原线路",Icons.Outlined.PlayCircle,primary=true,modifier=Modifier.fillMaxWidth()) {
-                        if (model.spiderAction === blocked && model.catalog.siteGrant(site) == jar) {
-                            model.managingSite = null
+                        if (model.spiderAction === blocked) {
+                            model.dismissUnifiedAuth()
                             model.dismissSpiderAction()
                             blocked.onAuthorized?.invoke()
                         }
                     }
-                val filesFirst = remember(site,jar,version) { model.catalog.hostFilesFirst(site) }
-                Toggle("优先使用本站的播放方案",
-                    if (!filesFirst) "先让本站处理网盘分享和磁力地址，沿用本站设置的线路、下载和代理。"
-                    else "应用优先打开可识别的磁力地址和支持的公开分享。已关联账号的线路仍按授权处理。", !filesFirst) {
-                    if (!model.catalog.hostFilesFirst(site,jar,!it)) model.alert("站点或授权已变化，请重新打开本站账号")
+                if (jar != null) {
+                    val filesFirst = remember(site,jar,version) { model.catalog.hostFilesFirst(site) }
+                    Toggle("优先使用本站的播放方案",
+                        if (!filesFirst) "先让站点处理网盘分享和磁力地址，沿用站点设置的线路、下载和代理。"
+                        else "应用优先打开可识别的磁力地址和支持的公开分享。已授权仓库的账号仍按规则复用。", !filesFirst) {
+                        if (!model.catalog.hostFilesFirst(site,jar,!it)) model.alert("站点或授权已变化，请重新打开统一授权")
+                    }
                 }
-                Text("请选择服务。授权只对已选站点的当前组件和账号生效。新站点、其他账号和更新后的组件都要另行确认。",style=typography.bodyMedium)
+                Text("选择网盘或 B 站服务：已登录账号可直接授权复用给整个当前仓库；未登录将自动弹出应用统一登录页。",style=typography.bodyMedium)
                 Panel {
                     LoginSite.entries.filter { !site.script || SiteAccounts.canDelegateScript(site,it) }.forEach { service ->
-                        val state = accounts.status(site,service)
-                        val label = when (state) {
-                            SiteAccess.NATIVE -> if (accounts.label(service).isEmpty()) "本机未登录 · 使用站点原有登录"
-                                else "本机已登录 · 本站尚未关联"
-                            SiteAccess.RECEIVE -> "等待站点登录"
-                            SiteAccess.LINKED -> "宿主代查 · " + accounts.label(service).take(32)
-                            SiteAccess.SHARED -> "组件已授权复用 · " + accounts.label(service).take(32)
-                            SiteAccess.DETACHED -> "已断开本站"
-                            SiteAccess.CHANGED -> "账号或组件已变化 · 请重新确认"
+                        val state = accounts.repoStatus(site.source,repoSites,service)
+                        val signed = accounts.label(service)
+                        val original = accounts.isUsingOriginalImpl(site.source,service)
+                        val label = when {
+                            original -> "当前使用原仓库实现 · 点此切换统一授权"
+                            state == SiteAccess.SHARED -> "当前仓库已授权复用 · " + signed.take(32)
+                            state == SiteAccess.LINKED -> "当前仓库已开通代查 · " + signed.take(32)
+                            state == SiteAccess.DETACHED -> "已撤销当前仓库授权"
+                            state == SiteAccess.CHANGED -> "账号或仓库已变化 · 请重新确认"
+                            signed.isEmpty() -> "应用未登录 · 点此打开统一登录页"
+                            else -> "应用已登录（${signed.take(24)}）· 可复用给当前仓库"
                         }
                         Entry(service.label,label,if (service == LoginSite.BILI) Icons.Outlined.SmartDisplay else Icons.Outlined.Cloud) {
                             selected = service
+                            autoLoginTried = false
                             failure = ""
                         }
                     }
                 }
-                Text(if (site.script) "脚本可申请官方只读代查，无法取得本机凭据。站点自有的设置和扫码仍可使用。"
-                    else "站点自有的设置和扫码仍可使用。组件已获授权表示允许取用凭据，登录状态和播放结果请到原站核对。",style=typography.bodySmall)
+                if (unified?.onFallbackOriginal != null) {
+                    Action("返回原仓库实现",Icons.Outlined.SettingsBackupRestore,modifier=Modifier.fillMaxWidth()) {
+                        returnToOriginal(null)
+                    }
+                }
             } else {
-                val snapshot = remember(login) { synchronized(model.store) {
+                val snapshot = remember(login,version) { synchronized(model.store) {
                     Consent(model.store.loginRevision(login),model.store.siteAccountRevision.value,accounts.label(login))
                 } }
                 val owner = snapshot.owner
-                val state = accounts.status(site,login)
+                val state = accounts.repoStatus(site.source,repoSites,login)
                 val receive = owner.isEmpty()
                 val revision by model.store.siteAccountRevision.collectAsState()
+                val scope = rememberCoroutineScope()
                 if (!saving && snapshot.access != revision) {
                     Text("账号或授权已变化，请返回重新核对。",color=palette.error)
                 } else {
-                    fun applyAccess(next: SiteAccess) {
-                        if (!saving) try {
-                            synchronized(model.store) {
-                                if (model.catalog.siteGrant(site) != jar || snapshot.access != model.store.siteAccountRevision.value)
-                                    throw UserProblem("组件已变化")
-                                accounts.configure(site,login,next,snapshot.login,jar)
+                    if (!receive) {
+                        Text("应用已登录账号 · ${owner.take(48)}",style=typography.titleSmall,color=palette.primary)
+                        Text("授权后，当前仓库「${repoName.take(40)}」内全部 ${repoSites.size} 个兼容站点将统一复用该${login.label}账号，无需逐站扫码登录。",
+                            style=typography.bodyMedium)
+                        if (!site.script && login != LoginSite.ALI) {
+                            Toggle("向仓库组件直接复用凭据（推荐）",
+                                if (preferDirectReuse) "向当前仓库内已启用兼容组件提供${login.label}凭据，网盘/B站全站可直接播放与搜索。"
+                                else "仅由流光宿主代查官方接口，不向第三方组件提供原始 Cookie。",
+                                preferDirectReuse) { preferDirectReuse = it }
+                        } else if (login == LoginSite.ALI) {
+                            Text("阿里云盘将向当前仓库兼容组件提供访问令牌，续期令牌保留在应用内。",style=typography.bodySmall)
+                        }
+                        Action("授权并复用给当前仓库（${repoSites.size} 个站点）",
+                            Icons.Outlined.VerifiedUser,primary=true,enabled=!saving,modifier=Modifier.fillMaxWidth()) {
+                            if (saving) return@Action
+                            saving = true
+                            failure = ""
+                            scope.launch {
+                                try {
+                                    val targetRepo = repo ?: Repository(site.source,repoName,org.json.JSONObject(),repoSites,emptyList())
+                                    withContext(Dispatchers.IO) {
+                                        model.catalog.grantRepositoryAccount(targetRepo,login,
+                                            shared = !site.script && (preferDirectReuse || login == LoginSite.ALI),
+                                            expected = snapshot.login,expectedAccess = snapshot.access)
+                                    }
+                                    model.store.flush(SiteAccounts.KEY)
+                                    model.alert("已将${login.label}账号授权复用给当前仓库")
+                                    applied(true)
+                                } catch (e: CancellationException) { throw e }
+                                catch (e: UserProblem) { failure = e.forUser() }
+                                catch (_: Exception) { failure = "授权失败，请检查账号状态后重试" }
+                                finally { saving = false }
                             }
-                            model.catalog.accountChanged(login)
-                            applied(next == SiteAccess.LINKED)
-                        } catch (_: Exception) { failure = "账号或站点已变化，请返回重试" }
+                        }
+                    } else {
+                        Text("应用内尚未登录${login.label}。点击下方按钮将打开应用统一登录页，登录完成后即可复用给当前仓库。",style=typography.bodyMedium)
                     }
-                    if (!receive) Text("本机账号 · ${owner.take(48)}")
-                    Text(if (receive) "可先登录流光影院，再单独选择本站权限。"
-                        else "重新登录会更新本机账号。同一账号保留已有授权，换账号后请重新核对。",style=typography.bodySmall)
-                    Action(if (receive) "使用内置${login.label}登录" else "重新登录${login.label}",
+                    Action(if (receive) "打开应用统一登录页（${login.label}）" else "切换或重新登录${login.label}",
                         if (login == LoginSite.BILI) Icons.Outlined.SmartDisplay else Icons.Outlined.Cloud,
                         primary=receive,enabled=!saving,modifier=Modifier.fillMaxWidth()) {
-                        if (!saving && snapshot.access == model.store.siteAccountRevision.value && model.catalog.siteGrant(site) == jar) {
+                        if (!saving) {
                             failure = ""
                             signingIn = snapshot
                         }
                     }
-                    if (site.script) {
-                        if (receive) Text("登录后可为本站开通只读代查。脚本不能提交或保存本机账号。")
-                        else ScriptConsent(model,site,jar,login,snapshot,state,
-                            done = { applied(true) },failed = { failure = it })
-                    } else if (login == LoginSite.ALI) {
-                        Text(if (receive) "登录后，可向选定组件授权访问令牌。"
-                            else "只向支持访问令牌的组件提供当前访问令牌。续期令牌留在本机，要求独立扫码或续期令牌的组件仍需使用原站授权。")
-                    } else {
-                        Text(if (receive) "本机尚未登录。允许后，兼容站点可提交登录结果。你确认并通过官方校验后才保存。"
-                            else if (login == LoginSite.BILI) "代查可返回登录、会员信息、你发起的公开搜索结果和当前分集播放信息。仅在 B 站官方接口复用本机验证，组件拿不到登录 Cookie、收藏夹或历史。"
-                            else "代查仅向兼容组件提供登录、会员信息和当前分集的播放结果。组件拿不到本机 Cookie，也不能通过代查删除或转存文件。",style=typography.bodyMedium)
-                        val expandSearch = state == SiteAccess.LINKED && login == LoginSite.BILI && !accounts.allowsPublicSearch(site)
-                        if (expandSearch || state != SiteAccess.LINKED && state != SiteAccess.RECEIVE)
-                            Action(if (receive) "允许提交登录" else if (expandSearch) "允许代查本站的公开搜索"
-                                else if (state == SiteAccess.SHARED) "本站改为仅代查" else "同意代查",
-                                Icons.Outlined.VerifiedUser,primary=true,modifier=Modifier.fillMaxWidth()) {
-                                applyAccess(if (receive) SiteAccess.RECEIVE else SiteAccess.LINKED)
-                            }
+                    Action("返回原仓库实现",Icons.Outlined.SettingsBackupRestore,enabled=!saving,modifier=Modifier.fillMaxWidth()) {
+                        returnToOriginal(login)
                     }
-                    if (!receive && SiteAccounts.canShare(site)) {
-                        key(login,generation) {
-                            ComponentConsent(model,site,jar,login,snapshot,saving,{ saving = it },
-                                done = { applied(true) },failed = { failure = it })
-                        }
-                    }
-                    if (state != SiteAccess.DETACHED && (!site.script || state != SiteAccess.NATIVE))
-                        Action("仅断开本站",Icons.Outlined.LinkOff,modifier=Modifier.fillMaxWidth()) { applyAccess(SiteAccess.DETACHED) }
-                    val batch = accounts.batchSize(site,login)
-                    if (batch > 1) {
+                    if (!receive && state in setOf(SiteAccess.LINKED,SiteAccess.SHARED)) {
                         var disconnect by remember(login) { mutableStateOf(false) }
-                        TextButton({ disconnect = true },enabled=!saving) { Text("撤销本批授权（$batch 个站点）") }
-                        if (disconnect) Confirm("撤销本批授权？","同时断开这次授权的 $batch 个站点，保留本机账号和网盘数据。已被组件保存的副本无法收回。","撤销",{ disconnect = false }) {
+                        TextButton({ disconnect = true },Modifier.focusRing(controlRadius),enabled=!saving) {
+                            Text("撤销当前仓库的${login.label}授权")
+                        }
+                        if (disconnect) Confirm("撤销当前仓库授权？",
+                            "停止向「${repoName.take(40)}」继续提供${login.label}账号复用，保留应用内登录和网盘数据。","撤销",{ disconnect = false }) {
+                            disconnect = false
                             try {
-                                accounts.detachBatch(site,login,snapshot.access)
-                                model.catalog.accountChanged(login)
+                                val targetRepo = repo ?: Repository(site.source,repoName,org.json.JSONObject(),repoSites,emptyList())
+                                model.catalog.detachRepositoryAccount(targetRepo,login,snapshot.access)
+                                model.alert("已撤销当前仓库授权")
                                 applied(false)
                             } catch (_: Exception) { failure = "授权已变化，请返回重试" }
-                            disconnect = false
                         }
                     }
-                    if (state != SiteAccess.NATIVE)
-                        TextButton({ applyAccess(SiteAccess.NATIVE) }) { Text("恢复默认处理") }
                 }
                 if (failure.isNotEmpty()) Text(failure,color=palette.error)
-                TextButton(::dismiss) { Text("返回账号列表") }
+                if (unified?.login == null) TextButton(::dismiss,Modifier.focusRing(controlRadius)) { Text("返回服务列表") }
             }
         }
     }
 }
 
 private class Consent(val login: Long, val access: Long, val owner: String)
-private class ApprovedComponent(val name: String, val selection: SiteAccounts.Selection)
-
-@Composable private fun ScriptConsent(model: CinemaModel, site: Site, jar: String, login: LoginSite,
-                                       snapshot: Consent, state: SiteAccess, done: () -> Unit, failed: (String) -> Unit) {
-    val accounts = model.catalog.siteAccounts
-    val bili = login == LoginSite.BILI
-    val searchAllowed = bili && accounts.allowsPublicSearch(site)
-    val playbackAllowed = bili && accounts.biliConsent(site) != null
-    var search by remember(snapshot) { mutableStateOf(searchAllowed) }
-    var playback by remember(snapshot) { mutableStateOf(playbackAllowed) }
-    var confirm by remember(snapshot) { mutableStateOf(false) }
-    val kind = site.scriptSource?.typeName.orEmpty()
-    Text("$kind · SHA-256 ${jar.take(12)}…",style=typography.bodySmall)
-    Text("允许本站脚本查询是否已登录。流光影院只向对应官方接口查询，不提供账号凭据、身份资料、会员等级、私人文件、收藏或历史。")
-    if (bili) {
-        Toggle("允许代查本站的公开搜索","仅限你主动提交的关键词和当前页，公开搜索结果会返回本站脚本。",search) { search = it }
-        Toggle("允许用本机账号播放 B 站官方视频","仅当你选择官方视频时由流光影院播放。关闭时使用游客权限。",playback) { playback = it }
-    }
-    if (state != SiteAccess.LINKED || search != searchAllowed || playback != playbackAllowed)
-        Action(if (state == SiteAccess.LINKED) "更新代查权限" else "同意仅为本站代查",
-            Icons.Outlined.VerifiedUser,primary=true,modifier=Modifier.fillMaxWidth()) { confirm = true }
-    if (confirm) {
-        val scopes = buildList {
-            add("登录状态")
-            if (search) add("主动公开搜索")
-            if (playback) add("应用内官方视频播放")
-        }.joinToString("、")
-        Confirm("确认本站权限？","仅为「${site.name.take(48)}」使用「${snapshot.owner.take(32)}」的${login.label}账号。允许$scopes" +
-            "。脚本无法取得登录凭据，其他站点需另行确认。","确认",{ confirm = false }) {
-            confirm = false
-            try {
-                synchronized(model.store) {
-                    if (model.catalog.siteGrant(site) != jar) throw UserProblem("脚本已变化")
-                    accounts.configureScript(site,login,snapshot.login,snapshot.access,jar,search,playback)
-                }
-                model.catalog.accountChanged(login)
-                done()
-            } catch (_: Exception) { failed("账号或脚本已变化，请返回重试") }
-        }
-    }
-}
 
 /** Only first-party login surfaces can update the host account here. Neither
  * the component nor the repository supplies a URL, provider or callback. */
 @Composable private fun HostLogin(model: CinemaModel, site: Site, jar: String, login: LoginSite,
-                                  snapshot: Consent, close: () -> Unit, done: () -> Unit) {
+                                  snapshot: Consent, fallbackLabel: String = "", onFallback: (() -> Unit)? = null,
+                                  close: () -> Unit, done: () -> Unit) {
     val scope = rememberCoroutineScope()
     var website by remember { mutableStateOf<Account?>(null) }
     var checking by remember { mutableStateOf<Job?>(null) }
     var error by remember { mutableStateOf("") }
-    fun current() = model.managingSite === site && model.catalog.siteGrant(site) == jar && !model.store.flag("private")
+    fun current() = (model.managingSite === site || model.unifiedAuth?.site === site) &&
+        (jar.isEmpty() || model.catalog.siteGrant(site) == jar) && !model.store.flag("private")
     fun cancel() {
         checking?.cancel()
         checking = null
@@ -247,7 +269,7 @@ private class ApprovedComponent(val name: String, val selection: SiteAccounts.Se
             if (page == null) {
                 AuthorizationPage(model,login,::cancel,{ account ->
                     if (current() && account.type == login.provider && account.type.browser) website = account
-                }) { result ->
+                },fallbackLabel=fallbackLabel,onFallback=onFallback) { result ->
                     if (current() && (result is LoginStep.Drive || result is LoginStep.Bili)) done()
                     else close()
                 }
@@ -270,72 +292,6 @@ private class ApprovedComponent(val name: String, val selection: SiteAccounts.Se
                     }
                 }
             }
-        }
-    }
-}
-
-/** Expanding the scope never selects another repository by default. Show a
- * source and binary digest even when two repositories use the same name. */
-@Composable private fun ComponentConsent(model: CinemaModel, site: Site, jar: String, login: LoginSite,
-                                         snapshot: Consent, saving: Boolean, setSaving: (Boolean) -> Unit,
-                                         done: () -> Unit, failed: (String) -> Unit) {
-    val scope = rememberCoroutineScope()
-    var all by remember { mutableStateOf(false) }
-    var expanded by remember { mutableStateOf(false) }
-    var others by remember { mutableStateOf(setOf<ApprovedComponent>()) }
-    var confirm by remember { mutableStateOf(false) }
-    val groups by produceState<List<ApprovedComponent>?>(null) {
-        value = withContext(Dispatchers.IO) {
-            model.catalog.entries.value.flatMap { repository ->
-                val host = runCatching { URI(repository.origin).host }.getOrNull().orEmpty()
-                val label = listOf(repository.name.take(40),host.take(64)).filter(String::isNotBlank).joinToString(" · ")
-                repository.sites.mapNotNull { candidate ->
-                    if (SiteAccounts.canShare(candidate)) model.catalog.siteGrant(candidate)?.let { it to candidate } else null
-                }.groupBy({ it.first },{ it.second }).map { (digest,sites) ->
-                    ApprovedComponent(label.ifBlank { sites.first().name.take(40) },SiteAccounts.Selection(sites,digest))
-                }
-            }
-        }
-    }
-    val available = groups.orEmpty()
-    val own = available.firstOrNull { group -> group.selection.sites.any { it === site } }
-    val credential = if (login == LoginSite.ALI) "访问令牌" else "Cookie"
-    Text("组件直接复用",style=typography.titleMedium)
-    Text("第三方组件会拿到真实$credential，可能读取、修改或转存账号内的数据。请只选可信来源。撤销会停止继续提供凭据，无法收回已交给组件的副本。",color=palette.error,style=typography.bodySmall)
-    if (groups == null) { LinearProgressIndicator(Modifier.fillMaxWidth()); return }
-    if (own == null) { Text("组件已变化，请重新打开本站。"); return }
-    Text("${own.name} · SHA-256 ${jar.take(12)}…",style=typography.bodySmall)
-    if (own.selection.sites.size > 1) Toggle("同仓共用组件的所有站点",
-        "共 ${own.selection.sites.size} 个已启用站点，关闭时仅授权本站",all) { all = it }
-    if (available.size > 1) {
-        TextButton({ expanded = !expanded }) { Text(if (expanded) "收起其他组件" else "另选仓库或组件（已选 ${others.size}）") }
-        if (expanded) {
-            available.filter { it !== own }.forEach { component ->
-                val selected = component.selection
-                Toggle(component.name,"${selected.sites.size} 个站点 · SHA-256 ${selected.jar.take(12)}…",
-                    component in others) { others = if (it) others + component else others - component }
-            }
-        }
-    }
-    val targets = listOf(if (all) own.selection else SiteAccounts.Selection(listOf(site),jar)) + others.map { it.selection }
-    val count = targets.sumOf { it.sites.size }
-    val repositories = targets.map { it.sites.first().source }.distinct().size
-    Action("授权复用 · $repositories 个仓库，$count 个站点",Icons.Outlined.VerifiedUser,
-        enabled=!saving,modifier=Modifier.fillMaxWidth()) { confirm = true }
-    if (confirm) Confirm("授权第三方组件？",
-        "将「${snapshot.owner.take(32)}」的${login.label}$credential 提供给 $repositories 个仓库中的 ${targets.size} 个组件、$count 个站点。已交出的凭据可能被保存或转发。",
-        "授权",{ confirm = false }) {
-        confirm = false
-        setSaving(true)
-        scope.launch(start=CoroutineStart.UNDISPATCHED) {
-            try {
-                withContext(Dispatchers.IO) { model.catalog.grantSelectedAccounts(targets,login,snapshot.login,snapshot.access) }
-                model.store.flush(SiteAccounts.KEY)
-                done()
-            } catch (e: CancellationException) { throw e }
-            catch (e: UserProblem) { failed(e.forUser()) }
-            catch (_: Exception) { failed("无法完成授权，请检查本机账号和存储状态") }
-            finally { setSaving(false) }
         }
     }
 }
@@ -394,8 +350,8 @@ private class ApprovedComponent(val name: String, val selection: SiteAccounts.Se
         else {
             Action(if (change.clear) "仅断开本站" else "验证并保存",Icons.Outlined.VerifiedUser,primary=true,
                 modifier=Modifier.fillMaxWidth()) { accept(false) }
-            if (change.clear) TextButton({ all = true }) { Text("从本机退出当前账号") }
+            if (change.clear) TextButton({ all = true },Modifier.focusRing(controlRadius)) { Text("从本机退出当前账号") }
         }
-        TextButton(::decline) { Text("取消") }
+        TextButton(::decline,Modifier.focusRing(controlRadius)) { Text("取消") }
     }
 }

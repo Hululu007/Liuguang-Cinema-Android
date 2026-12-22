@@ -61,7 +61,8 @@ import cn.liuguang.cinema.data.*
     val many = group.choices.size>1
     val site = model.catalog.find(film.site)
     val target = film.target(site)
-    val origin = site?.name.orEmpty()
+    val inCurrentRepo = site != null && model.selected?.source?.isNotBlank() == true && site.source == model.selected?.source
+    val origin = site?.name.orEmpty().let { if (inCurrentRepo && it.isNotBlank()) "$it · 当前仓库" else it }
     var sources by remember(film.identity) { mutableStateOf(false) }
     val card = modifier.testTag("tv-search-result")
         .tvRelease(film.identity,enabled=!sources,accepts={

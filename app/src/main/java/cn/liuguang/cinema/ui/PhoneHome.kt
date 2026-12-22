@@ -71,7 +71,7 @@ import kotlinx.coroutines.*
             if (layout.width < 365.dp || LocalDensity.current.fontScale > 1.3f)
                 LensButton(Icons.Outlined.Search,"搜索",onCanvas=onCanvas) { model.go(Screen.Search) }
             else Box(Modifier.height(48.dp).focusRing(glassPill,optic).clip(glassPill)
-                .clickable(role = Role.Button) { model.go(Screen.Search) },contentAlignment = Alignment.Center) {
+                .menuAction(TransitionStyle.Pill, 24f) { model.go(Screen.Search) },contentAlignment = Alignment.Center) {
                 Row(Modifier.height(40.dp).glass(glassPill,optic,button).padding(horizontal = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     Icon(Icons.Outlined.Search,null,Modifier.size(20.dp),tint = content)
@@ -136,7 +136,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
 }
 
 @Composable internal fun QuickTool(modifier: Modifier,label: String,icon: ImageVector,tint: Color,action: () -> Unit) {
-    Column(modifier.focusRing().clip(radius).clickable(role = Role.Button,onClick = action)
+    Column(modifier.focusRing().clip(radius).menuAction(action)
         .padding(vertical = 7.dp),horizontalAlignment = Alignment.CenterHorizontally,verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Box(Modifier.size(45.dp).clip(RoundedCornerShape(16.dp)).glass(RoundedCornerShape(16.dp),Optic.Control,tint.copy(.12f)),
             contentAlignment = Alignment.Center) {
@@ -165,7 +165,7 @@ internal fun List<Repository>.onlyLive(): Boolean = any { it.lives.isNotEmpty() 
     val connected = status.startsWith("已连接")
     Column(Modifier.fillMaxWidth().padding(horizontal = 16.dp)) {
         Box(Modifier.fillMaxWidth().heightIn(min = if (LocalLayout.current.height < 805.dp) 130.dp else 164.dp).focusRing(largeRadius,Optic.Card).clip(largeRadius)
-            .background(ink).clickable(role = Role.Button,onClickLabel = "站点解析深度联动") { model.go(Screen.Link) }) {
+            .background(ink).menuAction(TransitionStyle.Card, 22f) { model.go(Screen.Link) }) {
             Backdrop("projector",Modifier.matchParentSize(),Alignment.CenterEnd)
             Box(Modifier.matchParentSize().background(Brush.horizontalGradient(0f to ink.copy(.89f),.46f to ink.copy(.68f),.8f to Color.Transparent)))
             Column(Modifier.align(Alignment.CenterStart).padding(18.dp).fillMaxWidth(.65f),verticalArrangement = Arrangement.spacedBy(7.dp)) {

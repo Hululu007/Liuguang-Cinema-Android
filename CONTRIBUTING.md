@@ -33,7 +33,7 @@
 
 ### 七仓抽测范围
 
-以下两组均为旧版抽测，不能用作 3.2.0 的通过数。复验时按当轮清单逐仓、逐站记录尝试数和成功数，清单变化、复测与仓外样本单列。按[目录兼容验证](qa/目录兼容验证.md)区分组件加载、首页、分类、筛选、搜索、详情、分集和设置交互。按[媒体响应分流验证](qa/媒体响应分流验证.md)区分原站返回地址、实际媒体响应和解码。视频需要同时观察出帧、音频输出与进度推进，纯音频另记。
+以下两组均为旧版抽测，不能用作 3.2.1 的通过数。复验时按当轮清单逐仓、逐站记录尝试数和成功数，清单变化、复测与仓外样本单列。按[目录兼容验证](qa/目录兼容验证.md)区分组件加载、首页、分类、筛选、搜索、详情、分集和设置交互。按[媒体响应分流验证](qa/媒体响应分流验证.md)区分原站返回地址、实际媒体响应和解码。视频需要同时观察出帧、音频输出与进度推进，纯音频另记。
 
 七仓历史索引包含 636 个入口，按站名和用途筛出 165 个主站候选。跨轮次曾取得播放地址的有 121 个，实际渲染视频帧并输出音频缓冲的有 113 个。同一轮有推荐、刷新、分类、搜索、详情、选集、地址和音画，且进度推进至少一秒、未记到解码失败的有 64 个。
 
@@ -210,7 +210,7 @@ adb -s $serial shell am instrument -w -r -e picture 1 -e decoder hardware -e req
 
 ## 覆盖升级与检查更新
 
-- 公开前用 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom` 核对[包名、签名与版本](https://developer.android.com/google/play/app-updates)。3.2.0 的基线是上个正式版 3.0.6，版本码应从 `30006` 升到 `30200`。不能用调试包验证升级。
+- 公开前用 `Test-ReleaseApk.ps1 -Signed -UpgradeFrom` 核对[包名、签名与版本](https://developer.android.com/google/play/app-updates)。3.2.1 的基线是上个正式版 3.2.0，版本码应从 `30200` 升到 `30201`。不能用调试包验证升级。
 - 在固定的手机、电视只读测试实例中，安装上个正式版并记录 UID、首次安装时间。导入测试仓，收藏一部影片，播放非首集，暂停后记下线路、集号和进度。另测一项非默认设置。联动复验使用独立电脑配置，配对后先停止同步，避免重建数据。
 - 用 `adb -s $serial install -r $apk` 在同一 Android 用户下覆盖安装已校验的草稿 APK。不要卸载、清数据、恢复备份或重新导入。核对 UID、首次安装时间、版本码和本地数据，恢复网络后检查目录、续播和自动重连。仅保留脱敏结果。
 - 公开后从保留旧版的独立实例打开「我的 → 关于流光影院 → 检查更新」，核对目标版本、发布页、下载与系统安装器。新版再次检查不应提示升级。域名解析受限时核对备用 DNS。另用 `ExternalMediaDeviceTest` 检查文件名、超时、删除与取消后的旧结果。
@@ -228,9 +228,9 @@ Linux 构建复用 Gradle 依赖缓存。CI 限制为两个工作线程，Gradle
 5. 上传经过签名验证的 APK、原生组件源码包及每个文件的 SHA-256。重新下载草稿附件，确认文件大小和摘要。核对签名证书，在手机与电视测试启动和媒体播放。验证完成后才能公开，复查标签、下载链接和应用内更新检查。失败时保留草稿与日志，不覆盖已推送的标签。
 
 ```powershell
-./scripts/Sign-ReleaseApk.ps1 -Tag v3.2.0 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.2.0.apk
-./scripts/Test-ReleaseApk.ps1 -Tag v3.2.0 -Signed -Apk ./build/Liuguang-Cinema-Android-3.2.0.apk `
-    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.0.6.apk `
+./scripts/Sign-ReleaseApk.ps1 -Tag v3.2.1 -Apk ./build/verified/app-release-unsigned.apk -Output ./build/Liuguang-Cinema-Android-3.2.1.apk
+./scripts/Test-ReleaseApk.ps1 -Tag v3.2.1 -Signed -Apk ./build/Liuguang-Cinema-Android-3.2.1.apk `
+    -UpgradeFrom ./build/Liuguang-Cinema-Android-3.2.0.apk `
     -ExpectedCertificate ec4cfb37ef3e86e0470b4790c6e044832dd37929c41bf2c9a5d625aa7695e429
-./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.2.0-native-sources.zip
+./scripts/New-NativeSourceArchive.ps1 -Destination ./build/Liuguang-Cinema-Android-3.2.1-native-sources.zip
 ```

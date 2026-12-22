@@ -84,6 +84,8 @@ internal object CredentialsInput {
     exit: () -> Unit,
     website: (Account) -> Unit = {},
     active: Boolean = true,
+    fallbackLabel: String = "",
+    onFallback: (() -> Unit)? = null,
     complete: (LoginStep) -> Unit
 ) = key(site,active) {
     val context = LocalContext.current
@@ -612,6 +614,13 @@ internal object CredentialsInput {
                 enabled=!verifying,modifier=Modifier.fillMaxWidth()) { clear(); manual = !manual }
             if (site.provider != null) {
                 Field("显示名称（选填）",label,limit=80) { label=it }
+            }
+            if (onFallback != null) {
+                Action(fallbackLabel.ifBlank { "返回原仓库实现" },Icons.Outlined.SettingsBackupRestore,
+                    enabled=!verifying,modifier=Modifier.fillMaxWidth()) {
+                    leave()
+                    onFallback()
+                }
             }
             Row(horizontalArrangement=Arrangement.spacedBy(7.dp)) {
                 Icon(Icons.Outlined.Lock,null,Modifier.size(16.dp),tint=palette.onSurfaceVariant)

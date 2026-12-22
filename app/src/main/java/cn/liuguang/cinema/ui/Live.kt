@@ -180,8 +180,10 @@ import androidx.compose.ui.platform.testTag
     fun openFile() {
         runCatching { selectFile.launch(arrayOf("*/*")) }.onFailure { model.alert("系统没有文件选择器，可订阅直播链接或从仓库读取") }
     }
-    BackHandler(activePage && (selected != null && !dual || search)) {
-        if (!dual && selected != null) pick = "" else { search = false; query = ""; pick = ""; jump = null }
+    BackHandler(activePage && (pick.isNotEmpty() || selected != null && !dual || search)) {
+        if (pick.isNotEmpty()) pick = ""
+        else if (!dual && selected != null) pick = ""
+        else { search = false; query = ""; pick = ""; jump = null }
     }
     if (!layout.rail && source == null) {
         val state = rememberLazyListState()

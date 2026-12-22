@@ -190,14 +190,22 @@ import android.view.KeyEvent as NativeKey
     if (filter) FilterPanel(model,page.home.filtersFor(page.category)) { filter=false }
     if (menu) CinemaSheet("浏览片架",{ menu=false }) {
         val selected = remember { FocusRequester() }
-        val scroll = rememberLazyListState((current+1).coerceAtLeast(0))
-        LaunchedEffect(Unit) { withFrameNanos {}; runCatching { selected.requestFocus() } }
+        val initialIndex = (if (recent.isNotEmpty()) current + 1 else current).coerceAtLeast(0)
+        val scroll = rememberLazyListState(initialIndex)
+        LaunchedEffect(Unit) {
+            scroll.scrollToItem(initialIndex)
+            withFrameNanos {}
+            runCatching { selected.requestFocus() }
+        }
         LazyColumn(Modifier.weight(1f,false),state=scroll,verticalArrangement=Arrangement.spacedBy(4.dp)) {
             if(recent.isNotEmpty()) item { ShelfOption("继续观看",resume,selected) { menu=false; choose(-1) } }
             itemsIndexed(groups) { i,category ->
                 ShelfOption(category.name,current==i,selected) { menu=false; choose(i) }
             }
             if (canFilter) item { Entry("筛选","选择本分类的条件",Icons.Outlined.FilterList) { menu=false; filter=true } }
+            if (site != null && SiteAccounts.eligible(site) && !model.store.flag("private")) {
+                item { Entry("仓库账号授权","统一管理当前仓库的网盘与 B 站复用",Icons.Outlined.VerifiedUser) { menu=false; model.openUnifiedAuth(site) } }
+            }
             item { Entry("刷新片单","重新加载当前分类",Icons.Outlined.Refresh) { menu=false; history=false; model.load() } }
         }
     }

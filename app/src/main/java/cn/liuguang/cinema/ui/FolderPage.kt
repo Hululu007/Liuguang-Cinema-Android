@@ -77,14 +77,14 @@ import kotlinx.coroutines.ensureActive
         failedPage = number
         error = ""
         try {
-            if (model.catalog.find(site.hash) !== site) throw UserProblem("片源已变化，请返回重新选择")
+            if (model.catalog.find(site.hash)?.hash != site.hash) throw UserProblem("片源已变化，请返回重新选择")
             val response = if (folder.returnDrive != null) {
-                if (model.driveSettings(folder.returnDrive) !== site) throw UserProblem("片源已变化，请返回重新选择")
+                if (model.driveSettings(folder.returnDrive)?.hash != site.hash) throw UserProblem("片源已变化，请返回重新选择")
                 folder.settingsRows(model.catalog.query(site,CatalogRequest("home"),reload = reload > 0))
             } else model.catalog.query(site,CatalogRequest("category",folder.id,number,folder.filters),reload = reload > 0 && number == 1)
             ensureActive()
             if (model.folder !== folder) return@LaunchedEffect
-            if (model.catalog.find(site.hash) !== site) throw UserProblem("片源已变化，请返回重新选择")
+            if (model.catalog.find(site.hash)?.hash != site.hash) throw UserProblem("片源已变化，请返回重新选择")
             val previous = if (number > 1) page?.films.orEmpty() else emptyList()
             val rows = (previous + response.films).distinctBy { it.identity }
             val updated = response.copy(films=rows,page=number,

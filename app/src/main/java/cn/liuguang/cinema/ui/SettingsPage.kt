@@ -200,25 +200,28 @@ import kotlinx.coroutines.launch
                                         .releaseFilterAfterIme(!layout.tv && visible && key==selected)
                                     // A single-line editor may consume Down at the end of a query.
                                     // On TV reveal the first cross-page hit before transferring focus.
-                                    val navigation = if (!relatedOnly) field else field.focusProperties {
-                                        down = firstHit
-                                    }.onPreviewKeyEvent { event ->
-                                        if (event.key != Key.DirectionDown || event.type != KeyEventType.KeyDown)
-                                            return@onPreviewKeyEvent false
-                                        keyboard?.hide()
-                                        if (list.layoutInfo.visibleItemsInfo.any { it.key == "related" }) {
-                                            firstHit.requestFocus()
-                                        } else {
-                                            scope.launch {
-                                                list.scrollToItem(1)
-                                                withFrameNanos { }
-                                                if (model.screen == page && selected == key && query.trim() == term &&
-                                                    list.layoutInfo.visibleItemsInfo.any { it.key == "related" })
+                                    val navigation = field.then(if (relatedOnly) Modifier.focusProperties { down = firstHit } else Modifier)
+                                        .onPreviewKeyEvent { event ->
+                                            if (!layout.tv || event.key != Key.DirectionDown || event.type != KeyEventType.KeyDown)
+                                                return@onPreviewKeyEvent false
+                                            keyboard?.hide()
+                                            if (relatedOnly) {
+                                                if (list.layoutInfo.visibleItemsInfo.any { it.key == "related" }) {
                                                     firstHit.requestFocus()
+                                                } else {
+                                                    scope.launch {
+                                                        list.scrollToItem(1)
+                                                        withFrameNanos { }
+                                                        if (model.screen == page && selected == key && query.trim() == term &&
+                                                            list.layoutInfo.visibleItemsInfo.any { it.key == "related" })
+                                                            firstHit.requestFocus()
+                                                    }
+                                                }
+                                            } else {
+                                                focus.moveFocus(androidx.compose.ui.focus.FocusDirection.Down)
                                             }
+                                            true
                                         }
-                                        true
-                                    }
                                     Field("搜索设置",query,navigation,limit=50) { query=it }
                                 }
                                 if (matches.isEmpty() && related.isEmpty()) item("empty") {

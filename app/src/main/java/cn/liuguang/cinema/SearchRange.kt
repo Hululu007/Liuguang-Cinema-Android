@@ -23,8 +23,13 @@ internal fun SearchState.plusSitePage(site:String, page:SearchState):SearchState
 /** Bili video and series use distinct queries. Collapse mirrors only within
  * the same query type, retaining the site chosen for an explicit scope. */
 internal fun searchOrder(candidates: List<Site>, selected: Site?, pinned: List<String>, next: Map<String,Int>,
-                         exclude: Site? = null): List<Site> {
+                         exclude: Site? = null): List<Site> =
+    searchOrder(candidates, selected, pinned, next, exclude, selected?.source.orEmpty())
+
+internal fun searchOrder(candidates: List<Site>, selected: Site?, pinned: List<String>, next: Map<String,Int>,
+                         exclude: Site?, currentRepo: String): List<Site> {
     val ranks = pinned.withIndex().associate { it.value to it.index }
+    val activeRepo = currentRepo.ifBlank { selected?.source.orEmpty() }
     fun lookup(site: Site) = when {
         site.bili -> if (BiliDirectory.searchesSeasons(site)) "bili-series" else "bili-video"
         site.curated -> "public-list"
@@ -34,14 +39,27 @@ internal fun searchOrder(candidates: List<Site>, selected: Site?, pinned: List<S
     val distinct = candidates.asSequence()
         .filter { it.offersSearch && (exclude == null || it.changeable && !it.curated) && lookup(it) != avoid }
         .filter { next.isEmpty() || it.hash in next }
-        .sortedBy { if (it === selected) -1 else ranks[it.hash] ?: Int.MAX_VALUE }
+        .sortedWith(compareBy<Site> { if (it === selected) -1 else 0 }
+            .thenBy { if (activeRepo.isNotEmpty() && it.source == activeRepo) 0 else 1 }
+            .thenBy { ranks[it.hash] ?: Int.MAX_VALUE })
         .distinctBy(::lookup).toList()
-    // Interleave large repositories. Unvisited first pages precede pagination.
+    // Prioritize current repository sites first (interleaving duplicate spider APIs so
+    // parallel search lanes never stall on a single per-API mutex), then interleave
+    // remaining repositories. Unvisited first pages precede pagination.
     val positions = mutableMapOf<String,Int>()
-    return distinct.map { site -> site to (positions[site.source] ?: 0).also { positions[site.source] = it+1 } }
-        .sortedWith(compareBy<Pair<Site,Int>> { next[it.first.hash] ?: 1 }
-            .thenBy { if (it.first === selected) -1 else ranks[it.first.hash] ?: Int.MAX_VALUE }
-            .thenBy { !it.first.builtIn }.thenBy { it.second }).map { it.first }
+    val apiDepth = mutableMapOf<String,Int>()
+    return distinct.map { site ->
+        val repoPos = (positions[site.source] ?: 0).also { positions[site.source] = it + 1 }
+        val apiKey = if (site.isSpider && !site.script && site.api.isNotBlank()) "${site.source}\u0000${site.api}" else ""
+        val sameApiRank = if (apiKey.isEmpty()) 0 else (apiDepth[apiKey] ?: 0).also { apiDepth[apiKey] = it + 1 }
+        Triple(site, repoPos, sameApiRank)
+    }.sortedWith(compareBy<Triple<Site,Int,Int>> { next[it.first.hash] ?: 1 }
+        .thenBy { if (it.first === selected) -1 else 0 }
+        .thenBy { if (activeRepo.isNotEmpty() && it.first.source == activeRepo) 0 else 1 }
+        .thenBy { ranks[it.first.hash] ?: Int.MAX_VALUE }
+        .thenBy { !it.first.builtIn }
+        .thenBy { it.third }
+        .thenBy { it.second }).map { it.first }
 }
 
 internal fun rankPredictions(query: String, history: List<String>, local: List<String>, remote: List<String>): List<String> {

@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import androidx.core.graphics.toColorInt
 import android.provider.Settings
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
@@ -24,6 +25,8 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -49,6 +52,7 @@ import cn.liuguang.cinema.*
 import cn.liuguang.cinema.R
 import cn.liuguang.cinema.data.*
 import coil3.compose.AsyncImage
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 
 data class Layout(val width: Dp, val height: Dp, val mode: LayoutMode, val reduce: Boolean, val size: String) {
@@ -247,10 +251,13 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
     }
 }
 @Composable fun Tool(icon: ImageVector, label: String, action: () -> Unit) =
-    Tool(icon,label,null,action)
+    Tool(icon,label,null,Modifier,action)
 
-@Composable internal fun Tool(icon: ImageVector, label: String, origin: ScanAnchor?, action: () -> Unit) {
-    IconButton(action, Modifier.size(48.dp).focusRing(CircleShape)) {
+@Composable internal fun Tool(icon: ImageVector, label: String, modifier: Modifier, action: () -> Unit) =
+    Tool(icon,label,null,modifier,action)
+
+@Composable internal fun Tool(icon: ImageVector, label: String, origin: ScanAnchor?, modifier: Modifier = Modifier, action: () -> Unit) {
+    IconButton(action, modifier.size(48.dp).focusRing(CircleShape)) {
         ScanSourceIcon(origin,icon,label,Modifier.size(25.dp))
     }
 }
@@ -469,13 +476,26 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
 }
 
 @Composable fun Confirm(title: String, text: String, approve: String, dismiss: () -> Unit, yes: () -> Unit) {
-    val reduce = LocalLayout.current.reduce
+    val layout = LocalLayout.current
+    val reduce = layout.reduce
+    val scope = rememberCoroutineScope()
+    val enter = remember { Animatable(if (reduce) 1f else 0f) }
+    var closing by remember { mutableStateOf(false) }
+    val initial = remember { FocusRequester() }
+    val finish: (() -> Unit) -> Unit = { action ->
+        if (!closing) {
+            closing = true
+            if (reduce) action() else scope.launch {
+                try { enter.animateTo(0f, tween(170, easing = returnEase)) } finally { action() }
+            }
+        }
+    }
+    LaunchedEffect(Unit) { if (!reduce) enter.animateTo(1f, tween(220, easing = pageEase)) }
+    if (layout.tv) TvInitialFocus(initial)
     androidx.compose.ui.window.Dialog(
-        onDismissRequest = dismiss,
+        onDismissRequest = { finish(dismiss) },
         properties = androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth = false, decorFitsSystemWindows = false)
     ) {
-        val enter = remember { androidx.compose.animation.core.Animatable(if (reduce) 1f else 0f) }
-        LaunchedEffect(Unit) { if (!reduce) enter.animateTo(1f, tween(165, easing = glide)) }
         Column(
             Modifier.windowInsetsPadding(WindowInsets.safeDrawing)
                 .padding(horizontal = 24.dp, vertical = 18.dp)
@@ -484,8 +504,9 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
                 .graphicsLayer {
                     val v = enter.value
                     alpha = v
-                    val s = .95f + .05f * v
+                    val s = .94f + .06f * v
                     scaleX = s; scaleY = s
+                    translationY = (1f - v) * 12.dp.toPx()
                 }
                 .clip(largeRadius)
                 .glass(largeRadius, Optic.Standard)
@@ -495,9 +516,9 @@ fun Head(title: String, onBack: (() -> Unit)? = null, actions: @Composable RowSc
             Text(title, style = typography.titleLarge, fontWeight = FontWeight.Bold, color = palette.onSurface)
             Text(text, style = typography.bodyMedium, color = palette.onSurfaceVariant)
             Row(Modifier.fillMaxWidth().padding(top = 4.dp), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
-                TextButton(dismiss, Modifier.focusRing()) { Text("取消") }
+                TextButton({ finish(dismiss) }, Modifier.focusRing()) { Text("取消") }
                 Spacer(Modifier.width(6.dp))
-                Action(approve, primary = true, onClick = yes)
+                Action(approve, primary = true, modifier = Modifier.focusRequester(initial), onClick = { finish(yes) })
             }
         }
     }

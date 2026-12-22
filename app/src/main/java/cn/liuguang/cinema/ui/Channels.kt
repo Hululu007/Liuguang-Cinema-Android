@@ -15,6 +15,8 @@ import androidx.compose.ui.*
 import androidx.activity.compose.BackHandler
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.*
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import kotlinx.coroutines.flow.drop
@@ -123,7 +125,7 @@ import kotlin.math.abs
                 val renderShelf = @Composable { i:Int, shelf:Shelf, height:Dp? ->
                     Column {
                         Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
-                            if (rearrange) Box(Modifier.size(44.dp).pointerInput(board,i) {
+                            if (rearrange && !layout.tv) Box(Modifier.size(44.dp).pointerInput(board,i) {
                                 var delta = 0f
                                 detectDragGesturesAfterLongPress(onDragStart = { delta = 0f }, onDragEnd = {
                                     if (abs(delta) > 34.dp.toPx()) move(i,if (delta > 0) i+1 else i-1)
@@ -312,7 +314,22 @@ import kotlin.math.abs
         val pager = rememberPagerState { pages }
         val scope = rememberCoroutineScope()
         val height = pairedHeight ?: listOf(178,222,272)[shelf.size].dp
-        HorizontalPager(pager,Modifier.fillMaxWidth(),pageSpacing = 12.dp) { i ->
+        fun stepPage(d: Int) {
+            if (pages <= 1) return
+            scope.launch {
+                val index = Math.floorMod(pager.currentPage + d, pages)
+                if (layout.reduce) pager.scrollToPage(index) else pager.animateScrollToPage(index)
+            }
+        }
+        val pagerKeys = if (!layout.tv || pages <= 1) Modifier else Modifier.onPreviewKeyEvent { event ->
+            if (event.type != androidx.compose.ui.input.key.KeyEventType.KeyDown) false
+            else when (event.nativeKeyEvent.keyCode) {
+                android.view.KeyEvent.KEYCODE_DPAD_LEFT -> if (shelf.style != 7) { stepPage(-1); true } else false
+                android.view.KeyEvent.KEYCODE_DPAD_RIGHT -> if (shelf.style != 7) { stepPage(1); true } else false
+                else -> false
+            }
+        }
+        HorizontalPager(pager,Modifier.fillMaxWidth().then(pagerKeys),pageSpacing = 12.dp) { i ->
             val item = film(i)
             val action = { open(data[i]) }
             when (shelf.style) {

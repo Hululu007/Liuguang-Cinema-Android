@@ -81,7 +81,8 @@ import org.json.JSONArray
     val many = group.choices.size > 1
     val site = model.catalog.find(film.site)
     val target = film.target(site)
-    val origin = site?.name.orEmpty()
+    val inCurrentRepo = site != null && model.selected?.source?.isNotBlank() == true && site.source == model.selected?.source
+    val origin = site?.name.orEmpty().let { if (inCurrentRepo && it.isNotBlank()) "$it · 当前仓库" else it }
     if (!many && target.tool) {
         SearchTool(model,film,target,origin)
         return
@@ -129,7 +130,17 @@ import org.json.JSONArray
     val recent = remember(revision) { if (store.flag("private")) emptyList() else store.array("searches").strings() }
     val repositories by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
-    val scopes = remember(repositories,generation) { model.catalog.sites().filter { it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it)) }.distinctBy { it.hash } }
+    val scopes = remember(repositories,generation,model.selected?.source,model.selected?.hash) {
+        val activeRepo = model.selected?.source.orEmpty()
+        val activeHash = model.selected?.hash.orEmpty()
+        model.catalog.sites().filter {
+            it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it))
+        }.distinctBy { it.hash }.sortedWith(compareBy<Site> {
+            if (activeHash.isNotEmpty() && it.hash == activeHash) 0
+            else if (activeRepo.isNotEmpty() && it.source == activeRepo) 1
+            else 2
+        })
+    }
     var edited by remember { mutableStateOf(false) }
     var picking by remember { mutableStateOf(false) }
     val custom = model.searchScope == CUSTOM_SCOPE
@@ -157,9 +168,13 @@ import org.json.JSONArray
         discoveryRows(model,term,edited,popular,suggest) else null
     var filter by remember(state.keyword,model.searchScope,model.searchSubset) { mutableStateOf(SearchFilter()) }
     val grid = key(input,state.keyword,model.searchScope,model.searchSubset,popular,suggest,filter) { rememberLazyGridState() }
-    val items = key(state.started,model.searchScope,model.searchSubset,filter) {
+    val currentRepoHashes = remember(repositories,generation,model.selected?.source) { model.currentRepoSiteHashes() }
+    val selectedSiteHash = model.selected?.hash.orEmpty()
+    val items = key(state.started,model.searchScope,model.searchSubset,filter,currentRepoHashes,selectedSiteHash) {
         val groups by produceState<List<SearchGroup>>(emptyList(),state.results) {
-            value = withContext(Dispatchers.Default) { filter.groups(state.results,state.keyword) }
+            value = withContext(Dispatchers.Default) {
+                filter.groups(state.results,state.keyword,currentRepoHashes,selectedSiteHash)
+            }
         }
         groups
     }
@@ -208,9 +223,19 @@ import org.json.JSONArray
         }
         if (scopes.isNotEmpty()) Row(Modifier.fillMaxWidth().padding(horizontal=margin,vertical=2.dp),
             verticalAlignment=Alignment.CenterVertically) {
-            TextButton({ finishTyping(); picking=true },contentPadding=PaddingValues(horizontal=6.dp)) {
+            TextButton({ finishTyping(); picking=true },Modifier.focusRing(controlRadius),contentPadding=PaddingValues(horizontal=6.dp)) {
                 Icon(Icons.Outlined.FilterList,null,Modifier.size(18.dp))
                 Text(if(custom) " ${model.searchSubset.size} 站" else " 范围")
+            }
+            if (currentRepoHashes.isNotEmpty()) {
+                val repoOnly = custom && model.searchSubset == currentRepoHashes
+                TextButton({
+                    finishTyping()
+                    if (repoOnly) selectScope("") else model.selectSearchSites(currentRepoHashes,submit=!input)
+                },Modifier.focusRing(controlRadius),contentPadding=PaddingValues(horizontal=6.dp)) {
+                    Text(if (repoOnly) "✓ 当前仓" else "仅当前仓",
+                        color = if (repoOnly) palette.primary else palette.onSurfaceVariant)
+                }
             }
             if (!split) Box(Modifier.weight(1f)) {
                 val choices = remember(scopes) { listOf("全部站点") + scopes.map { it.name } }

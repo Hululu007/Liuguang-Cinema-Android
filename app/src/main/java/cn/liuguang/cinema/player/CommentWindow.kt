@@ -17,6 +17,7 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     val segmented = source==CommentSource.Tencent || source==CommentSource.Iqiyi
     fun prime(cues: List<TimedText.Cue>) {
         require(!segmented)
+        retry = false
         cache[0]=cues
         shown=0
     }
@@ -24,6 +25,7 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     private var index: List<Pair<Long,String>>? = null
     private var shown = -1
     private var prefetched = -1
+    private var retry = false
     private val segment = Regex("[0-9a-zA-Z_-][0-9a-zA-Z_.-]{0,159}")
     init {
         require(when (source) {
@@ -64,7 +66,9 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
     fun slot(position: Long): Long = when (source) {
         CommentSource.Tencent -> position.coerceAtLeast(0L) / 5000
         CommentSource.Iqiyi -> position.coerceAtLeast(0L) / 30000
-        else -> 0
+        // A failed non-segmented fetch must not keep slot 0 forever: the
+        // distinct collector will only retry when the slot changes.
+        else -> if (retry) 1L + position.coerceAtLeast(0L) / 5000 else 0L
     }
 
     suspend fun update(position: Long, duration: Long, deliver: (List<TimedText.Cue>) -> Unit) {
@@ -79,7 +83,14 @@ internal class CommentWindow(private val api: CommentCatalog, val match: Comment
             shown = current
         }
         if (cache[current] == null) {
-            cache[current] = withContext(Dispatchers.Default) { fetch(rows[current].second) }
+            try {
+                cache[current] = withContext(Dispatchers.Default) { fetch(rows[current].second) }
+                if (!segmented) retry = false
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) {
+                if (!segmented) retry = true
+                throw ex
+            }
             while (cache.size > 5) cache.remove(cache.keys.maxBy { kotlin.math.abs(it-current) })
         }
         if (shown != current) render()

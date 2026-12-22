@@ -32,6 +32,73 @@ public final class Path {
 
     public static void clearVirtual() { VIRTUAL.clear(); }
 
+    public interface CredentialLookup {
+        String read(String key);
+    }
+
+    private static final ThreadLocal<CredentialLookup> CREDENTIAL_BRIDGE = new ThreadLocal<>();
+
+    public static void setCredentialBridge(CredentialLookup bridge) {
+        if (bridge == null) CREDENTIAL_BRIDGE.remove();
+        else CREDENTIAL_BRIDGE.set(bridge);
+    }
+
+    private static String credentialAlias(String fileName) {
+        if (fileName == null || fileName.isEmpty()) return null;
+        switch (fileName) {
+            case "quark.txt":
+            case "quark_cookie.txt":
+            case "quarkcookie.txt":
+            case "quark_pan_cookie.txt":
+            case "cookie_quark.txt":
+                return "quark_cookie";
+            case "uc.txt":
+            case "uc_cookie.txt":
+            case "uccookie.txt":
+            case "uc_pan_cookie.txt":
+            case "cookie_uc.txt":
+                return "uc_cookie";
+            case "baidu.txt":
+            case "baidu_cookie.txt":
+            case "baiducookie.txt":
+            case "bd_cookie.txt":
+            case "cookie_baidu.txt":
+                return "baidu_cookie";
+            case "bduss.txt":
+            case "baidu_bduss.txt":
+                return "baidu_bduss";
+            case "bili.txt":
+            case "bili_cookie.txt":
+            case "bilibili.txt":
+            case "bilibili_cookie.txt":
+            case "bilicookie.txt":
+            case "cookie_bili.txt":
+                return "bili_cookie";
+            case "ali_access_token.txt":
+            case "alipan_access_token.txt":
+            case "aliyun_access_token.txt":
+                return "ali_access_token";
+            default:
+                return null;
+        }
+    }
+
+    private static String matchBridge(String path) {
+        if (path == null || path.isEmpty()) return null;
+        CredentialLookup bridge = CREDENTIAL_BRIDGE.get();
+        if (bridge == null) return null;
+        String norm = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String name = norm.substring(norm.lastIndexOf('/') + 1);
+        String alias = credentialAlias(name);
+        if (alias == null) return null;
+        try {
+            String value = bridge.read(alias);
+            return (value != null && !value.isEmpty()) ? value : null;
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
     private static String matchVirtual(String path) {
         if (path == null || path.isEmpty() || VIRTUAL.isEmpty()) return null;
         String norm = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
@@ -69,6 +136,7 @@ public final class Path {
     public static File mkdir(String path) { return mkdir(new File(path)); }
     public static boolean exists(String path) {
         if (path == null) return false;
+        if (matchBridge(path) != null) return true;
         if (new File(path).exists()) return true;
         return matchVirtual(path) != null;
     }
@@ -76,10 +144,13 @@ public final class Path {
         return file == null ? "" : read(file.getAbsolutePath());
     }
     public static String read(String path) {
+        String bridged = matchBridge(path);
+        if (bridged != null) return bridged;
         try {
             File file = new File(path);
             if (file.isFile() && file.length() <= MAX) {
-                return new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+                String disk = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
+                if (!disk.trim().isEmpty()) return disk;
             }
         } catch (Exception ignored) { /* fall through to virtual */ }
         String seeded = matchVirtual(path);

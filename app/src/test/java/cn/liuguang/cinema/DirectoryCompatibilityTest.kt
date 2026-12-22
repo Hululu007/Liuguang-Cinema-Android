@@ -247,15 +247,21 @@ class DirectoryCompatibilityTest {
         val v2 = site.copy(key="other",api="csp_BiliAmns")
         val a = (1..110).map { site.copy(key="s$it",api="csp_S$it") }
         val b = a.first().copy(source=base+"?other")
-        val all = a + site + b + v2
+        val c1 = a.first().copy(source=base+"?third",key="t1",api="csp_T1")
+        val c2 = a.first().copy(source=base+"?third",key="t2",api="csp_T2")
+        val b2 = a.first().copy(source=base+"?other",key="o2",api="csp_O2")
+        val all = a + site + b + b2 + c1 + c2 + v2
         val first = searchOrder(all,v2,emptyList(),emptyMap())
         assertEquals(v2,first.first())
         assertEquals(1,first.count { it.bili })
-        assertTrue(first.indexOf(b) in 1..3)
-        assertEquals(112,first.size)
+        // Current repository sites precede other repositories; remaining repositories interleave.
+        val firstOther = first.indexOfFirst { it.source != base }
+        assertEquals(111,firstOther)
+        assertEquals(listOf(base+"?other",base+"?third",base+"?other",base+"?third"),first.drop(firstOther).map { it.source })
+        assertEquals(115,first.size)
         val continuation = first.drop(96).associate { it.hash to 1 } + (b.hash to 2)
         val more = searchOrder(all,v2,emptyList(),continuation)
-        assertEquals(17,more.size)
+        assertEquals(19,more.size)
         assertEquals(b,more.last())
         assertEquals(listOf(site),searchOrder(listOf(site),v2,emptyList(),emptyMap()))
         assertFalse(searchOrder(all,v2,emptyList(),emptyMap(),site).any { it.bili })

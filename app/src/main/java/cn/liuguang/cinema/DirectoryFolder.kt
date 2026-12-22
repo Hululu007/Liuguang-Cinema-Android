@@ -14,7 +14,7 @@ internal class DirectoryFolder(val site: Site, val entry: Film, val depth: Int,
         check(returnDrive != null)
         val groups = home.categories.mapNotNull { category ->
             val key = category.id
-            if (key.isBlank() || key.length > 8192 || key.any(Char::isISOControl) ||
+            if (key.isBlank() || key.length > 65536 || key.any(Char::isISOControl) ||
                 key.trimStart().startsWith("{") || category.name.isBlank()) return@mapNotNull null
             Film(site.hash,key,category.name,vodTag="folder")
         }

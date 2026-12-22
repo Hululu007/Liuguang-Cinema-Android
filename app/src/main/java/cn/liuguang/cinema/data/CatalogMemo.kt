@@ -102,7 +102,8 @@ internal class CatalogMemo(private val now: () -> Long = { System.nanoTime()/1_0
             val ttl = if (key.request.op in setOf("home", "category", "detail")) 120_000L else 35_000L
             synchronized(this) {
                 if (flight.changed) throw UserProblem("站点设置已更新，请刷新页面")
-                if (cost > 0 && running[key] === flight && !ready.containsKey(key)) {
+                val cacheable = !(key.request.op == "search" && result.films.isEmpty())
+                if (cacheable && cost > 0 && running[key] === flight && !ready.containsKey(key)) {
                     ready[key] = Hit(result,now()+ttl,cost)
                     weight += cost
                     while (weight > 4_000_000 || ready.size > 64) {

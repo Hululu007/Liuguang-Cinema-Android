@@ -16,6 +16,6 @@ import androidx.compose.ui.semantics.Role
     val source = remember { arrayOfNulls<LayoutCoordinates>(1) }
     return onPlaced { source[0] = it }.pressFeedback().combinedClickable(role=Role.Button,onClickLabel=label,
         onLongClickLabel=if (longClick == null) null else "更多操作",onLongClick=longClick) {
-        if (navigation == null) open() else navigation.open(source[0],open)
+        if (navigation == null) open() else navigation.open(source[0],open,cornerDp = 22f,style = TransitionStyle.Card)
     }
 }

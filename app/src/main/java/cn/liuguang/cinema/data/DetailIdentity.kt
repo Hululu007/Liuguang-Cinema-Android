@@ -50,7 +50,7 @@ internal object DetailIdentity {
         if (parent == null || !parent.vodTag.equals("folder",true) || !item.vodTag.equals("file",true) ||
             !site.requiresDirectory || site.settingsDirectory || site.fromPeer || site.recommendationShelf ||
             item.site != site.hash || parent.site != item.site || parent.id.isBlank() || parent.id == item.id ||
-            parent.name.isBlank() || item.id.isBlank() || item.id.length > 8192 || item.lines.isNotEmpty() ||
+            parent.name.isBlank() || item.id.isBlank() || item.id.length > 65536 || item.lines.isNotEmpty() ||
             item.id.trimStart().startsWith("{") || item.id.any(Char::isISOControl) ||
             listOf("线路","播放源","全部播放").none { it in item.name }) return item
         return Film(item.site,item.id,parent.name,parent.picture,parent.wide,year=parent.year,area=parent.area,

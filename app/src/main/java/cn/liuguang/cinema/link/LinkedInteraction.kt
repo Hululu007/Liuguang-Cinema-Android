@@ -105,8 +105,11 @@ internal class LinkedInteraction(private val catalog: Catalog, private val store
                     if (fields[CONFIRMED] != "1") throw UserProblem("confirmation")
                     val values = fields.filterKeys { it != CONFIRMED }
                     if (view == null && values.isNotEmpty()) throw UserProblem("unsupported")
-                    val command = if (view == null) entry.value else
-                        SpiderActionParser.submitPayload(view,privacy.submission(view,values))
+                    // Poll/refresh handles are exact commands. They must never be
+                    // rewritten through submitPayload, even if the current view
+                    // carries a form or a submit action.
+                    val command = if (view == null || entry.check != null) entry.value
+                        else actionCommand(entry.value,view,false,privacy.submission(view,values))
                     if (command.isEmpty() || command.length > 65536) throw UserProblem("large")
                     // Consume before dispatch, even if the response is cancelled, lost or times out.
                     currentCoroutineContext().ensureActive()
@@ -232,5 +235,8 @@ internal class LinkedInteraction(private val catalog: Catalog, private val store
     companion object {
         const val MARKER = "lgc-action:"
         const val CONFIRMED = "_confirmed"
+        internal fun actionCommand(value: String, view: SpiderActionModel?, checked: Boolean,
+                                   values: Map<String,String>): String =
+            if (view == null || checked) value else SpiderActionParser.submitPayload(view,values)
     }
 }

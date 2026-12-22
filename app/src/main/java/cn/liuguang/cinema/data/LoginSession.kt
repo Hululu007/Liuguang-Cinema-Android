@@ -14,10 +14,21 @@ internal enum class AliPhase {
 /** One instance per code. No credentials are written by the network layer. */
 internal class LoginSession(
     val site: LoginSite,
-    transport: LoginTransport = officialLogin,
+    private val transport: LoginTransport = officialLogin,
     private val clock: () -> Long = System::currentTimeMillis,
     private val readPng: (ByteArray) -> String = { QrReader.loginPng(it) }
 ) {
+    private var visitorSource: suspend () -> BiliDirectory.Credentials? = { BiliDirectory.reusableVisitor() }
+
+    constructor(
+        site: LoginSite,
+        transport: LoginTransport = officialLogin,
+        clock: () -> Long = System::currentTimeMillis,
+        readPng: (ByteArray) -> String = { QrReader.loginPng(it) },
+        visitorSource: suspend () -> BiliDirectory.Credentials?
+    ) : this(site, transport, clock, readPng) {
+        this.visitorSource = visitorSource
+    }
     private val http = LoginHttp(site,transport)
     private var opened = false
     private var consumed = false
@@ -243,10 +254,35 @@ internal class LoginSession(
             86090 -> LoginStep.Scanned
             0 -> {
                 val nav = "https://api.bilibili.com/x/web-interface/nav"
-                val session = http.header(nav).split("; ").singleOrNull { it.startsWith("SESSDATA=") }?.substringAfter('=')
+                val session = BiliDirectory.cookieValue(http.header(nav),"SESSDATA")
                     ?.takeIf { it.length in 1..4096 && it.all { c -> c in '!'..'~' && c != ';' } } ?: loginError()
+                val reuse = runCatching { visitorSource() }.getOrNull()
+                var reply: JSONObject? = null
+                var visitor: BiliDirectory.Credentials? = null
+                if (reuse != null) {
+                    // Include the existing buvid/visitor ticket on the very first
+                    // post-login nav request to avoid the usual -352 challenge.
+                    val merged = BiliDirectory.loginVisitor(session,http.header(nav),
+                        BiliClient.BROWSER_UA,null,reuse)
+                    if (merged != null) {
+                        try {
+                            val request = okhttp3.Request.Builder().url(nav)
+                                .header("Referer",bili).header("Origin","https://www.bilibili.com")
+                                .header("User-Agent",BiliClient.BROWSER_UA)
+                                .header("Cookie",merged.cookie).build()
+                            val (redirect, result) = transport.exchange(request)
+                            currentCoroutineContext().ensureActive()
+                            if (!redirect) {
+                                reply = parseLoginJson(result.text())
+                                visitor = merged
+                            }
+                        } catch (cancel: CancellationException) { throw cancel }
+                        catch (_: Exception) { reply = null }
+                    }
+                }
+                val navReply = reply ?: http.json(nav,referer=bili)
                 val user = try {
-                    BiliClient.data(http.json(nav,referer=bili))
+                    BiliClient.data(navReply)
                 } catch (_: BiliVerificationNeeded) {
                     val candidate = PendingBiliLogin(session,BiliLibraryProtocol.csrf(http.header(nav)))
                     http.clear()
@@ -254,7 +290,9 @@ internal class LoginSession(
                 }
                 if (!user.optBoolean("isLogin") || user.optLong("mid") <= 0) loginError()
                 val profile = BiliClient.parseNavProfile(user)
-                val step = LoginStep.Bili(profile,session,BiliLibraryProtocol.csrf(http.header(nav)))
+                val raw = http.header(nav)
+                val proof = visitor ?: BiliDirectory.loginVisitor(session,raw,BiliClient.BROWSER_UA,navReply,reuse)
+                val step = LoginStep.Bili(profile,session,BiliLibraryProtocol.csrf(raw),proof)
                 http.clear()
                 step
             }

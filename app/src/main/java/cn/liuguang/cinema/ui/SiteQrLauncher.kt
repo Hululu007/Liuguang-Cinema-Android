@@ -40,7 +40,12 @@ internal class SiteQrLauncher(
         owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) && valid()
 
     fun open() {
-        if (!qr.readable || !available() || task?.isActive == true || prompting || permission != null) return
+        if (!qr.readable || closed || owner.isFinishing || owner.isDestroyed) return
+        if (!owner.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            note("请返回应用后再打开扫码客户端")
+            return
+        }
+        if (!available() || task?.isActive == true || prompting || permission != null) return
         if (!asked && Build.VERSION.SDK_INT >= 33 && reminders() &&
             !SystemIntegration.notificationPermissionGranted(owner)) {
             val purpose = PermissionUse.Login
@@ -88,7 +93,12 @@ internal class SiteQrLauncher(
 
     private fun resumeAfterPrompt() {
         owner.window.decorView.post {
-            if (!closed) owner.lifecycleScope.launch { owner.lifecycle.withResumed { open() } }
+            if (closed || owner.isDestroyed || owner.isFinishing) return@post
+            owner.lifecycleScope.launch {
+                try { owner.lifecycle.withResumed { open() } }
+                catch (e: CancellationException) { throw e }
+                catch (_: Exception) { }
+            }
         }
     }
 

@@ -10,7 +10,15 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import cn.liuguang.cinema.ui.MenuOrigin
-import cn.liuguang.cinema.ui.menuAperture
+import cn.liuguang.cinema.ui.TransitionStyle
+import cn.liuguang.cinema.ui.menuRevealAlpha
+import cn.liuguang.cinema.ui.parentRecedeBlurDp
+import cn.liuguang.cinema.ui.parentRecedeScale
+import cn.liuguang.cinema.ui.parentRecedeShade
+import cn.liuguang.cinema.ui.playerMotionDuration
+import cn.liuguang.cinema.ui.playerTransitionAlpha
+import cn.liuguang.cinema.ui.playerTransitionMs
+import cn.liuguang.cinema.ui.playerTransitionScale
 import cn.liuguang.cinema.ui.fastDisplayRate
 import cn.liuguang.cinema.ui.FaceDownGate
 import cn.liuguang.cinema.ui.ShellMotion
@@ -100,24 +108,100 @@ class PhoneMotionTest {
         for (step in 0..90) assertTrue(movingCorner(step/100f) > 5f)
         assertTrue(movingCorner(.5f) >= 30f)
     }
-    @Test fun closedMenuLeavesNoContentsToFlashOnRemoval() {
-        val origin = MenuOrigin(Screen.Mine,Screen.Settings,Rect(.02f,.638f,.98f,.71f))
-        val size = Size(1220f,2712f)
-        val zero = origin.frame(size,0f)
-        assertEquals(0f,menuAperture(zero,0f).height,.001f)
-        var previous = 0f
-        repeat(501) { step ->
-            val t = step / 500f
-            val frame = menuAperture(origin.frame(size,t),t)
-            assertTrue(frame.height + .001f >= previous)
-            previous = frame.height
+    @Test fun tiledRevealsExpandWholeBoundsWithoutDistortion() {
+        val origins = listOf(
+            MenuOrigin(Screen.Mine,Screen.Settings,Rect(.125f,.75f,.875f,.875f),14f,TransitionStyle.Menu),
+            MenuOrigin(Screen.Home,Screen.Detail,Rect(.06f,.22f,.44f,.58f),22f,TransitionStyle.Card),
+            MenuOrigin(Screen.Home,Screen.Detail,Rect(.08f,.35f,.92f,.56f),22f,TransitionStyle.Card),
+            MenuOrigin(Screen.Home,Screen.Search,Rect(.10f,.06f,.82f,.11f),24f,TransitionStyle.Pill)
+        )
+        for (origin in origins) for (size in listOf(Size(1080f,2400f),Size(2400f,1080f))) {
+            val start = origin.frame(size,0f)
+            assertEquals(size.width*origin.bounds.left,start.left,.01f)
+            assertEquals(size.height*origin.bounds.top,start.top,.01f)
+            assertEquals(size.width*origin.bounds.right,start.right,.01f)
+            assertEquals(size.height*origin.bounds.bottom,start.bottom,.01f)
+            val source = origin.sourceSize(size)
+            assertEquals(start.width,source.width,.01f)
+            assertEquals(start.height,source.height,.01f)
+            assertEquals((origin.bounds.width*size.width)/(origin.bounds.height*size.height),source.width/source.height,.0001f)
+            var previous = start
+            var previousScale = origin.contentScale(0f)
+            assertEquals(maxOf(origin.bounds.width,origin.bounds.height).coerceIn(.20f,1f),previousScale,.0001f)
+            for (step in 1..120) {
+                val p = step/120f
+                val frame = origin.frame(size,p)
+                assertTrue(frame.left <= previous.left+.001f && frame.top <= previous.top+.001f &&
+                    frame.right >= previous.right-.001f && frame.bottom >= previous.bottom-.001f)
+                val scale = origin.contentScale(p)
+                assertTrue(scale + .0001f >= previousScale)
+                assertTrue(scale in 0f..1f)
+                assertEquals(scale,origin.revealScale(p),0f)
+                previous = frame
+                previousScale = scale
+            }
+            assertEquals(Rect(0f,0f,size.width,size.height),previous)
+            assertEquals(1f,previousScale,.0001f)
+            assertEquals(origin.cornerDp,origin.cornerAt(0f),.001f)
+            assertEquals(0f,origin.cornerAt(1f),.001f)
         }
     }
-    @Test fun predictiveProgressFollowsFingerInBothDirections() {
-        for (step in (0..120) + (120 downTo 0)) {
-            val distance = step / 120f
-            assertEquals(distance,returnEase.transform(backTime(distance)),.002f)
+    @Test fun closedMenuLeavesNoContentsToFlashOnRemoval() {
+        val origin = MenuOrigin(Screen.Mine,Screen.Settings,Rect(.02f,.638f,.98f,.71f),14f)
+        val size = Size(1220f,2712f)
+        assertEquals(0f,menuRevealAlpha(0f),0f)
+        assertEquals(1f,menuRevealAlpha(.14f),.0001f)
+        assertEquals(1f,menuRevealAlpha(1f),0f)
+        var previous = 0f
+        var previousAlpha = 0f
+        repeat(501) { step ->
+            val t = step / 500f
+            val frame = origin.frame(size,t)
+            assertTrue(frame.height + .001f >= previous)
+            previous = frame.height
+            val alpha = menuRevealAlpha(t)
+            assertTrue(alpha + .0001f >= previousAlpha)
+            assertTrue(alpha in 0f..1f)
+            previousAlpha = alpha
         }
+        assertEquals(1f,previousAlpha,.0001f)
+    }
+    @Test fun predictiveProgressFollowsFingerInBothDirections() {
+        for (step in (0..240) + (240 downTo 0)) {
+            val distance = step / 240f
+            assertEquals(distance,returnEase.transform(backTime(distance)),.0005f)
+        }
+        assertEquals(0f,backTime(0f),0f)
+        assertEquals(1f,backTime(1f),0f)
+    }
+    @Test fun playerTransitionIsSmoothAndCutsUnderReducedMotion() {
+        assertEquals(210,playerTransitionMs)
+        assertEquals(0,playerMotionDuration(true))
+        assertEquals(210,playerMotionDuration(false))
+        assertEquals(0f,playerTransitionAlpha(0f),0f)
+        assertEquals(1f,playerTransitionAlpha(1f),0f)
+        assertEquals(.985f,playerTransitionScale(0f),.0001f)
+        assertEquals(1f,playerTransitionScale(1f),.0001f)
+        var alpha = 0f
+        var scale = 0f
+        for (step in 0..120) {
+            val p = step / 120f
+            val a = playerTransitionAlpha(p)
+            val s = playerTransitionScale(p)
+            assertTrue(a >= alpha-.0001f && s >= scale-.0001f)
+            assertTrue(a in 0f..1f)
+            assertTrue(s in .985f..1f)
+            alpha = a
+            scale = s
+        }
+        assertEquals(1f,parentRecedeScale(0f),.0001f)
+        assertEquals(.978f,parentRecedeScale(1f),.0002f)
+        assertEquals(.958f,parentRecedeScale(1f,TransitionStyle.Card),.0002f)
+        assertEquals(0f,parentRecedeShade(0f),.0001f)
+        assertTrue(parentRecedeShade(1f) > 0f && parentRecedeShade(1f) < .25f)
+        assertEquals(0f,parentRecedeBlurDp(0f,TransitionStyle.Card),.0001f)
+        assertTrue(parentRecedeBlurDp(1f,TransitionStyle.Card) > parentRecedeBlurDp(1f,TransitionStyle.Menu))
+        assertEquals(0f,parentRecedeBlurDp(1f,null),.0001f)
     }
     @Test fun movieTapSequencePromotesOnlyANearbySecondRelease() {
         val taps = MovieTaps(35,300,64f)

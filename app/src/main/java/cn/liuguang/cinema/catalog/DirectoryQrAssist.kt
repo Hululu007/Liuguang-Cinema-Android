@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Rect
 import android.graphics.drawable.BitmapDrawable
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
 import android.view.Gravity
@@ -56,6 +57,8 @@ internal class DirectoryQrAssist(
         monitor = owner.lifecycleScope.launch {
             var lastBitmap: Bitmap? = null
             var lastImage: ImageView? = null
+            var lastDrawable: Drawable? = null
+            var lastRendered: Bitmap? = null
             var generation = 0
             var lastRoot: View? = null
             var detachedBehindClient = false
@@ -73,15 +76,20 @@ internal class DirectoryQrAssist(
                             lastRoot = null
                             lastBitmap = null
                             lastImage = null
+                            lastDrawable = null
+                            lastRendered = null
                         } else if (launcher != null && lastBitmap != null &&
                             (lastImage?.isAttachedToWindow != true ||
-                                (lastImage.drawable as? BitmapDrawable)?.bitmap !== lastBitmap ||
-                                lastBitmap.isRecycled || lastBitmap.generationId != generation)) {
+                                !sameDrawable(lastImage,lastBitmap,lastDrawable) ||
+                                lastBitmap.isRecycled ||
+                                (lastDrawable is BitmapDrawable && lastBitmap.generationId != generation))) {
                             // Only compare the already displayed drawable's
                             // identity. Never decode a replacement in background.
                             detach()
                             lastBitmap = null
                             lastImage = null
+                            lastDrawable = null
+                            lastRendered = null
                             detachedBehindClient = true
                             lastRoot = null
                             entry.clientDialogAttached(false)
@@ -102,7 +110,7 @@ internal class DirectoryQrAssist(
                     if (lastRoot?.isAttachedToWindow == true &&
                         launcher?.prompting == true) continue
                     val root = if (DirectoryWindow.currentActivity() === owner)
-                        WindowInspector.getGlobalWindowViews().singleOrNull {
+                        WindowInspector.getGlobalWindowViews().lastOrNull {
                             it !== owner.window.decorView && it.isShown && it.hasWindowFocus() &&
                                 it.context.packageName == owner.packageName
                         } else null
@@ -110,24 +118,45 @@ internal class DirectoryQrAssist(
                         lastRoot = root
                         lastBitmap = null
                         lastImage = null
+                        lastDrawable = null
+                        lastRendered = null
                         detach()
                     }
                     if (root == null) continue
                     val nodes = views(root)
                     val image = nodes.filterIsInstance<ImageView>().filter { it.isShown }
                         .maxByOrNull { it.width.toLong() * it.height }
-                    if (image == null) { detach(); lastBitmap = null; continue }
-                    val bitmap = (image.drawable as? BitmapDrawable)?.bitmap
+                    if (image == null) { detach(); lastBitmap = null; lastDrawable = null; continue }
+                    val drawable = image.drawable
+                    val bitmap: Bitmap?
+                    var version = generation
+                    if (drawable is BitmapDrawable) {
+                        bitmap = drawable.bitmap
+                        version = bitmap?.generationId ?: 0
+                    } else if (drawable == null) {
+                        bitmap = null
+                    } else if (drawable === lastDrawable && lastRendered != null &&
+                        lastRendered!!.width == image.width && lastRendered!!.height == image.height) {
+                        bitmap = lastRendered
+                    } else {
+                        bitmap = render(image,drawable)
+                        if (bitmap != null) {
+                            lastDrawable = drawable
+                            lastRendered = bitmap
+                            version = ++generation
+                        }
+                    }
                     if (bitmap == null || bitmap.isRecycled || bitmap.width !in 80..2048 ||
                         bitmap.height !in 80..2048 || bitmap.width.toFloat()/bitmap.height !in .75f..1.33f) {
-                        detach(); lastBitmap = null
+                        detach(); lastBitmap = null; lastDrawable = null
                         continue
                     }
-                    if (lastBitmap === bitmap && generation == bitmap.generationId) continue
+                    if (lastBitmap === bitmap && lastDrawable === drawable && generation == version) continue
                     detach()
                     lastBitmap = bitmap
                     lastImage = image
-                    generation = bitmap.generationId
+                    lastDrawable = drawable
+                    generation = version
                     val provider = hint ?: nodes.filterIsInstance<TextView>().asSequence()
                         .mapNotNull { SpiderActionParser.detectLoginSite(it.text?.take(100)?.toString().orEmpty()) }
                         .distinct().toList().singleOrNull()
@@ -136,9 +165,13 @@ internal class DirectoryQrAssist(
                             runCatching { bitmap.copy(Bitmap.Config.ARGB_8888,false) }.getOrNull() else bitmap
                         readable?.let { SiteQr.read(it,provider) }
                     }
-                    if (qr != null && valid(root,image,bitmap,generation)) offer(root,image,bitmap,generation,qr)
+                    if (qr != null && valid(root,image,bitmap,version,drawable)) offer(root,image,bitmap,version,drawable,qr)
                     else if (qr != null) lastBitmap = null
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Throwable) {
+                // Vendor window inspectors and custom drawables must not crash the host window.
             } finally { detach() }
         }
     }
@@ -154,13 +187,33 @@ internal class DirectoryQrAssist(
         return result
     }
 
-    private fun valid(root: View, image: ImageView, bitmap: Bitmap, version: Int): Boolean =
+    private fun sameDrawable(image: ImageView?, bitmap: Bitmap?, drawable: Drawable?): Boolean =
+        when (drawable) {
+            is BitmapDrawable -> drawable.bitmap === bitmap
+            null -> false
+            else -> image?.drawable === drawable
+        }
+
+    private fun render(image: ImageView, drawable: Drawable): Bitmap? = runCatching {
+        val width = image.width
+        val height = image.height
+        if (width !in 80..2048 || height !in 80..2048) return@runCatching null
+        val bitmap = Bitmap.createBitmap(width,height,Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(bitmap)
+        val previous = Rect(drawable.bounds)
+        drawable.setBounds(0,0,width,height)
+        drawable.draw(canvas)
+        drawable.setBounds(previous)
+        bitmap
+    }.getOrNull()
+
+    private fun valid(root: View, image: ImageView, bitmap: Bitmap, version: Int, drawable: Drawable?): Boolean =
         !owner.isDestroyed && !owner.isFinishing && DirectoryWindow.currentActivity() === owner &&
             root.hasWindowFocus() && image.isAttachedToWindow && image.isShown &&
-            (image.drawable as? BitmapDrawable)?.bitmap === bitmap &&
-            !bitmap.isRecycled && bitmap.generationId == version
+            sameDrawable(image,bitmap,drawable) &&
+            !bitmap.isRecycled && (drawable !is BitmapDrawable || bitmap.generationId == version)
 
-    private fun offer(root: View, image: ImageView, bitmap: Bitmap, version: Int, qr: SiteQr) {
+    private fun offer(root: View, image: ImageView, bitmap: Bitmap, version: Int, drawable: Drawable?, qr: SiteQr) {
         if (!qr.readable) return
         entry.qrObserved()
         val density = owner.resources.displayMetrics.density
@@ -173,8 +226,8 @@ internal class DirectoryQrAssist(
         val sender = SiteQrLauncher(owner,qr,valid = {
             root.isAttachedToWindow && image.isAttachedToWindow && image.isShown &&
                 DirectoryWindow.currentActivity() === owner &&
-                (image.drawable as? BitmapDrawable)?.bitmap === bitmap &&
-                !bitmap.isRecycled && bitmap.generationId == version
+                sameDrawable(image,bitmap,drawable) &&
+                !bitmap.isRecycled && (drawable !is BitmapDrawable || bitmap.generationId == version)
         },reminders = { reminders },beforeLaunch = entry::beforeClient,
             delivered = { delivered = qr.fingerprint },aborted = entry::leaveClient)
         val action = Button(owner,null,android.R.attr.borderlessButtonStyle).apply {
@@ -187,7 +240,7 @@ internal class DirectoryQrAssist(
                 cornerRadius = dp(24).toFloat()
                 setColor(0xff245cc4.toInt())
             }
-            setOnClickListener { if (valid(root,image,bitmap,version)) sender.open() }
+            setOnClickListener { if (valid(root,image,bitmap,version,drawable)) sender.open() }
         }
         val window = PopupWindow(action,ViewGroup.LayoutParams.WRAP_CONTENT,dp(48),false).apply {
             elevation = dp(5).toFloat()

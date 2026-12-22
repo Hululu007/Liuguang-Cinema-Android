@@ -61,12 +61,13 @@ class Vault(context: Context) {
     // Dedicated revisions keep unrelated history, search and playback writes from
     // restarting logins. No credential or identifier is placed in a StateFlow.
     val driveRevision = MutableStateFlow(0L)
+    internal val driveCredentialRevision = MutableStateFlow(0L)
     val biliRevision = MutableStateFlow(0L)
     // Covers every input to a directory account bridge, including a brief switch
     // to private mode. A call started before a revoke must never become live again.
     internal val siteAccountRevision = MutableStateFlow(0L)
     internal fun loginRevision(site: LoginSite) =
-        if (site == LoginSite.BILI) biliRevision.value else driveRevision.value
+        if (site == LoginSite.BILI) biliRevision.value else driveCredentialRevision.value
     private val key: SecretKey by lazy {
         val store = KeyStore.getInstance("AndroidKeyStore").apply { load(null) }
         (store.getKey("liuguang.v1", null) as? SecretKey) ?: KeyGenerator.getInstance("AES", "AndroidKeyStore").apply {
@@ -359,6 +360,9 @@ class Vault(context: Context) {
     }
     private fun announce(name: String, text: String, previous: String?, biliOwnerChanged: Boolean = false) {
         val changed = previous != text
+        val accountsChanged = name == "accounts" && !sameAccountMembership(previous.orEmpty(),text)
+        val defaultsChanged = name == "account.defaults" && !sameAccountDefaults(previous.orEmpty(),text)
+        val accountAccessChanged = accountsChanged || defaultsChanged
         if (changed) {
             if (name == "private" || name == "bili.session" || name == "bili.sync" || biliOwnerChanged)
                 biliLibrary.invalidate()
@@ -384,10 +388,16 @@ class Vault(context: Context) {
         }
         if (changed) when (name) {
             "bili.session" -> biliRevision.value++
-            "accounts", "account.defaults" -> driveRevision.value++
         }
-        if (changed) when (name) {
-            "bili.session", "accounts", "account.defaults", "private", SiteAccounts.KEY -> siteAccountRevision.value++
+        if (changed && (name == "accounts" || name == "account.defaults")) {
+            driveCredentialRevision.value++
+        }
+        if (changed && accountAccessChanged) {
+            AliSpaces.clearDiscoveryCache()
+            driveRevision.value++
+        }
+        if (changed && (name == "bili.session" || accountAccessChanged || name == "private" || name == SiteAccounts.KEY)) {
+            siteAccountRevision.value++
         }
         if (changed) when (name) {
             "history", "favorites", "downloads", "accounts", "bili.session", "bili.profile", "private" ->
@@ -400,6 +410,30 @@ class Vault(context: Context) {
         private const val IV_BYTES = 12
         private const val TAG_BYTES = 16
         internal val preferences = LinkedChoices.keys
+        private fun membership(raw: String): List<String>? {
+            if (raw.isBlank()) return emptyList()
+            val rows = runCatching { JSONArray(raw) }.getOrNull() ?: return null
+            return rows.objects().map { "${it.text("type")}:${it.text("id")}" }
+        }
+        private fun defaults(raw: String): Map<String,String>? {
+            if (raw.isBlank()) return emptyMap()
+            val obj = runCatching { JSONObject(raw) }.getOrNull() ?: return null
+            return obj.keys().asSequence().associateWith { key ->
+                if (obj.isNull(key)) "" else obj.optString(key)
+            }
+        }
+        internal fun sameAccountMembership(previous: String, next: String): Boolean {
+            if (previous == next) return true
+            val before = membership(previous) ?: return false
+            val after = membership(next) ?: return false
+            return before == after
+        }
+        internal fun sameAccountDefaults(previous: String, next: String): Boolean {
+            if (previous == next) return true
+            val before = defaults(previous) ?: return false
+            val after = defaults(next) ?: return false
+            return before == after
+        }
     }
     fun flag(name: String, fallback: Boolean = false) = string(name, fallback.toString()).toBoolean()
     fun json(name: String) = JSONObject(string(name, "{}"))

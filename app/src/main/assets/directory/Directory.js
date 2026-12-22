@@ -2,8 +2,8 @@
  * the lookup by recording the missing input. Replaying the entry with the answer
  * memoized keeps the guest API synchronous without a Java object bridge. */
 (() => {
-    const replies = new Map(), localData = new Map();
-    let state, job, missing, initialLocal, submissionIndex, changed, proxyData, denial;
+    const replies = new Map(), localData = new Map(), gbkCache = new Map();
+    let state, job, missing, initialLocal, submissionIndex, changed, proxyData, denial, gbkMissing;
     const submissions = [];
     const fail = (kind,issue,halt=false) => {
         const error = new Error(kind);
@@ -16,6 +16,15 @@
     };
     const uzFailures = new Set(['uzEnvironment','uzUnsupported','uzRejected','uzFormat','uzFilter','uzPlayer',
         'changed','missing','method','module','rule','syntax','reference','type','range','error']);
+    // The Android host provides GB18030 through a replayable request when it
+    // sets globalThis.lgHostGbk before running the script. Results are cached
+    // across replays of one query, then cleared for the next query.
+    globalThis.lgHostGbkCall = (op, value) => {
+        const key = op + '\u0000' + value;
+        if (gbkCache.has(key)) return gbkCache.get(key);
+        if (!gbkMissing) gbkMissing = {op, value, key};
+        fail('gbk');
+    };
     const uzIssues = new Set(('TYPE REF SYNTAX RANGE URI JSON UNDEF NOTFN MAP GET CHILD PARENT NEXT TRIM MATCH ' +
         'SPLIT REPLACE FIND TEXT ATTR NOHTML ATTRMISS ATTRINDEX ATTRNODE ATTRREAD ATTRCALL ATTRDATA DATACHILD ' +
         'HTML REMOVE CLONE SELECT URL BUFFER LIST CLASS METHOD OPTIONS DOM MESSAGE ' +
@@ -411,8 +420,9 @@
         return { status: 200, contentType: 'text/plain; charset=utf-8', headers: {}, body: String(result), base64: false };
     }
     function catalogPage(doc) {
-        const fields=['list','data','result','videos','vod_list','search_list'];
-        const categories=['class','classes','type_list'];
+        const fields=['list','data','result','videos','vod_list','search_list',
+            'items','rows','records','video_list','vodlist','searchList'];
+        const categories=['class','classes','type_list','types','categories'];
         let found=false, target=doc, remaining=512*1024;
         for (let depth=0;target && typeof target==='object' && depth<5;depth++) {
             if (Array.isArray(target)) return {rows:target,found:true,target:doc};
@@ -450,6 +460,45 @@
         }
         return {found,target};
     }
+    const hostRows=['list','data','result','videos','vod_list','search_list'];
+    const rowAliases=['items','rows','records','video_list','vodlist','searchList'];
+    const pageCountAliases=['pageCount','totalPages','total_pages','pages'];
+    const pageAliases=['pageNo','pageNum','currentPage'];
+    const present=value=>value!=null && value!=='';
+    function normalizeCatalog(result,page,withPage) {
+        if (result == null) return result;
+        if (Array.isArray(result)) return {list:result};
+        if (typeof result!=='object') return result;
+        const seen=new Set();
+        let current=result, hasPage=false;
+        for (let depth=0;depth<4 && current && typeof current==='object' && !Array.isArray(current);depth++) {
+            if (seen.has(current)) break;
+            seen.add(current);
+            if (!present(current.pagecount)) {
+                const alias=pageCountAliases.find(k=>present(current[k]));
+                if (alias) current.pagecount=current[alias];
+            }
+            if (!present(current.page)) {
+                const alias=pageAliases.find(k=>present(current[k]));
+                if (alias) current.page=current[alias];
+            }
+            if (present(current.page)) hasPage=true;
+            const hostKey=hostRows.find(k=>Array.isArray(current[k]));
+            const aliasKey=hostKey ? null : rowAliases.find(k=>Array.isArray(current[k]));
+            if (hostKey || aliasKey) {
+                if (aliasKey && !Array.isArray(current.list)) current.list=current[aliasKey];
+                break;
+            }
+            const child=current.data && typeof current.data==='object' && !Array.isArray(current.data)
+                ? current.data
+                : current.result && typeof current.result==='object' && !Array.isArray(current.result)
+                    ? current.result : null;
+            if (!child) break;
+            current=child;
+        }
+        if (withPage && !hasPage) result.page=page;
+        return result;
+    }
     async function runJs(q) {
         const env=context();
         if (q.uzVideo) return await globalThis.lgUzVideo(q,env,fail);
@@ -480,11 +529,12 @@
         };
         switch (q.op) {
             case 'home': {
-                const initial=await call('home','homeContent',[true],true);
+                let initial=await call('home','homeContent',[true],true);
+                initial=normalizeCatalog(initial,q.page,false);
                 const home=Array.isArray(initial)?{list:initial}:initial;
                 const primary=catalogPage(home);
                 if(!primary.rows?.length && !primary.interaction && !primary.denied) {
-                    const extra=await call('homeVod','homeVideoContent',[],true);
+                    const extra=normalizeCatalog(await call('homeVod','homeVideoContent',[],true),q.page,false);
                     const secondary=catalogPage(extra);
                     if (!primary.found && secondary.found) return extra;
                     if (secondary.rows?.length) primary.target.list=secondary.rows;
@@ -492,8 +542,17 @@
                 if (!primary.found) fail('missing');
                 return home;
             }
-            case 'category': return call('category','categoryContent',[q.value,cat?String(q.page):q.page,true,q.filters]);
-            case 'search': return call('search','searchContent',[q.value,false,cat?String(q.page):q.page]);
+            case 'category':
+                return normalizeCatalog(await call('category','categoryContent',
+                    [q.value,cat?String(q.page):q.page,true,q.filters]),q.page,true);
+            case 'search': {
+                const args=[q.value,false,cat?String(q.page):q.page];
+                if (!cat && typeof provider.search==='function' && !provider.searchContent &&
+                    provider.search.length===2) {
+                    args[0]=q.value; args[1]=q.page; args.length=2;
+                }
+                return normalizeCatalog(await call('search','searchContent',args),q.page,true);
+            }
             case 'detail': return call('detail','detailContent',[provider.detailContent?[q.value]:q.value]);
             case 'player': {
                 const f=provider.playerContent || provider.play || provider.getPlay || provider.player;
@@ -526,6 +585,7 @@
     }
     function execute() {
         missing=null;
+        gbkMissing=null;
         denial=null;
         changed=false;
         proxyData=null;
@@ -546,6 +606,7 @@
             }
             if (missing) { state={state:'get',url:missing.url,headers:missing.headers,method:missing.method,
                 body:missing.body,binary:missing.binary,buffer:missing.buffer,follow:missing.follow}; return; }
+            if (gbkMissing) { state={state:'gbk',op:gbkMissing.op,value:gbkMissing.value}; return; }
             if (error) {
                 // Never return script messages, stack traces, addresses or variable
                 // names across the sandbox boundary.
@@ -576,6 +637,8 @@
     globalThis.lgStart=q=>{
         job=q;
         replies.clear();
+        gbkCache.clear();
+        gbkMissing=null;
         submissions.length=0;
         initialLocal=q.local && typeof q.local==='object' && !Array.isArray(q.local)
             ? Object.entries(q.local).map(([k,v])=>[k,String(v)]) : [];
@@ -584,6 +647,13 @@
     globalThis.lgSupply=reply=>{
         if (missing.position>=0) submissions[missing.position]=missing.key;
         replies.set(missing.key,{...reply,buffer:missing.buffer});
+        execute();
+    };
+    globalThis.lgSupplyGbk=reply=>{
+        if (gbkMissing) {
+            gbkCache.set(gbkMissing.key,reply.result);
+            gbkMissing=null;
+        }
         execute();
     };
     globalThis.lgState=()=>JSON.stringify(state);

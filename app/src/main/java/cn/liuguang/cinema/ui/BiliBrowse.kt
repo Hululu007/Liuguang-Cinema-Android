@@ -11,6 +11,8 @@ import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.input.ImeAction
@@ -46,9 +48,11 @@ import kotlinx.coroutines.*
         return
     }
     LaunchedEffect(privateMode) { if (privateMode && section == 2) section = 0 }
+    val tvEntry = remember { FocusRequester() }
+    if (layout.tv) TvInitialFocus(tvEntry,section)
     Column(Modifier.fillMaxSize()) {
         Head("哔哩哔哩",{ if (section == 0) model.back() else section = 0 }) {
-            Tool(Icons.Outlined.Tune,"播放偏好") { preferences = true }
+            Tool(Icons.Outlined.Tune,"播放偏好",Modifier.focusRequester(tvEntry)) { preferences = true }
             if (!privateMode) Tool(Icons.Outlined.Sync,"媒体库同步") {
                 if (profile == null) section = 2 else sync = true
             }

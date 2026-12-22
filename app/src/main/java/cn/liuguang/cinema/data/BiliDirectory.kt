@@ -56,7 +56,9 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         pageCache.clear()
     }
 
-    @Synchronized fun clearCache(keepVerification: Boolean = false) {
+    /** Ordinary cache clears keep a live verified visitor proof. Only a real
+     * logout, privacy switch or session replacement calls clearSession(). */
+    @Synchronized fun clearCache(keepVerification: Boolean = true) {
         if (keepVerification && currentProof() != null) {
             epoch.incrementAndGet()
             official.invalidate()
@@ -64,6 +66,16 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         } else clearSession()
         publicVisitor = null
         clearShared()
+    }
+
+    /** Reuse a live visitor/buvid ticket already held in memory for this vault. */
+    @Synchronized internal fun cachedVisitor(): Credentials? {
+        val now = System.nanoTime()
+        val active = listOfNotNull(visitor,publicVisitor).firstOrNull {
+            now < it.until && cookieValue(it.cookie,"buvid3") != null
+        } ?: return null
+        return Credentials(active.cookie,cookieValue(active.cookie,"buvid3").orEmpty(),
+            cookieValue(active.cookie,"buvid4").orEmpty(),active.key,active.userAgent)
     }
 
     /** Accept only the official API's visitor/challenge state. A verification page
@@ -108,13 +120,7 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
     }
 
     private fun parseWbiKey(doc: JSONObject): String {
-        if (requiresVerification(doc)) throw BiliVerificationNeeded()
-        val data = doc.optJSONObject("data") ?: doc.optJSONObject("result")
-        val pair = data?.optJSONObject("wbi_img") ?: throw UserProblem("暂时不能读取哔哩哔哩搜索参数")
-        fun image(name: String) = pair.text(name).toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty()
-        val key = image("img_url") + image("sub_url")
-        if (!key.matches(Regex("[a-zA-Z0-9]{64}"))) throw UserProblem("哔哩哔哩搜索参数无效")
-        return key
+        return parseWbiKeyDoc(doc)
     }
 
     private suspend fun visit(allowVerified: Boolean = true, userSession: String = "") = gate.withLock {
@@ -218,7 +224,13 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
 
     /** Install only after the vault has committed the corresponding login. */
     @Synchronized internal fun acceptLogin(result: LoginStep.Bili) {
-        val candidate = result.visitor ?: return
+        val candidate = result.visitor ?: run {
+            // Older QR callers may not attach a visitor. Reuse the guest buvid
+            // ticket already held in memory so the new session is not challenged.
+            val existing = cachedVisitor() ?: return
+            loginVisitor(result.session,existing.cookie,
+                existing.userAgent.ifBlank { BiliClient.BROWSER_UA },null,existing) ?: return
+        }
         if (cookieValue(candidate.cookie,"SESSDATA") != result.session) return
         lastVerified = epoch.incrementAndGet()
         visitor = Visitor(candidate.cookie,candidate.key,System.nanoTime()+1_800_000_000_000L,
@@ -495,6 +507,15 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         const val verification = "哔哩哔哩需要在官方页面完成验证"
         private val visitorCookies = setOf("buvid3","buvid4","buvid_fp","buvid_fp_plain","bili_ticket",
             "bili_ticket_expires","b_nut","_uuid","b_lsid","bili_voucher","gaia_vtoken")
+        internal fun parseWbiKeyDoc(doc: JSONObject): String {
+            if (requiresVerification(doc)) throw BiliVerificationNeeded()
+            val data = doc.optJSONObject("data") ?: doc.optJSONObject("result")
+            val pair = data?.optJSONObject("wbi_img") ?: throw UserProblem("暂时不能读取哔哩哔哩搜索参数")
+            fun image(name: String) = pair.text(name).toHttpUrlOrNull()?.pathSegments?.lastOrNull()?.substringBeforeLast('.').orEmpty()
+            val key = image("img_url") + image("sub_url")
+            if (!key.matches(Regex("[a-zA-Z0-9]{64}"))) throw UserProblem("哔哩哔哩搜索参数无效")
+            return key
+        }
         internal fun requiresVerification(doc: JSONObject): Boolean {
             val code = doc.optInt("code",-1)
             if (code == -352 || code == -412) return true
@@ -506,8 +527,50 @@ internal class BiliDirectory(private val read: suspend (String, Map<String,Strin
         private const val PAGE_CACHE_TTL_MS = 90_000L
         private val shared = BiliDirectory()
         internal suspend fun sharedCredentials(): Credentials = shared.credentials()
-        internal fun clearShared() = shared.clearSession()
-        internal fun cookieValue(raw: String, name: String): String? {
+    internal fun clearShared() = shared.clearSession()
+    internal fun reusableVisitor(): Credentials? {
+        if (CinemaData.ready) {
+            runCatching { CinemaData.catalog.biliDirectory().cachedVisitor() }.getOrNull()?.let { return it }
+        }
+        return runCatching { shared.cachedVisitor() }.getOrNull()
+    }
+
+    /** Build the verified visitor for a fresh QR login from the login response's
+     * own visitor cookies, reusing an existing buvid/bili_ticket when present.
+     * Never copies SESSDATA, csrf or an unrelated cookie into the proof. */
+    internal fun loginVisitor(session: String, rawCookie: String, userAgent: String,
+                              nav: JSONObject? = null, reuse: Credentials? = null): Credentials? {
+        if (session.length !in 1..4096 || session.any { it !in '!'..'~' || it == ';' }) return null
+        val agent = userAgent.trim().takeIf { it.length in 1..512 && it.all { c -> c in ' '..'~' } } ?: return null
+        val fields = linkedMapOf<String,String>()
+        fun collect(raw: String?) {
+            if (raw.isNullOrBlank()) return
+            for (part in raw.split(';')) {
+                val trimmed = part.trim()
+                val eq = trimmed.indexOf('=')
+                if (eq <= 0) continue
+                val name = trimmed.substring(0,eq).trim()
+                val value = trimmed.substring(eq + 1).trim()
+                if (name !in visitorCookies || value.length !in 1..2048 ||
+                    value.any { it !in '!'..'~' || it == ';' }) continue
+                fields[name] = value
+            }
+        }
+        collect(reuse?.cookie)
+        collect(rawCookie)
+        val buvid3 = fields["buvid3"]?.takeIf { it.matches(Regex("[a-zA-Z0-9_-]{6,128}")) } ?: return null
+        val buvid4 = fields["buvid4"]?.takeIf { it.matches(Regex("[a-zA-Z0-9_=-]{6,160}")) }.orEmpty()
+        val ordered = linkedMapOf<String,String>()
+        ordered["SESSDATA"] = session
+        fields.forEach { (name,value) -> if (!name.equals("SESSDATA",true)) ordered[name] = value }
+        val cookie = ordered.entries.joinToString("; ") { "${it.key}=${it.value}" }
+            .takeIf { it.length <= 8192 } ?: return null
+        val key = nav?.let { runCatching { parseWbiKeyDoc(it) }.getOrNull() }
+            ?: reuse?.key?.takeIf { it.matches(Regex("[a-zA-Z0-9]{64}")) }
+            ?: return null
+        return Credentials(cookie,buvid3,buvid4,key,agent)
+    }
+    internal fun cookieValue(raw: String, name: String): String? {
             if (raw.isBlank()) return null
             for (part in raw.split(';')) {
                 val trimmed = part.trim()

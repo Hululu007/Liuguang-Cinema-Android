@@ -27,6 +27,9 @@ object MagnetStream {
     private val lock = Mutex()
     private val cleanup = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile private var live: Stream? = null
+    // Kept alive until the replacement stream is actually adopted or the new
+    // preparation is cancelled and rolled back.
+    @Volatile private var previous: Stream? = null
     private val media = Regex(
         """(?i)\.(mp4|mkv|webm|avi|mov|m4v|ts|mts|m2ts|flv|f4v|wmv|asf|rmvb|rm|mpg|mpeg|vob|3gp|3g2|ogv|divx|m4a|mp3|ogg|opus|flac|wav|aac|ape|wma|alac|dsf|dff|mka)$"""
     )
@@ -98,8 +101,8 @@ object MagnetStream {
         preferredPicture: String = ""
     ): Playback = withContext(Dispatchers.IO) {
         val magnet = parse(raw)
-        lock.withLock {
-            live?.let { live = null; it.stop() }
+        var retired: List<Stream> = emptyList()
+        val playback = lock.withLock {
             val directory = File(context.cacheDir, "p2p-" + UUID.randomUUID())
             if (!directory.mkdir()) throw UserProblem("无法创建临时缓存")
             val manager = try { SessionManager() }
@@ -151,8 +154,6 @@ object MagnetStream {
                 val stream = Stream(manager, torrent, directory, files.numFiles(), meta.pieceLength(), entries, defaultFileIndex)
                 stream.focusFile(defaultFileIndex)
                 currentCoroutineContext().ensureActive()
-                live = stream
-                published = true
                 val episodes = candidates.map { idx ->
                     Episode(files.fileName(idx), "lgstream://media/${directory.name}/$idx")
                 }
@@ -169,7 +170,25 @@ object MagnetStream {
                     lines = listOf(Line("磁力文件", episodes))
                 )
                 val ext = files.fileName(defaultFileIndex).substringAfterLast('.', "").lowercase()
-                Playback(film, line = 0, index = startEpisodeIndex, audio = ext in audioExt)
+                val result = Playback(film, line = 0, index = startEpisodeIndex, audio = ext in audioExt)
+                val drop = ArrayList<Stream>()
+                synchronized(this@MagnetStream) {
+                    val old = live
+                    val oldPrevious = previous
+                    val keep: Stream?
+                    if (old != null && old.adopted) {
+                        keep = old
+                        oldPrevious?.let(drop::add)
+                    } else {
+                        keep = oldPrevious
+                        old?.let(drop::add)
+                    }
+                    live = stream
+                    previous = keep
+                }
+                published = true
+                retired = drop
+                result
             } catch (_: LinkageError) { throw UserProblem("当前系统不支持磁力播放") }
             finally {
                 if (!published) {
@@ -178,16 +197,28 @@ object MagnetStream {
                 }
             }
         }
+        retired.forEach { runCatching { it.stop() } }
+        playback
     }
     fun close(id: String) {
         cleanup.launch {
-            lock.withLock {
-                val stream = live ?: return@withLock
-                if (stream.directory.name == id) {
-                    live = null
-                    stream.stop()
+            val target = synchronized(this@MagnetStream) {
+                val current = live
+                val old = previous
+                when {
+                    current?.directory?.name == id -> {
+                        live = old
+                        previous = null
+                        current
+                    }
+                    old?.directory?.name == id -> {
+                        previous = null
+                        old
+                    }
+                    else -> null
                 }
             }
+            target?.let { runCatching { it.stop() } }
         }
     }
     private fun erase(root: File) {
@@ -200,7 +231,8 @@ object MagnetStream {
     }
     fun clearStale(context: Context) {
         cleanup.launch { lock.withLock {
-            context.cacheDir.listFiles()?.filter { it.name.startsWith("p2p-") && it != live?.directory }?.forEach { runCatching { erase(it) } }
+            val keep = synchronized(this@MagnetStream) { setOfNotNull(live?.directory,previous?.directory) }
+            context.cacheDir.listFiles()?.filter { it.name.startsWith("p2p-") && it !in keep }?.forEach { runCatching { erase(it) } }
         } }
     }
     fun source(id: String) = DataSource.Factory { Reader(id) }
@@ -216,6 +248,7 @@ object MagnetStream {
     ) {
         private var closed = false
         private var activeIndex = -1
+        @Volatile var adopted = false
         @Synchronized fun focusFile(index: Int): FileEntry? {
             if (closed || !torrent.isValid) return null
             val entry = entries[index] ?: entries[defaultIndex] ?: return null
@@ -227,6 +260,7 @@ object MagnetStream {
             return entry
         }
         @Synchronized fun stop() {
+            if (closed) return
             closed = true
             try { manager.stop() } finally { erase(directory) }
         }
@@ -247,7 +281,18 @@ object MagnetStream {
         override fun getUri() = uri
         override fun open(dataSpec: DataSpec): Long {
             transferInitializing(dataSpec)
-            val item = live?.takeIf { it.directory.name == id } ?: throw IOException("No active stream")
+            var retire: Stream? = null
+            val item = synchronized(this@MagnetStream) {
+                val active = live?.takeIf { it.directory.name == id } ?: throw IOException("No active stream")
+                active.adopted = true
+                val old = previous
+                if (old != null && old !== active) {
+                    previous = null
+                    retire = old
+                }
+                active
+            }
+            retire?.let { cleanup.launch { runCatching { it.stop() } } }
             val requestedIndex = dataSpec.uri.pathSegments.getOrNull(1)?.toIntOrNull() ?: item.defaultIndex
             val target = item.focusFile(requestedIndex) ?: throw IOException("File unavailable")
             position = dataSpec.position

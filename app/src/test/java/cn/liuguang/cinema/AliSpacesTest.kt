@@ -245,4 +245,46 @@ class AliSpacesTest {
         }
         Unit
     }
+
+    @Test fun personalDriveDiscoveryCacheHonorsTtlAndAccountChanges() {
+        val account = owner.copy(aliSpaces=AliDriveSet(primary="aa",ownerTag="owner-tag"))
+        try {
+            AliSpaces.clearDiscoveryCache()
+            assertNull(AliSpaces.cachedDiscovery(account,1000))
+            AliSpaces.rememberDiscovery(account,account.aliSpaces?.copy(resource="bb"),1000)
+            val hit = AliSpaces.cachedDiscovery(account,1000)
+            assertEquals(listOf("aa","bb"),hit?.spaces?.ids())
+            assertNotNull(AliSpaces.cachedDiscovery(account,1000 + AliSpaces.DISCOVERY_TTL_MS - 1))
+            assertNull(AliSpaces.cachedDiscovery(account,1000 + AliSpaces.DISCOVERY_TTL_MS))
+            assertNull(AliSpaces.cachedDiscovery(account.copy(id="other"),1000))
+            AliSpaces.rememberDiscovery(account,null,1000)
+            val failedHit = AliSpaces.cachedDiscovery(account,1000 + AliSpaces.DISCOVERY_FAILURE_TTL_MS - 1)
+            assertNotNull(failedHit)
+            assertNull(failedHit?.spaces)
+            assertNull(AliSpaces.cachedDiscovery(account,1000 + AliSpaces.DISCOVERY_FAILURE_TTL_MS))
+            AliSpaces.rememberDiscovery(account,account.aliSpaces,1000)
+            AliSpaces.clearDiscoveryCache()
+            assertNull(AliSpaces.cachedDiscovery(account,1000))
+        } finally { AliSpaces.clearDiscoveryCache() }
+    }
+
+    @Test fun tokenRenewalKeepsAccountMembershipAndDefaultSelectionStable() {
+        val first = JSONArray()
+            .put(JSONObject().put("type","ALI").put("id","a").put("secret","old"))
+            .put(JSONObject().put("type","BAIDU").put("id","b").put("secret","old"))
+            .toString()
+        val renewed = JSONArray()
+            .put(JSONObject().put("type","ALI").put("id","a").put("secret","new").put("expiresAt",9))
+            .put(JSONObject().put("type","BAIDU").put("id","b").put("secret","old"))
+            .toString()
+        assertTrue(Vault.sameAccountMembership(first,renewed))
+        assertTrue(Vault.sameAccountMembership("","[]"))
+        assertFalse(Vault.sameAccountMembership(first,
+            JSONArray().put(JSONObject().put("type","ALI").put("id","a")).toString()))
+        assertFalse(Vault.sameAccountMembership(first,
+            JSONArray().put(JSONObject().put("type","ALI").put("id","c")).toString()))
+        assertTrue(Vault.sameAccountDefaults("""{"ALI":"a"}""","""{"ALI":"a"}"""))
+        assertFalse(Vault.sameAccountDefaults("""{"ALI":"a"}""","""{"ALI":"b"}"""))
+        assertFalse(Vault.sameAccountDefaults("""{"ALI":"a"}""","""{"ALI":"a","BAIDU":"b"}"""))
+    }
 }

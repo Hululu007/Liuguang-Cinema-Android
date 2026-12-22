@@ -698,4 +698,66 @@ class VaultDeviceTest {
         file.writeBytes(original)
         assertTrue(Vault(context).string(name) == value)
     }
+
+    @Test fun repositoryUnifiedAuthAppliesAcrossWholeRepoAndIsolatesOtherRepos() = withVault { context, _ ->
+        val store = Vault(context)
+        val accounts = SiteAccounts(store)
+        val digestA = "a".repeat(64)
+        val digestB = "b".repeat(64)
+        val digestScript = "c".repeat(64)
+        CloudCredentials.replace(store, Account(Provider.QUARK, "测试夸克", secret = "__puus=test_quark_cookie", userId = "u-1001"))
+
+        val repoA = "https://repo-a.example.org/config.json"
+        val repoB = "https://repo-b.example.org/config.json"
+        val spider1 = Site(repoA, "pan1", "夸克盘搜", 3, "csp_QuarkPan", jar = "https://repo-a.example.org/spider.jar")
+        val spider2 = Site(repoA, "pan2", "聚合云盘", 3, "csp_CloudHub", jar = "https://repo-a.example.org/spider.jar")
+        val futureSite = Site(repoA, "pan3", "新增站点", 3, "csp_FuturePan", jar = "https://repo-a.example.org/spider.jar")
+        val scriptSite = Site(repoA, "uz1", "脚本站", 3, "https://repo-a.example.org/site.js")
+        val otherRepoSite = Site(repoB, "pan1", "他仓盘搜", 3, "csp_QuarkPan", jar = "https://repo-b.example.org/spider.jar")
+
+        store.put(spider1.componentId, digestA)
+        store.put(scriptSite.componentId, digestScript)
+        store.put(otherRepoSite.componentId, digestB)
+
+        val loginRev = store.loginRevision(LoginSite.QUARK)
+        val accessRev = store.siteAccountRevision.value
+        val digests = mapOf(spider1.hash to digestA, spider2.hash to digestA, scriptSite.hash to digestScript)
+        val count = accounts.configureRepository(repoA, listOf(spider1, spider2, scriptSite), digests,
+            LoginSite.QUARK, shared = true, expectedLogin = loginRev, expectedAccess = accessRev)
+        assertEquals(3, count)
+
+        assertEquals(SiteAccess.SHARED, accounts.status(spider1, LoginSite.QUARK))
+        assertEquals(SiteAccess.SHARED, accounts.status(spider2, LoginSite.QUARK))
+        assertEquals(SiteAccess.SHARED, accounts.status(futureSite, LoginSite.QUARK))
+        assertEquals(SiteAccess.LINKED, accounts.status(scriptSite, LoginSite.QUARK))
+        assertEquals(SiteAccess.NATIVE, accounts.status(otherRepoSite, LoginSite.QUARK))
+        assertEquals(SiteAccess.SHARED, accounts.repoStatus(repoA, listOf(spider1, spider2, scriptSite), LoginSite.QUARK))
+        assertEquals(SiteAccess.NATIVE, accounts.repoStatus(repoB, listOf(otherRepoSite), LoginSite.QUARK))
+
+        // Original implementation toggle works per repo + service and resets upon re-authorizing.
+        assertFalse(accounts.isUsingOriginalImpl(repoA, LoginSite.QUARK))
+        accounts.setUseOriginalImpl(repoA, LoginSite.QUARK, true)
+        assertTrue(accounts.isUsingOriginalImpl(repoA, LoginSite.QUARK))
+        assertFalse(accounts.isUsingOriginalImpl(repoB, LoginSite.QUARK))
+
+        val nextRev = store.siteAccountRevision.value
+        accounts.configureRepository(repoA, listOf(spider1, spider2), digests,
+            LoginSite.QUARK, shared = true, expectedLogin = loginRev, expectedAccess = nextRev)
+        assertFalse(accounts.isUsingOriginalImpl(repoA, LoginSite.QUARK))
+
+        // Private mode disables bindings.
+        store.put("private", true)
+        assertTrue(accounts.bindings(spider1, digestA).isEmpty())
+        assertEquals(SiteAccess.NATIVE, accounts.repoStatus(repoA, listOf(spider1), LoginSite.QUARK))
+        store.put("private", false)
+
+        // Detaching repository revokes all sites in repoA cleanly.
+        val detachRev = store.siteAccountRevision.value
+        accounts.detachRepository(repoA, listOf(spider1, spider2, scriptSite), LoginSite.QUARK, detachRev)
+        assertEquals(SiteAccess.DETACHED, accounts.status(spider1, LoginSite.QUARK))
+        assertEquals(SiteAccess.DETACHED, accounts.status(spider2, LoginSite.QUARK))
+        assertEquals(SiteAccess.NATIVE, accounts.status(futureSite, LoginSite.QUARK))
+        assertEquals(SiteAccess.DETACHED, accounts.repoStatus(repoA, listOf(spider1, spider2), LoginSite.QUARK))
+        store.flush()
+    }
 }

@@ -231,7 +231,7 @@ private class Browsing(val api: ShareBrowser, val path: List<SharedItem>, val pa
         if (message.isNotBlank()) Text(message,color = palette.error)
         if (target != null && request.site != null &&
             model.catalog.siteGrant(request.site) != null && !saving && job == null && !incognito)
-            TextButton({ model.managingSite = request.site }) { Text("管理本站账号") }
+            TextButton({ model.openUnifiedAuth(request.site) },Modifier.focusRing(controlRadius)) { Text("仓库账号授权") }
         if (target != null && request.useSite != null && !saving) {
             Action("使用站点原线路",Icons.Outlined.PlayCircle,modifier=Modifier.fillMaxWidth()) {
                 close()

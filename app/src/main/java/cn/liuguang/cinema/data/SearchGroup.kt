@@ -2,22 +2,42 @@ package cn.liuguang.cinema.data
 
 data class SearchGroup(val film: Film,val choices: List<Film>)
 
-fun groupSearch(results: List<Film>): List<SearchGroup> {
+fun groupSearch(results: List<Film>): List<SearchGroup> = groupSearch(results, emptySet(), "")
+
+fun groupSearch(results: List<Film>, preferredSites: Set<String> = emptySet(), selectedSite: String = ""): List<SearchGroup> {
     val unique = results.distinctBy(Film::identity)
+    fun orderChoices(list: List<Film>): List<Film> {
+        if (list.size < 2 || (preferredSites.isEmpty() && selectedSite.isEmpty())) return list
+        return list.sortedBy { film ->
+            when {
+                selectedSite.isNotEmpty() && film.site == selectedSite -> 0
+                film.site in preferredSites -> 1
+                else -> 2
+            }
+        }
+    }
     val byId = HashMap<String,List<Film>>()
     for ((title, batch) in unique.filterNot { it.isCatalogAction || it.isCatalogFolder }.groupBy { it.work.title }) {
         if (title.isEmpty() || batch.size < 2) continue
         val byYear = batch.groupBy { it.work.year }
         // Only include missing years when they cannot join different remakes.
         if (byYear.keys.count(String::isNotEmpty) <= 1) {
-            if (canGroup(batch)) batch.forEach { byId[it.identity] = batch }
+            if (canGroup(batch)) {
+                val ordered = orderChoices(batch)
+                ordered.forEach { byId[it.identity] = ordered }
+            }
         } else for ((year, group) in byYear) {
-            if (year.isNotEmpty() && canGroup(group)) group.forEach { byId[it.identity] = group }
+            if (year.isNotEmpty() && canGroup(group)) {
+                val ordered = orderChoices(group)
+                ordered.forEach { byId[it.identity] = ordered }
+            }
         }
     }
+    val emitted = HashSet<String>()
     return unique.mapNotNull { film ->
         val choices = byId[film.identity] ?: listOf(film)
-        if (choices.first() === film) SearchGroup(film,choices) else null
+        val primary = choices.first()
+        if (emitted.add(primary.identity)) SearchGroup(primary,choices) else null
     }
 }
 

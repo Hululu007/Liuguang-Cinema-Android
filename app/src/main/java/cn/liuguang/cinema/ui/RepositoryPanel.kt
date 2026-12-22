@@ -65,6 +65,9 @@ import java.time.format.DateTimeFormatter
                         maxLines = 1,overflow = TextOverflow.Ellipsis)
                 }
             }
+            val authTarget = remember(repo) { repo.sites.firstOrNull { SiteAccounts.eligible(it) } }
+            if (authTarget != null && !model.store.flag("private"))
+                Tool(Icons.Outlined.VerifiedUser,"${repo.name} 账号授权") { model.openUnifiedAuth(authTarget) }
             if (web) IconButton({ model.refreshSource(repo) },Modifier.focusRing(CircleShape),enabled = !model.busy) {
                 Icon(Icons.Outlined.Refresh,"刷新${repo.name}",Modifier.size(23.dp))
             }
@@ -75,10 +78,10 @@ import java.time.format.DateTimeFormatter
             verticalAlignment = Alignment.CenterVertically) {
             Text(status,Modifier.weight(1f),style = typography.labelSmall,
                 color = if (failed) palette.error else palette.onSurfaceVariant,maxLines = 2,overflow = TextOverflow.Ellipsis)
-            if (repo.sites.isNotEmpty() || repo.uzModules.isNotEmpty()) TextButton(toggle) {
+            if (repo.sites.isNotEmpty() || repo.uzModules.isNotEmpty()) TextButton(toggle,Modifier.focusRing(controlRadius)) {
                 Text(if (expanded) "收起" else if (repo.uzModules.isNotEmpty()) "查看清单" else "站点 ${repo.sites.size}",color = palette.secondary)
                 Icon(if (expanded) Icons.Outlined.ExpandLess else Icons.Outlined.ExpandMore,null,Modifier.size(19.dp),tint = palette.secondary)
-            } else TextButton({ enter() }) { Text("看直播",color = palette.secondary) }
+            } else TextButton({ enter() },Modifier.focusRing(controlRadius)) { Text("看直播",color = palette.secondary) }
         }
     }
 }

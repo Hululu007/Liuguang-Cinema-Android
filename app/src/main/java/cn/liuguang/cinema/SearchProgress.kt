@@ -1,6 +1,8 @@
 package cn.liuguang.cinema
 
 import cn.liuguang.cinema.data.*
+import cn.liuguang.cinema.catalog.DirectoryGap
+import cn.liuguang.cinema.catalog.DirectoryGapProblem
 import cn.liuguang.cinema.catalog.componentId
 import cn.liuguang.cinema.catalog.requiresDirectory
 import cn.liuguang.cinema.catalog.settingsDirectory
@@ -60,12 +62,13 @@ internal class SearchBatch(
     private val publish: (SearchState) -> Unit,
     private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
     private val secondary: (suspend (Site,String,Int,Boolean)->CatalogPage)? = null,
-    private val firstTimeoutMs: Long = 14_000L
+    private val firstTimeoutMs: Long = 18_000L
 ) {
     private val lifetime = SupervisorJob(parent.coroutineContext[Job])
     private val scope = CoroutineScope(parent.coroutineContext + lifetime)
     private val slots = Semaphore(concurrency.coerceAtLeast(1))
     private val components = mutableMapOf<String,Semaphore>()
+    private val apiLanes = mutableMapOf<String,Semaphore>()
     private val progress = initial.sites.toMutableMap()
     private val seen = initial.results.mapTo(hashSetOf(),Film::identity)
     private var results = initial.results
@@ -75,10 +78,10 @@ internal class SearchBatch(
         !it.bili && !it.curated && !it.settingsDirectory
     }.take(8).map { it.hash }.toSet()
 
-    private suspend fun matchedPage(page:CatalogPage)=withContext(Dispatchers.Default) {
-        val matcher=SearchRelevance(initial.keyword)
+    private suspend fun matchedPage(page:CatalogPage,term:String)=withContext(Dispatchers.Default) {
+        val matcher=SearchRelevance(term)
         page.copy(films=page.films.filter {
-            !it.isCatalogAction && !it.isCatalogFolder && matcher.score(it)>=515
+            !it.isCatalogAction && !it.isCatalogFolder && matcher.score(it)>0
         })
     }
 
@@ -120,7 +123,7 @@ internal class SearchBatch(
                 val result = withTimeoutOrNull(firstTimeoutMs) {
                     val more=secondary
                     if (more!=null && row.alternate.isNotEmpty()) {
-                        return@withTimeoutOrNull matchedPage(more(site,row.alternate,row.page,refresh))
+                        return@withTimeoutOrNull matchedPage(more(site,row.alternate,row.page,refresh),row.alternate)
                     }
                     val primary=query(site,row.page,refresh)
                     ensureActive()
@@ -128,10 +131,10 @@ internal class SearchBatch(
                         alternate==null || key !in broaden) return@withTimeoutOrNull primary
                     // Share both semaphores and the existing timeout. An empty answer
                     // is valid, a failed secondary attempt cannot turn it into an error.
-                    val remaining=minOf(2400L,13_500L-(clock()-started))
+                    val remaining=minOf(2400L,(firstTimeoutMs-500L)-(clock()-started))
                     if (remaining<750L) return@withTimeoutOrNull primary
                     val extra=try {
-                        withTimeoutOrNull(remaining) { matchedPage(more(site,alternate,1,refresh)) }
+                        withTimeoutOrNull(remaining) { matchedPage(more(site,alternate,1,refresh),alternate) }
                     } catch (error:Exception) {
                         currentCoroutineContext().ensureActive()
                         null
@@ -150,9 +153,14 @@ internal class SearchBatch(
             }
             var count = 0
             val phase = try {
-                val answer = if (site.requiresDirectory)
-                    components.getOrPut(site.componentId) { Semaphore(if (site.fromPeer) 1 else 2) }.withPermit { request() }
-                else request()
+                val answer = if (site.requiresDirectory) {
+                    val component = components.getOrPut(site.componentId) { Semaphore(if (site.fromPeer) 1 else 4) }
+                    if (site.isSpider && !site.script && !site.fromPeer && site.api.isNotBlank()) {
+                        apiLanes.getOrPut("${site.componentId}:${site.api}") { Semaphore(1) }.withPermit {
+                            component.withPermit { request() }
+                        }
+                    } else component.withPermit { request() }
+                } else request()
                 ensureActive()
                 if (answer == null) SearchPhase.Timeout else {
                     val add = answer.films.filter { seen.add(it.identity) }
@@ -169,6 +177,7 @@ internal class SearchBatch(
                 when (e) {
                     is BiliVerificationNeeded -> SearchPhase.Verify
                     is BiliPermissionProblem -> if (e.expired) SearchPhase.Expired else SearchPhase.Forbidden
+                    is DirectoryGapProblem -> if (e.gap == DirectoryGap.EMPTY_SEARCH) SearchPhase.Complete else SearchPhase.Failed
                     else -> SearchPhase.Failed
                 }
             }
@@ -204,21 +213,32 @@ internal fun matchesScope(site: String, scope: String, subset: Set<String>) =
 
 internal enum class SearchSort(val label: String) { Match("相关度"), Year("年份"), Sources("来源数量") }
 internal data class SearchFilter(val genre: String = "",val year: String = "",val area: String = "",
-                                 val sort: SearchSort = SearchSort.Match) {
-    val applied get() = genre.isNotEmpty() || year.isNotEmpty() || area.isNotEmpty() || sort != SearchSort.Match
-    fun groups(films: List<Film>,keyword: String): List<SearchGroup> {
-        val filtered = if (genre.isBlank() && year.isBlank() && area.isBlank()) films else films.filter {
+                                 val sort: SearchSort = SearchSort.Match,
+                                 val currentRepoOnly: Boolean = false) {
+    val applied get() = genre.isNotEmpty() || year.isNotEmpty() || area.isNotEmpty() || sort != SearchSort.Match || currentRepoOnly
+    fun groups(films: List<Film>,keyword: String): List<SearchGroup> = groups(films,keyword,emptySet(),"")
+    fun groups(films: List<Film>,keyword: String,preferredSites: Set<String>,selectedSite: String = ""): List<SearchGroup> {
+        val repoScoped = if (currentRepoOnly && preferredSites.isNotEmpty()) films.filter { it.site in preferredSites } else films
+        val filtered = if (genre.isBlank() && year.isBlank() && area.isBlank()) repoScoped else repoScoped.filter {
             (year.isBlank() || it.work.year == year) && (genre.isBlank() || it.genre == genre) &&
                 (area.isBlank() || it.work.region == area)
         }
         val matcher=SearchRelevance(keyword)
         // Compute once per result, outside the O(n log n) comparison loop.
-        val ordered=groupSearch(filtered).map { group -> group to group.choices.maxOf(matcher::score) }
-        val relevance=compareByDescending<Pair<SearchGroup,Int>> { it.second }
+        // Prioritize current-repository matches on default relevance ordering.
+        val ordered=groupSearch(filtered,preferredSites,selectedSite).map { group ->
+            val base = group.choices.maxOf(matcher::score)
+            val inCurrentRepo = preferredSites.isNotEmpty() && group.choices.any { it.site in preferredSites }
+            val inSelected = selectedSite.isNotEmpty() && group.choices.any { it.site == selectedSite }
+            Triple(group,base,if (inSelected) 2 else if (inCurrentRepo) 1 else 0)
+        }
+        val relevance=compareByDescending<Triple<SearchGroup,Int,Int>> { it.second / 100 }
+            .thenByDescending { it.third }
+            .thenByDescending { it.second }
         val comparator=when (sort) {
             SearchSort.Match -> relevance
-            SearchSort.Year -> compareByDescending<Pair<SearchGroup,Int>> { it.first.film.work.year }.then(relevance)
-            SearchSort.Sources -> compareByDescending<Pair<SearchGroup,Int>> { it.first.choices.size }.then(relevance)
+            SearchSort.Year -> compareByDescending<Triple<SearchGroup,Int,Int>> { it.first.film.work.year }.then(relevance)
+            SearchSort.Sources -> compareByDescending<Triple<SearchGroup,Int,Int>> { it.first.choices.size }.then(relevance)
         }
         return ordered.sortedWith(comparator).map { it.first }
     }

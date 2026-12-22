@@ -2,9 +2,16 @@ package cn.liuguang.cinema.ui
 
 import androidx.activity.compose.PredictiveBackHandler
 import androidx.compose.animation.*
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.SeekableTransitionState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.rememberTransition
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
+import androidx.compose.ui.graphics.BlurEffect
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.layout.layout
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -61,6 +68,37 @@ internal fun Modifier.pageInput(active: Boolean): Modifier = if (active) this el
 
 internal enum class ShellMotion(val direction: Int) { None(0), Peer(0), Forward(1), Backward(-1) }
 
+internal const val playerTransitionMs = 210
+internal const val parentRecedeDepth = .978f
+internal const val cardParentRecedeDepth = .958f
+
+internal fun playerMotionDuration(reduced: Boolean): Int = if (reduced) 0 else playerTransitionMs
+internal fun playerTransitionAlpha(progress: Float): Float = progress.coerceIn(0f, 1f)
+internal fun playerTransitionScale(progress: Float): Float = .985f + .015f * progress.coerceIn(0f, 1f)
+internal fun parentRecedeScale(progress: Float): Float = parentRecedeScale(progress, null)
+internal fun parentRecedeScale(progress: Float, style: TransitionStyle?): Float {
+    val depth = if (style == TransitionStyle.Card) cardParentRecedeDepth else parentRecedeDepth
+    return 1f - (1f - depth) * progress.coerceIn(0f, 1f)
+}
+internal fun parentRecedeShade(progress: Float): Float = parentRecedeShade(progress, null)
+internal fun parentRecedeShade(progress: Float, style: TransitionStyle?): Float {
+    val peak = when (style) {
+        TransitionStyle.Card -> .18f
+        TransitionStyle.Menu, TransitionStyle.Pill -> .14f
+        null -> .16f
+    }
+    return peak * progress.coerceIn(0f, 1f)
+}
+internal fun parentRecedeBlurDp(progress: Float, style: TransitionStyle?): Float {
+    val p = progress.coerceIn(0f, 1f)
+    val peak = when (style) {
+        TransitionStyle.Card -> 9.5f
+        TransitionStyle.Menu, TransitionStyle.Pill -> 5f
+        null -> 0f
+    }
+    return peak * p
+}
+
 internal fun shellMotion(from: Screen, fromDepth: Int, to: Screen, toDepth: Int, reduced: Boolean): ShellMotion = when {
     reduced || from == to || from == Screen.Player || to == Screen.Player -> ShellMotion.None
     fromDepth == toDepth -> ShellMotion.Peer
@@ -91,6 +129,30 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
             if (Screen.Player in model.stack) {
                 PlaybackService.instance.value?.let { it.persist(); it.player.pause() }
             } else model.endVideo()
+        }
+    }
+    // Keep the stage composed from entry through the last exit frame so the decoder
+    // surface is never recreated mid-transition. Reduced motion cuts immediately.
+    val playerPhase = remember { Animatable(if (player) 1f else 0f) }
+    var stageHeld by remember { mutableStateOf(player || inline) }
+    var browseHeld by remember { mutableStateOf(!player) }
+    LaunchedEffect(player, reduced, inline) {
+        if (reduced) {
+            playerPhase.snapTo(if (player) 1f else 0f)
+            stageHeld = player || inline
+            browseHeld = !player
+            return@LaunchedEffect
+        }
+        if (player) {
+            stageHeld = true
+            browseHeld = true
+            playerPhase.animateTo(1f, tween(playerTransitionMs, easing = pageEase))
+            browseHeld = false
+        } else {
+            browseHeld = true
+            if (playerPhase.value > 0f) playerPhase.animateTo(0f, tween(playerTransitionMs, easing = returnEase))
+            else playerPhase.snapTo(0f)
+            stageHeld = false
         }
     }
     val atRoot = model.stack.size == 1
@@ -136,6 +198,18 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
     }
     val seek = remember { SeekableTransitionState(destination) }
     val navigation = rememberTransition(seek,label="页面")
+    val shellNow = shellMotion(
+        navigation.currentState.page ?: root, navigation.currentState.depth,
+        navigation.targetState.page ?: root, navigation.targetState.depth, reduced)
+    val activeOrigin = navigation.targetState.origin ?: navigation.currentState.origin
+    val recedeStyle = activeOrigin?.style
+    // Bound to the exact same SeekableTransitionState as pageTravel so predictive back
+    // un-blurs and rises the background 1-to-1 with the user's finger.
+    val recede = navigation.animateFloat(transitionSpec = {
+        pageTiming(targetState.depth > 1, layout.tv, false, activeOrigin != null, recedeStyle)
+    }, label = "父页退让") { state ->
+        if (!reduced && !layout.tv && state.depth > 1) 1f else 0f
+    }
     val surface = LocalHeaderSurface.current
     if (player || (destination.page != null && navigation.currentState == destination &&
             navigation.targetState == destination)) SideEffect { surface?.top = model.screen }
@@ -303,7 +377,13 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
     }
     Box(Modifier.fillMaxSize().then(keyShortcuts).then(frame)) {
         if (!model.ready) CircularProgressIndicator(Modifier.align(Alignment.Center))
-        else if (!player) Row(Modifier.fillMaxSize()) {
+        else if (!player || browseHeld) Row(Modifier.fillMaxSize().graphicsLayer {
+            val phase = playerTransitionAlpha(playerPhase.value)
+            alpha = 1f - phase
+            val s = 1f - .012f * phase
+            scaleX = s
+            scaleY = s
+        }) {
             Column(Modifier.weight(1f).then(if(tvRoot && !tvHome) Modifier.padding(top=layout.tvBarHeight) else Modifier)) {
                 Box(Modifier.weight(1f)) {
                     Box(Modifier.fillMaxSize().onPlaced { menus.container = it }) {
@@ -312,24 +392,42 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
                         if (showRoot || keepRoot) {
                             CompositionLocalProvider(LocalTvFocus provides tvFocus,LocalDockHeight provides dockHeight,
                                 LocalMenuNavigation provides if (reduced) null else menus) {
-                                Box(Modifier.fillMaxSize().drawWithContent {
-                                    if (showRoot || keepMenuBacking) drawContent()
-                                }.then(backing).pageInput(atRoot)) {
-                                    val strip = remember { PageStrip(root) }
-                                    if (atRoot && navigation.currentState.depth == 1 && navigation.targetState.depth == 1) {
-                                        LaunchedEffect(strip,surface) {
-                                            snapshotFlow { strip.slide.foremost() }.collect { surface?.top = it }
+                                Box(Modifier.fillMaxSize().graphicsLayer {
+                                    val amount = if (reduced || layout.tv || shellNow == ShellMotion.Peer) 0f
+                                        else recede.value.coerceIn(0f, 1f)
+                                    val s = parentRecedeScale(amount, recedeStyle)
+                                    scaleX = s
+                                    scaleY = s
+                                    val blurPx = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S &&
+                                        (showRoot || keepMenuBacking) && amount > .005f) {
+                                        parentRecedeBlurDp(amount, recedeStyle).dp.toPx()
+                                    } else 0f
+                                    renderEffect = if (blurPx >= .5f) BlurEffect(blurPx, blurPx, TileMode.Clamp) else null
+                                }.drawWithContent {
+                                    drawContent()
+                                    val amount = if (reduced || layout.tv || shellNow == ShellMotion.Peer) 0f
+                                        else recede.value.coerceIn(0f, 1f)
+                                    if (amount > 0f) drawRect(Color.Black, alpha = parentRecedeShade(amount, recedeStyle))
+                                }) {
+                                    Box(Modifier.fillMaxSize().drawWithContent {
+                                        if (showRoot || keepMenuBacking) drawContent()
+                                    }.then(backing).pageInput(atRoot)) {
+                                        val strip = remember { PageStrip(root) }
+                                        if (atRoot && navigation.currentState.depth == 1 && navigation.targetState.depth == 1) {
+                                            LaunchedEffect(strip,surface) {
+                                                snapshotFlow { strip.slide.foremost() }.collect { surface?.top = it }
+                                            }
                                         }
+                                        JoinedPages(root,Screen.primary,Modifier.fillMaxSize().pageLayer(page),
+                                            enabled=atRoot,strip=strip,
+                                            retained=rememberPhoneTabs(model,strip,atRoot && !model.picker),
+                                            reduced=reduced,onSwipe={ next ->
+                                                if (model.stack.size == 1 && !model.picker) model.go(next)
+                                            }) { tab -> scene(tab,true) }
+                                        if (!theatre) Box(Modifier.align(Alignment.BottomCenter).onSizeChanged {
+                                            dockHeight.value = with(density) { it.height.toDp() }
+                                        }) { PhoneDock(model,page,strip) }
                                     }
-                                    JoinedPages(root,Screen.primary,Modifier.fillMaxSize().pageLayer(page),
-                                        enabled=atRoot,strip=strip,
-                                        retained=rememberPhoneTabs(model,strip,atRoot && !model.picker),
-                                        reduced=reduced,onSwipe={ next ->
-                                            if (model.stack.size == 1 && !model.picker) model.go(next)
-                                        }) { tab -> scene(tab,true) }
-                                    if (!theatre) Box(Modifier.align(Alignment.BottomCenter).onSizeChanged {
-                                        dockHeight.value = with(density) { it.height.toDp() }
-                                    }) { PhoneDock(model,page,strip) }
                                 }
                             }
                         }
@@ -386,6 +484,11 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
                             val screen = destination.page ?: return@AnimatedContent
                             if (fixedSettings && screen == Screen.Settings && destination.depth == 2)
                                 return@AnimatedContent
+                            // Keep the page beneath a freshly opened player visible while the
+                            // stage fades in. The player route itself has no scene content.
+                            val shown = if (screen == Screen.Player && player && browseHeld)
+                                model.stack.lastOrNull { it != Screen.Player } ?: screen
+                            else screen
                             val active = destination == navigation.targetState
                             val previous = navigation.currentState
                             val target = navigation.targetState
@@ -397,11 +500,11 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
                             val origin = destination.origin?.takeIf { it.parent == parent && motion != ShellMotion.Peer }
                             // Keep the same layer node through the settled frame. Reattaching
                             // it on Back forces the complete page display list to be recorded again.
-                            val reveal = Modifier.pageTravel(this,motion,peerDirection(from,to),origin,screen,parent,moving)
+                            val reveal = Modifier.pageTravel(this,motion,peerDirection(from,to),origin,shown,parent,moving)
                             CompositionLocalProvider(LocalTvFocus provides tvFocus,
                                 LocalMenuNavigation provides if (reduced) null else menus) {
-                                Box(Modifier.fillMaxSize().then(reveal).pageInput(active && screen == model.screen)) {
-                                    scene(screen,false)
+                                Box(Modifier.fillMaxSize().then(reveal).pageInput(active && shown == model.screen)) {
+                                    scene(shown,shown == root)
                                 }
                             }
                         }
@@ -413,9 +516,23 @@ internal fun peerDirection(from: Screen,to: Screen): Int =
         if (model.ready && tvRoot && tvFocus != null) {
             Box(if (tvHome) Modifier else safeFrame) { TvNavigation(model,tvFocus) }
         }
-        if (model.ready && (player || inline)) {
+        if (model.ready && (player || inline || stageHeld)) {
             val offset=if (dock) dockHeight.value.takeIf { it>0.dp } ?: 85.dp else 0.dp
-            VideoStage(model,activity,inline && !activity.inPip,offset)
+            val miniScale by animateFloatAsState(
+                if (inline && !player) 1f else if (player) 1f else .92f,
+                if (reduced) tween(0) else spring(dampingRatio = .82f, stiffness = Spring.StiffnessMediumLow),
+                label = "小窗缩放"
+            )
+            Box(Modifier.fillMaxSize().graphicsLayer {
+                val phase = playerTransitionAlpha(playerPhase.value)
+                val mini = inline && !player
+                alpha = if (mini) 1f else phase
+                val s = if (mini) miniScale else playerTransitionScale(phase)
+                scaleX = s
+                scaleY = s
+            }) {
+                VideoStage(model,activity,inline && !activity.inPip,offset)
+            }
         }
         if (model.picker) SourcePicker(model)
         if (model.promptTvPush) TvPushDialog(model)

@@ -393,10 +393,10 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         val retired = synchronized(spiders) {
             val count = active[spider] ?: return
             if (count > 1) active[spider] = count-1 else active.remove(spider)
-            if (spiders.size <= 8) return
+            if (spiders.size <= 32) return
             val idle = mutableListOf<Spider>()
             val iterator = spiders.values.iterator()
-            while (spiders.size > 8 && iterator.hasNext()) {
+            while (spiders.size > 32 && iterator.hasNext()) {
                 val value = iterator.next()
                 if (!active.containsKey(value)) {
                     iterator.remove()

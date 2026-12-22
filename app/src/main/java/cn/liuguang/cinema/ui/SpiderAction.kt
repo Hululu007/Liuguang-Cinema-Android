@@ -873,32 +873,23 @@ internal fun SpiderActionSheet(model: CinemaModel, request: SpiderActionRequest)
                 }
             }
             val loginSite = view.suggestedLogin
-            if (model.catalog.siteGrant(request.site) != null && !model.store.flag("private") &&
+            if (SiteAccounts.eligible(request.site) && !model.store.flag("private") &&
                 (loginSite != null || request.onAuthorized != null)) {
-                Action("管理本站账号",Icons.Outlined.VerifiedUser,enabled=!busy,modifier=Modifier.fillMaxWidth()) {
-                    model.managingSite = request.site
-                }
-            }
-            if (loginSite != null) {
-                HorizontalDivider(color = palette.outlineVariant.copy(.45f))
-                Text(
-                    "内置${loginSite.label}授权使用官方二维码和已校验客户端。登录后由你选择是否向本站授权，无痕时不复用。部分组件需要独立扫码。",
-                    style = typography.bodySmall,
-                    color = palette.onSurfaceVariant
-                )
-                Action(
-                    "使用内置${loginSite.label}授权",
-                    if (loginSite == LoginSite.BILI) Icons.Outlined.SmartDisplay else Icons.Outlined.Cloud,
-                    primary = view.fields.isEmpty() && view.options.isEmpty(),
-                    enabled = !busy,
-                    modifier = Modifier.fillMaxWidth()
-                ) {
-                    generation++
-                    activeJob?.cancel()
-                    busy = false
-                    error = ""
-                    endHandoff()
-                    authorization = loginSite
+                Action(if (loginSite != null) "应用统一授权 · 复用${loginSite.label}给当前仓库" else "应用统一账号授权（当前仓库）",
+                    Icons.Outlined.VerifiedUser,primary = view.fields.isEmpty() && view.options.isEmpty(),
+                    enabled=!busy,modifier=Modifier.fillMaxWidth()) {
+                    val savedRequest = request
+                    model.dismissSpiderAction()
+                    model.openUnifiedAuth(
+                        site = savedRequest.site,
+                        login = loginSite,
+                        title = savedRequest.title,
+                        onAuthorized = savedRequest.onAuthorized,
+                        onFallbackOriginal = {
+                            model.openSpiderAction(savedRequest.site,savedRequest.title,savedRequest.payload,
+                                savedRequest.initialResponse,bypassUnifiedAuth=true)
+                        }
+                    )
                 }
             }
             if (!view.terminal && view.fields.isEmpty() && view.options.isEmpty() && view.submitAction.isNotBlank()) {

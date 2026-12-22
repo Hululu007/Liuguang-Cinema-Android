@@ -49,8 +49,13 @@ final class DirectoryContext extends Application {
     }
     private final ThreadLocal<IReadPublic> cookieBridge = new ThreadLocal<>();
     void setCookieBridge(IReadPublic network) {
-        if (network == null || isolated) cookieBridge.remove();
-        else cookieBridge.set(network);
+        if (network == null || isolated) {
+            cookieBridge.remove();
+            com.github.catvod.utils.Path.setCredentialBridge(null);
+        } else {
+            cookieBridge.set(network);
+            com.github.catvod.utils.Path.setCredentialBridge(key -> mapped(key, false, null));
+        }
     }
     boolean hasCookieBridge() { return cookieBridge.get() != null; }
     private IReadPublic currentCookieBridge() {

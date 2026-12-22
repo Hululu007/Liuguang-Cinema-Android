@@ -26,6 +26,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.semantics.Role
@@ -332,18 +334,21 @@ private fun CloudFileCard(
         Triple(videos, audios, dirs)
     }
 
+    val tvEntry = remember { FocusRequester() }
+    if (layout.tv && loginPage == null) TvInitialFocus(tvEntry,account?.id ?: "empty")
     Column(Modifier.fillMaxSize().onPlaced { anchor.container = it }.pageInput(loginPage == null)) {
         Head(screen.title, { up() }) {
             if (account != null) {
                 Tool(if (searchOpen) Icons.Outlined.SearchOff else Icons.Outlined.Search,
-                    if (searchOpen) "收起搜索" else "搜索") {
+                    if (searchOpen) "收起搜索" else "搜索",
+                    Modifier.focusRequester(tvEntry)) {
                     if (searchOpen && term.isNotBlank()) navigate(pathIds, pathNames)
                     else searchOpen = !searchOpen
                 }
                 Tool(Icons.Outlined.Refresh, "刷新") { marker = ""; refresh++ }
             }
             if (!server) {
-                Tool(Icons.Outlined.Add, "添加账号") { choose = true }
+                Tool(Icons.Outlined.Add, "添加账号",if (account == null) Modifier.focusRequester(tvEntry) else Modifier) { choose = true }
             } else if (account != null) {
                 Tool(Icons.Outlined.Add, "添加服务器") { choose = true }
             }
@@ -486,9 +491,9 @@ private fun CloudFileCard(
                         item("root") {
                             val atRoot = pathIds.isEmpty() && term.isBlank()
                             Row(
-                                Modifier.clip(glassPill)
+                                Modifier.focusRing(glassPill).clip(glassPill)
                                     .background(if (atRoot) palette.primaryContainer else Color.Transparent)
-                                    .clickable { if (!atRoot) navigate(emptyList(), emptyList()) }
+                                    .clickable(role=Role.Button) { if (!atRoot) navigate(emptyList(), emptyList()) }
                                     .padding(horizontal = 10.dp, vertical = 5.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -502,9 +507,9 @@ private fun CloudFileCard(
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
                                 Icon(Icons.AutoMirrored.Outlined.KeyboardArrowRight, null, Modifier.size(15.dp), tint = palette.onSurfaceVariant.copy(.65f))
                                 Box(
-                                    Modifier.clip(glassPill)
+                                    Modifier.focusRing(glassPill).clip(glassPill)
                                         .background(if (isLast) palette.primaryContainer else Color.Transparent)
-                                        .clickable { if (!isLast) navigate(pathIds.take(idx + 1), pathNames.take(idx + 1)) }
+                                        .clickable(role=Role.Button) { if (!isLast) navigate(pathIds.take(idx + 1), pathNames.take(idx + 1)) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
                                     Text(seg, style = typography.labelMedium, color = if (isLast) palette.secondary else palette.onSurfaceVariant, maxLines = 1)
@@ -523,7 +528,7 @@ private fun CloudFileCard(
                         }
                     }
                     if (pathIds.isNotEmpty() || term.isNotBlank()) {
-                        TextButton({ up() }, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
+                        TextButton({ up() }, Modifier.focusRing(controlRadius), contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)) {
                             Text("上一级", style = typography.labelMedium)
                         }
                     }
@@ -546,6 +551,7 @@ private fun CloudFileCard(
                     }
                     TextButton(
                         { sortKind = (sortKind + 1) % 3 },
+                        Modifier.focusRing(controlRadius),
                         contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp)
                     ) {
                         Icon(Icons.AutoMirrored.Outlined.Sort, null, Modifier.size(16.dp))

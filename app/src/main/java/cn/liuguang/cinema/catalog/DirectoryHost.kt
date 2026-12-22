@@ -34,7 +34,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
     private val folder = File(context.noBackupFilesDir, "directories").apply { mkdirs() }
     internal val accounts = SiteAccounts(store)
     private val sessions = DirectorySessions(context)
-    private val scripts = Semaphore(2)
+    private val scripts = Semaphore(6)
     private val verify = Semaphore(3)
     private fun grant(site: Site) = site.componentId
     private data class VerifiedStamp(val length: Long, val modified: Long, val hasNative: Boolean)
@@ -257,10 +257,14 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         // current preference may select a public fallback, never site JSON.
         val dns = if (native) Net.lookup.provider else "system"
         query.put("_directoryDns",dns)
-        val interactive = native && intentWindow?.local == true && DirectoryForeground.available() &&
-            (site.needsWindow(operation,query.optString("flag")) || operation == "detail" && intentWindow.form)
+        val foreground = native && intentWindow?.local == true && DirectoryForeground.available()
+        val interactive = foreground &&
+            (site.needsWindow(operation,query.optString("flag")) || operation == "detail" && intentWindow?.form == true)
+        val lazyWindow = foreground && !interactive && operation == "player"
+        val windowed = interactive || lazyWindow
         // Never accept a capability from component data.
         query.remove("_window")
+        query.remove("_windowLazy")
         query.remove("_cookieMap")
         val privateMode = store.flag("private")
         val bindings = if (native && !privateMode) accounts.bindings(site,file.name) else emptyList()
@@ -299,21 +303,24 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         while (true) {
             var attemptToken: String? = null
             try {
-                val result = sessions.use(key,stamp,privateMode,native = native,interactive = interactive,
+                val result = sessions.use(key,stamp,privateMode,native = native,interactive = windowed,
                     api = site.api,optionGroup = optionGroup) { remote,token ->
                     attemptToken = token
                     checkAccount()
-                    val window = if (interactive) java.util.UUID.randomUUID().toString() else ""
-                    if (interactive) query.put("_window",window)
+                    val window = if (windowed) java.util.UUID.randomUUID().toString() else ""
+                    if (windowed) {
+                        query.put("_window",window)
+                        if (lazyWindow) query.put("_windowLazy",true)
+                    }
                     val input = query.put("session",token).put("jar",file.name).toString()
                     if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
                     currentCoroutineContext().ensureActive()
-                    withTimeoutOrNull(if (interactive) 185_000L else 21_000L) {
+                    withTimeoutOrNull(if (windowed) 185_000L else 21_000L) {
                         val mapped = if (bindings.isEmpty()) null else SiteCookieCall(accounts,store,bindings,
-                            interactive,query.optString("op") == "player",query.optString("value"),
+                            windowed,query.optString("op") == "player",query.optString("value"),
                             currentCoroutineContext()[SiteMediaCapture],
                             if (operation == "search") query.optInt("page") else 0)
-                        exchange(remote,token,file,input,window,site.name,mapped, if (interactive)
+                        exchange(remote,token,file,input,window,site.name,mapped, if (windowed)
                             cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(query.optString("flag")) else null,payload,
                             if (native && payload != null) currentCoroutineContext()[ProxyStream] else null,settings,
                             once) {
@@ -326,7 +333,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 }
                 checkAccount()
                 val op = query.optString("op")
-                if (interactive && result == DirectoryDetailResult.CLOSED && op in setOf("detail","action","player"))
+                if (windowed && result == DirectoryDetailResult.CLOSED && op in setOf("detail","action","player"))
                     throw DirectoryDismissed()
                 if (op == "detail") {
                     if (result == DirectoryDetailResult.EMPTY) {
@@ -447,7 +454,8 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         val pendingSettings = java.util.concurrent.atomic.AtomicReference<String?>()
         val bootstrap = DirectoryBootstrapWatch()
         val requestId = window.ifEmpty { java.util.UUID.randomUUID().toString() }
-        val deadline = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime() + 21_000L)
+        val deadline = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime() +
+            if (window.isNotEmpty()) 185_000L else 21_000L)
         var completed = false
         // Ownership lives in the host process. Neither account material nor a
         // free-form notification message crosses the directory Binder interface.
@@ -544,7 +552,8 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                             } else {
                                 require(safe.values.none { it.hasSiteMarker() })
                                 Net.exchange(address, verb, safe, body, 8 * 1024 * 1024,
-                                    publicOnly = true, timeoutSeconds = 12, allowAnyPort = true, follow = !action,
+                                    publicOnly = true, timeoutSeconds = 12, allowAnyPort = true,
+                                    follow = verb in setOf("GET","HEAD") || !action,
                                     singleAttempt = action || verb !in setOf("GET","HEAD"))
                             }
                             val wire = DirectoryWire.encode(result.code, "", result.url, result.headers, result.bytes)

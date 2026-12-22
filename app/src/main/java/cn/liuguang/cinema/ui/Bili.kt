@@ -17,6 +17,8 @@ import androidx.compose.runtime.*
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
@@ -140,12 +142,14 @@ internal object BiliPreferences {
     val light = LocalDaylight.current
     val biliAccent = Color(0xfffb7299)
     val glassLight = LocalGlass.current.light
+    val tvEntry = remember { FocusRequester() }
+    if (layout.tv) TvInitialFocus(tvEntry,session.id)
     Column(Modifier.fillMaxSize()) {
         Head("收藏和追番", back) {
-            Tool(Icons.Outlined.Tune, "播放偏好") { sort = true }
+            Tool(Icons.Outlined.Tune, "播放偏好", Modifier.focusRequester(tvEntry)) { sort = true }
             Tool(Icons.Outlined.Refresh,"刷新") {
                 BiliClient.clearCache()
-                model.catalog.clearLookupCache()
+                model.catalog.clearLookupCache(keepVerification=true)
                 if (tab == 0) folderRefresh++
                 reset()
             }
@@ -243,7 +247,7 @@ internal object BiliPreferences {
                     }
                 }
                 Row(
-                    Modifier.fillMaxWidth().clip(glassPill).glass(glassPill, Optic.Control)
+                    Modifier.fillMaxWidth().focusRing(glassPill).clip(glassPill).glass(glassPill, Optic.Control)
                         .padding(start = 14.dp, end = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(6.dp)

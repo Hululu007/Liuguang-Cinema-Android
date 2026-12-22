@@ -255,6 +255,32 @@ class LinkInteropTest {
         assertNotNull("Return to the code if it was never delivered", attempt.codeForChallenge())
     }
 
+    @Test fun pollAndRefreshHandlesKeepTheirExactCommand() {
+        val view = cn.liuguang.cinema.ui.SpiderActionModel(
+            type = "form",
+            title = "登录表单",
+            submitAction = """{"actionId":"submit"}""",
+            pollAction = "poll-status",
+            refreshAction = "refresh-status"
+        )
+        val values = mapOf("code" to "123456")
+        assertEquals("poll-status",LinkedInteraction.actionCommand("poll-status",view,true,values))
+        assertEquals("refresh-status",LinkedInteraction.actionCommand("refresh-status",view,true,values))
+        val submitted = LinkedInteraction.actionCommand("submit",view,false,values)
+        assertTrue(submitted.contains("\"actionId\":\"submit\""))
+        assertTrue(submitted.contains("\"code\":\"123456\""))
+        assertEquals("raw-command",LinkedInteraction.actionCommand("raw-command",null,false,values))
+    }
+
+    @Test fun missingPairingClearsEnabledFlagAndReportsStatus() {
+        var enabled = true
+        var status = ""
+        LinkService.clearMissingTarget({ enabled = it }, { status = it })
+        assertFalse(enabled)
+        assertEquals(LinkService.MISSING_TARGET_STATUS,status)
+        assertTrue(status.startsWith("配对未完成"))
+    }
+
     @Test fun windowsSession() {
         val dir = System.getenv("CINEMA_LINK_TEST_DIR")
         assumeTrue("An explicit Windows fixture is required", !dir.isNullOrEmpty())

@@ -1,6 +1,9 @@
 package cn.liuguang.cinema.ui
 
 import android.app.Activity
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -63,11 +66,23 @@ internal val LocalFold = compositionLocalOf<Fold?> { null }
     val full = LocalLayout.current
     val split = fold?.takeIf { !model.showing(Screen.Player) && model.ready }
     val pane = split?.area(full) ?: full
+    val reduced = full.reduce
+    val motion = tween<androidx.compose.ui.unit.Dp>(
+        if (reduced) 0 else 240,
+        easing = if (split != null) pageEase else returnEase
+    )
+    val shiftStart by animateDpAsState(split?.takeIf { it.vertical }?.end ?: 0.dp, motion, label = "分栏起点")
+    val shiftTop by animateDpAsState(split?.takeIf { !it.vertical }?.end ?: 0.dp, motion, label = "分栏顶距")
     CompositionLocalProvider(LocalFold provides fold) {
         Box(Modifier.fillMaxSize()) {
-            if (split != null) CompanionPane(model,split)
-            val size = Modifier.secondPane(split)
-            Box(size.testTag("window-pane").consumeWindowInsets(when {
+            Crossfade(
+                targetState = split,
+                animationSpec = tween(if (reduced) 0 else 240, easing = pageEase),
+                label = "分栏"
+            ) { current ->
+                if (current != null) CompanionPane(model, current)
+            }
+            Box(Modifier.fillMaxSize().padding(start = shiftStart, top = shiftTop).testTag("window-pane").consumeWindowInsets(when {
                 split == null -> WindowInsets(0)
                 split.vertical -> WindowInsets.safeDrawing.only(WindowInsetsSides.Start)
                 else -> WindowInsets.safeDrawing.only(WindowInsetsSides.Top)

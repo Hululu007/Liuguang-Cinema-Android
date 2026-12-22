@@ -73,16 +73,34 @@ internal class LinkedMedia(
             tickets[key]?.takeIf { it.site === site && now() - it.touched in 0 until LinkedPlayback.LIFETIME }
         } ?: throw UserProblem("expired")
         verify(site,track.item,track.revision)
-        if (offset + count > requireNotNull(track.version.size)) throw UserProblem("unsupported")
-        val part = load(track.item,offset,count,track)
+        val versionSize = requireNotNull(track.version.size)
+        if (offset + count > versionSize) throw UserProblem("unsupported")
+        val part = try { load(track.item,offset,count,track) }
+        catch (_: StaleMedia) {
+            invalidate(key,track)
+            throw UserProblem("expired")
+        }
         currentCoroutineContext().ensureActive()
         verify(site,track.item,track.revision)
+        val total = part.version.size ?: -1L
+        if (!consistentBlock(offset,count,versionSize,total,part.bytes.size)) {
+            invalidate(key,track)
+            if (total != versionSize) throw UserProblem("expired")
+            throw UserProblem("media")
+        }
         synchronized(tickets) {
             if (tickets[key] !== track) throw UserProblem("expired")
             track.touched = now()
         }
         Packet(this@LinkedMedia,track,key,offset,part.bytes,null)
     }
+
+    private fun invalidate(key: String, track: Track) {
+        synchronized(tickets) { if (tickets[key] === track) tickets.remove(key) }
+    }
+
+    /** A shortened/replaced file invalidates the whole range handle immediately. */
+    private class StaleMedia : java.net.ProtocolException("Stale media")
 
     // Only a locally constructed, unchanged media envelope may bypass the
     // general metadata text scanner. A component's JSON never has this type.
@@ -116,8 +134,10 @@ internal class LinkedMedia(
         val http = MediaNetwork.catalogHttp(item,catalog,probe=okhttp3.Interceptor { chain ->
             val response = chain.proceed(chain.request())
             try {
+                if (previous != null && response.code == 416) throw StaleMedia()
                 val span = CloudByteRange.from(response)
                 val type = response.header("Content-Type").orEmpty().substringBefore(';').trim().lowercase()
+                if (previous != null && span.total != previous.version.size) throw StaleMedia()
                 if (span.first != offset || span.last != minOf(last,span.total-1) || span.total !in 16..MAX_SIZE ||
                     type.startsWith("text/") || listOf("json","html","xml","mpegurl","javascript").any(type::contains))
                     throw java.net.ProtocolException("Unexpected media range")
@@ -131,15 +151,20 @@ internal class LinkedMedia(
         val call: Call = http.newCall(input)
         call.timeout().timeout(17,TimeUnit.SECONDS)
         val (redirect,result) = try { Net.run { call.fetch(count) } }
+            catch (ex: StaleMedia) { throw ex }
             catch (_: java.net.ProtocolException) { throw UserProblem("media") }
         val total = result.headers["Content-Range"]?.substringAfterLast('/')?.toLongOrNull()
             ?: throw UserProblem("media")
-        if (redirect || result.bytes.size.toLong() != minOf(total-offset,count.toLong())) throw UserProblem("media")
+        if (previous != null) {
+            if (redirect || !consistentBlock(offset,count,previous.version.size ?: -1L,total,result.bytes.size))
+                throw StaleMedia()
+        } else if (redirect || total < offset ||
+            result.bytes.size.toLong() != minOf(total-offset,count.toLong())) throw UserProblem("media")
         val version = CloudRangeProxy.Probe(size=total,partial=true,etag=result.headers["ETag"],
             modified=result.headers["Last-Modified"])
         val destination = result.url.sha256()
         if (previous != null && (previous.version.validator != version.validator ||
-            version.validator == null && previous.destination != destination)) throw UserProblem("expired")
+            version.validator == null && previous.destination != destination)) throw StaleMedia()
         return Block(version,destination,result.bytes)
     }
 
@@ -147,6 +172,10 @@ internal class LinkedMedia(
         const val OPEN = 64 * 1024
         const val LIMIT = 384 * 1024
         const val MAX_SIZE = 8L * 1024 * 1024 * 1024 * 1024
+        internal fun consistentBlock(offset: Long, count: Int, versionSize: Long,
+                                     total: Long, bytes: Int): Boolean =
+            offset >= 0L && count > 0 && versionSize >= count && offset <= versionSize - count &&
+                total == versionSize && bytes == count
         fun window(fields: Map<String,String>): Pair<Long,Int> {
             fun number(name: String): Long {
                 val raw = fields[name] ?: throw UserProblem("unsupported")

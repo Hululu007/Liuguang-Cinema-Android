@@ -3,6 +3,7 @@ package cn.liuguang.cinema.catalog
 import cn.liuguang.cinema.data.*
 import java.net.URLDecoder
 import java.net.URLEncoder
+import java.nio.charset.Charset
 import java.util.Base64
 import java.util.concurrent.ConcurrentHashMap
 import org.json.JSONArray
@@ -80,9 +81,23 @@ object XbpqEngine {
 
     private fun JSONObject.hasField(vararg names: String): Boolean = names.any { has(it) && text(it).isNotBlank() }
 
-    private fun substitute(template: String, key: String, page: Int, id: String, filters: Map<String, String>): String {
-        val encodedKey = URLEncoder.encode(key, "UTF-8").replace("+", "%20")
-        val encodedId = URLEncoder.encode(id, "UTF-8").replace("+", "%20")
+    private fun charsetOf(rule: JSONObject): Charset {
+        val raw = rule.field("charset", "编码", "encoding").lowercase()
+        return when (raw) {
+            "", "utf-8", "utf8" -> Charsets.UTF_8
+            "gb2312", "gbk", "gb18030", "gb-2312", "cp936" -> Charset.forName("GB18030")
+            "big5" -> if (Charset.isSupported("Big5")) Charset.forName("Big5") else Charsets.UTF_8
+            else -> runCatching { Charset.forName(raw) }.getOrDefault(Charsets.UTF_8)
+        }
+    }
+
+    private fun encodeParam(value: String, charset: Charset): String =
+        URLEncoder.encode(value, charset.name()).replace("+", "%20")
+
+    private fun substitute(template: String, key: String, page: Int, id: String, filters: Map<String, String>,
+                           charset: Charset = Charsets.UTF_8, encodeTokens: Boolean = true): String {
+        val encodedKey = if (encodeTokens) encodeParam(key, charset) else key
+        val encodedId = if (encodeTokens) encodeParam(id, charset) else id
         var out = template
             .replace("**", encodedKey)
             .replace("{wd}", encodedKey)
@@ -105,6 +120,17 @@ object XbpqEngine {
         }
         return out
     }
+
+    private fun encodeFormTemplate(template: String, key: String, page: Int, id: String,
+                                   filters: Map<String, String>, charset: Charset): String =
+        template.split('&').joinToString("&") { part ->
+            val rawName = part.substringBefore('=')
+            val named = '=' in part
+            val rawValue = if (named) part.substringAfter('=') else ""
+            val name = encodeParam(substitute(rawName, key, page, id, filters, charset, encodeTokens = false), charset)
+            if (!named) name else name + "=" +
+                encodeParam(substitute(rawValue, key, page, id, filters, charset, encodeTokens = false), charset)
+        }
 
     private fun charsetHint(bytes: ByteArray, contentType: String, rule: JSONObject): String {
         val explicit = rule.field("charset", "编码", "encoding")
@@ -135,7 +161,8 @@ object XbpqEngine {
 
     private suspend fun fetch(site: Site, rule: JSONObject, url: String, key: String = "", page: Int = 1,
                               id: String = "", filters: Map<String, String> = emptyMap(), timeout: Long = 12): Fetched {
-        val address = substitute(url, key, page, id, filters).let { value ->
+        val charset = charsetOf(rule)
+        val address = substitute(url, key, page, id, filters, charset).let { value ->
             when {
                 value.startsWith("http://", true) || value.startsWith("https://", true) -> value
                 value.startsWith("//") -> "https:" + value
@@ -145,42 +172,67 @@ object XbpqEngine {
         }
         if (!address.web()) throw UserProblem("站点地址不可用，请检查仓库规则")
         val (headers, methodHint) = fragmentPolicy(rule, site)
-        val globalPost = rule.opt("post")?.takeUnless { it == JSONObject.NULL || it == false }
-        val searchPost = rule.opt("搜索post")?.takeUnless { it == JSONObject.NULL || it == false }
-            ?: rule.opt("搜索POST")?.takeUnless { it == JSONObject.NULL || it == false }
-        val isSearch = key.isNotEmpty()
-        val postConfig = if (isSearch) searchPost ?: globalPost else globalPost
-        val method = when {
-            isSearch && (rule.optBoolean("searchPost") || searchPost != null || globalPost != null || methodHint.equals("POST", true)) -> "POST"
-            !isSearch && methodHint.equals("POST", true) -> "POST"
-            else -> "GET"
+        fun present(value: Any?): Boolean = value != null && value != JSONObject.NULL && value != false &&
+            !(value is String && value.isBlank())
+        val globalPost = rule.opt("post")?.takeIf { present(it) }
+        val searchPost = listOf("搜索post", "搜索POST", "searchPost").firstNotNullOfOrNull { name ->
+            rule.opt(name)?.takeIf { present(it) }
         }
+        val postData = rule.opt("postData")?.takeIf { present(it) }
+        val searchData = rule.opt("searchData")?.takeIf { present(it) }
+        val isSearch = key.isNotEmpty()
+        val postConfig = if (isSearch) searchPost ?: searchData ?: globalPost ?: postData
+        else globalPost ?: postData
+        val method = if (methodHint.equals("POST", true) || postConfig != null ||
+            isSearch && rule.optBoolean("searchPost")) "POST" else "GET"
         var body: String? = null
         var requestHeaders = headers
         if (method == "POST") {
-            val contentType = rule.field("contentType", "Content-Type").ifBlank {
-                if (postConfig is JSONObject) "application/x-www-form-urlencoded" else "application/x-www-form-urlencoded"
-            }
+            val contentType = rule.field("contentType").ifBlank {
+                requestHeaders.entries.firstOrNull { it.key.equals("Content-Type", true) }?.value.orEmpty()
+            }.ifBlank { "application/x-www-form-urlencoded" }
             if (!requestHeaders.keys.any { it.equals("Content-Type", true) }) requestHeaders = requestHeaders + ("Content-Type" to contentType)
+            fun form(): Boolean = !contentType.contains("json", true) && !contentType.contains("xml", true)
             body = when (val config = postConfig) {
                 is Boolean -> null
-                is JSONObject -> config.keys().asSequence().joinToString("&") { name ->
+                is JSONObject -> if (form()) config.keys().asSequence().joinToString("&") { name ->
                     val raw = config.optString(name)
-                    val value = substitute(raw, key, page, id, filters)
-                    URLEncoder.encode(name, "UTF-8") + "=" + value
-                }
-                is JSONArray -> (0 until config.length()).mapNotNull { index ->
+                    val value = substitute(raw, key, page, id, filters, charset, encodeTokens = false)
+                    encodeParam(name, charset) + "=" + encodeParam(value, charset)
+                } else JSONObject().apply {
+                    config.keys().forEach { name ->
+                        val raw = config.opt(name)
+                        put(name, if (raw is String)
+                            substitute(raw, key, page, id, filters, charset, encodeTokens = false) else raw)
+                    }
+                }.toString()
+                is JSONArray -> if (form()) (0 until config.length()).mapNotNull { index ->
                     val row = config.optJSONObject(index) ?: return@mapNotNull null
                     val name = row.field("name", "key", "k")
                     val raw = row.field("value", "v", "val")
-                    URLEncoder.encode(name, "UTF-8") + "=" + substitute(raw, key, page, id, filters)
-                }.joinToString("&")
-                is String -> substitute(config, key, page, id, filters)
-                else -> rule.field("postData", "searchData").let { substitute(it, key, page, id, filters) }
+                    val value = substitute(raw, key, page, id, filters, charset, encodeTokens = false)
+                    encodeParam(name, charset) + "=" + encodeParam(value, charset)
+                }.joinToString("&") else config.toString()
+                is String -> when {
+                    config.trimStart().startsWith("{") || config.trimStart().startsWith("[") ->
+                        substitute(config, key, page, id, filters, charset, encodeTokens = false)
+                    form() -> encodeFormTemplate(config, key, page, id, filters, charset)
+                    else -> substitute(config, key, page, id, filters, charset, encodeTokens = false)
+                }
+                else -> rule.field(if (isSearch) "searchData" else "postData", if (isSearch) "postData" else "searchData")
+                    .let { value ->
+                        when {
+                            value.isEmpty() -> ""
+                            value.trimStart().startsWith("{") || value.trimStart().startsWith("[") ->
+                                substitute(value, key, page, id, filters, charset, encodeTokens = false)
+                            form() -> encodeFormTemplate(value, key, page, id, filters, charset)
+                            else -> substitute(value, key, page, id, filters, charset, encodeTokens = false)
+                        }
+                    }
             }
-            if (body.isNullOrEmpty() && key.isNotEmpty()) body = "wd=" + URLEncoder.encode(key, "UTF-8")
+            if (body.isNullOrEmpty() && key.isNotEmpty()) body = "wd=" + encodeParam(key, charset)
         }
-        val response = Net.exchange(address, method, requestHeaders, body?.toByteArray(Charsets.UTF_8),
+        val response = Net.exchange(address, method, requestHeaders, body?.toByteArray(charset),
             6 * 1024 * 1024, publicOnly = site.publicOnly, timeoutSeconds = timeout.coerceIn(2, 30),
             allowAnyPort = true)
         if (response.code !in 200..399) throw UserProblem("站点返回 HTTP ${response.code}")
@@ -644,6 +696,7 @@ object XbpqEngine {
     private suspend fun appQuery(site: Site, rule: JSONObject, request: CatalogRequest): CatalogPage? {
         val base = appBase(site, rule)
         if (base.isBlank()) return null
+        val charset = charsetOf(rule)
         val endpoint = { key: String -> rule.field(key).let { raw ->
             when {
                 raw.isBlank() -> base
@@ -663,7 +716,7 @@ object XbpqEngine {
         fun attach(url: String, params: Map<String, String>): String {
             val separator = if (url.contains('?')) '&' else '?'
             return url + separator + params.entries.joinToString("&") {
-                URLEncoder.encode(it.key, "UTF-8") + "=" + URLEncoder.encode(it.value, "UTF-8")
+                encodeParam(it.key, charset) + "=" + encodeParam(it.value, charset)
             }
         }
         return when (request.op) {
@@ -671,17 +724,17 @@ object XbpqEngine {
                 .recoverCatching { read(base) }.getOrNull()
             "category" -> runCatching {
                 val target = rule.field("categoryUrl", "cateUrl", "分类url")
-                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), "", request.page, request.value, request.filters))
+                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), "", request.page, request.value, request.filters, charset))
                 else read(attach(base, mapOf("ac" to "videolist", "t" to request.value, "pg" to request.page.toString())))
             }.getOrNull()
             "search" -> runCatching {
                 val target = rule.field("searchUrl", "搜索url")
-                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), request.value, request.page, "", request.filters))
+                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), request.value, request.page, "", request.filters, charset))
                 else read(attach(base, mapOf("ac" to "videolist", "wd" to request.value, "pg" to request.page.toString())))
             }.getOrNull()
             "detail" -> runCatching {
                 val target = rule.field("detailUrl", "详情url")
-                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), "", 1, request.value, request.filters))
+                if (target.isNotBlank()) read(substitute(absoluteUrl(base, target), "", 1, request.value, request.filters, charset))
                 else read(attach(base, mapOf("ac" to "detail", "ids" to request.value)))
             }.getOrNull()
             else -> null
@@ -691,7 +744,7 @@ object XbpqEngine {
     private fun detailUrl(rule: JSONObject, filmId: String, page: Int, filters: Map<String, String>): String {
         val template = rule.field("detailUrl", "详情url", "详情链接")
         if (template.isNotBlank()) {
-            val value = substitute(template, "", page, filmId, filters)
+            val value = substitute(template, "", page, filmId, filters, charsetOf(rule))
             return absoluteUrl(rule.field("homeUrl", "主页url", "host").ifBlank { rule.field("url") }, value)
         }
         return filmId
@@ -700,14 +753,14 @@ object XbpqEngine {
     private fun categoryUrl(rule: JSONObject, category: String, page: Int, filters: Map<String, String>): String {
         val template = rule.field("分类url", "cateUrl", "categoryUrl", "url", "类别url")
         if (template.isBlank()) return ""
-        val value = substitute(template, "", page, category, filters)
+        val value = substitute(template, "", page, category, filters, charsetOf(rule))
         return absoluteUrl(rule.field("homeUrl", "主页url", "host"), value)
     }
 
     private fun searchUrl(rule: JSONObject, key: String, page: Int, filters: Map<String, String>): String {
         val template = rule.field("搜索url", "searchUrl", "搜索地址")
         if (template.isBlank()) return ""
-        val value = substitute(template, key, page, "", filters)
+        val value = substitute(template, key, page, "", filters, charsetOf(rule))
         return absoluteUrl(rule.field("homeUrl", "主页url", "host"), value)
     }
 

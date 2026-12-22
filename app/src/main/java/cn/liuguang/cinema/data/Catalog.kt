@@ -74,6 +74,25 @@ class Catalog(context: Context, private val store: Vault) {
         accountChanged(login)
     }
 
+    @Synchronized internal fun grantRepositoryAccount(repo: Repository, login: LoginSite, shared: Boolean,
+                                                      expected: Long, expectedAccess: Long): Int {
+        val currentRepo = entries.value.firstOrNull { it.origin == repo.origin }
+            ?: throw UserProblem("仓库已变化，请重新打开")
+        val eligible = currentRepo.sites.filter { SiteAccounts.eligible(it) }
+        val digests = eligible.mapNotNull { candidate ->
+            siteGrant(candidate)?.let { candidate.hash to it }
+        }.toMap()
+        val count = siteAccounts.configureRepository(currentRepo.origin,eligible,digests,login,shared,expected,expectedAccess)
+        accountChanged(login)
+        return count
+    }
+
+    @Synchronized internal fun detachRepositoryAccount(repo: Repository, login: LoginSite, expectedAccess: Long) {
+        val currentRepo = entries.value.firstOrNull { it.origin == repo.origin } ?: repo
+        siteAccounts.detachRepository(currentRepo.origin,currentRepo.sites,login,expectedAccess)
+        accountChanged(login)
+    }
+
     private suspend fun refreshSiteAccount(site: Site) {
         if (!SiteAccounts.eligible(site) || store.string(SiteAccounts.KEY).isEmpty() || store.flag("private")) return
         val jar = siteGrant(site) ?: return

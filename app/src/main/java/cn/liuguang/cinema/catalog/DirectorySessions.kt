@@ -20,7 +20,7 @@ internal class DirectorySessions(private val context: Context) {
     private val limit = 8
     private val slots = Semaphore(limit)
     private val locks = Array(127) { Mutex() }
-    private val byComponent = Array(59) { Semaphore(3) }
+    private val byComponent = Array(59) { Semaphore(4) }
     private val live = LinkedHashMap<String,Connection>(limit,1f,true)
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile var revision = 0L

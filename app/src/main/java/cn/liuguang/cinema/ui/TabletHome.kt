@@ -107,7 +107,7 @@ import cn.liuguang.cinema.data.*
                                 item("history") { Section("继续观看",action="全部") { model.go(Screen.History) } }
                                 items(history,key={ "last."+it.identity }) { film ->
                                     val resume = remember(revision,film.identity) { model.store.resume(film) }
-                                    Row(Modifier.fillMaxWidth().focusRing().clip(radius).clickable { model.open(film,playNow=true) },
+                                    Row(Modifier.fillMaxWidth().focusRing().clip(radius).filmAction("继续播放") { model.open(film,playNow=true) },
                                         horizontalArrangement = Arrangement.spacedBy(10.dp),verticalAlignment = Alignment.CenterVertically) {
                                         Artwork(film,true,Modifier.width(96.dp).aspectRatio(1.65f))
                                         Column(Modifier.weight(1f)) {

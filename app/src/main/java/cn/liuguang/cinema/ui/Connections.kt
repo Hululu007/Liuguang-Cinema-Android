@@ -117,7 +117,7 @@ import kotlinx.coroutines.withContext
                     }
                     Text("每行一条仓库链接。电脑同步的组件和曾撤销授权的组件需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
                     if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
-                    if (model.busy) TextButton({ model.cancelImport() }) { Text("取消") }
+                    if (model.busy) TextButton({ model.cancelImport() },Modifier.focusRing(controlRadius)) { Text("取消") }
                 }
             }
             if (pending.isNotEmpty()) item {
@@ -171,7 +171,7 @@ import kotlinx.coroutines.withContext
                         if ((site.requiresDirectory || site.type == 4) && authorized) {
                             FlowRow(Modifier.padding(horizontal = 8.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 if (SiteAccounts.eligible(site) && !model.store.flag("private"))
-                                    TextButton({ model.managingSite = site }) { Text("本站账号") }
+                                    TextButton({ model.openUnifiedAuth(site) },Modifier.focusRing(controlRadius)) { Text("仓库授权") }
                                 if (!site.fromPeer && !model.store.flag("private")) {
                                     val shared = model.catalog.actionsShared(site)
                                     TextButton({
@@ -183,7 +183,7 @@ import kotlinx.coroutines.withContext
                                             if (scope == null) model.alert("请先绑定电脑并允许共享本站目录")
                                             else interaction = site to scope
                                         }
-                                    }) { Text(if (shared) "关闭电脑交互" else "允许电脑交互") }
+                                    },Modifier.focusRing(controlRadius)) { Text(if (shared) "关闭电脑交互" else "允许电脑交互") }
                                     val relaying = model.catalog.relayShared(site)
                                     TextButton({
                                         if (relaying) {
@@ -194,14 +194,14 @@ import kotlinx.coroutines.withContext
                                             if (scope == null) model.alert("请先绑定电脑并允许共享本站目录")
                                             else relay = site to scope
                                         }
-                                    }) { Text(if (relaying) "关闭媒体转发" else "允许媒体转发") }
+                                    },Modifier.focusRing(controlRadius)) { Text(if (relaying) "关闭媒体转发" else "允许媒体转发") }
                                 }
-                                if (site.requiresDirectory) TextButton({ model.prepareDirectories(listOf(repo),site,update=true) }) { Text("核对更新") }
+                                if (site.requiresDirectory) TextButton({ model.prepareDirectories(listOf(repo),site,update=true) },Modifier.focusRing(controlRadius)) { Text("核对更新") }
                                 if (site.requiresDirectory) TextButton({
                                     model.catalog.revoke(site)
                                     model.work { model.catalog.discardStaging() }
                                     model.alert("已撤销这个目录组件的授权")
-                                }) { Text("撤销授权") }
+                                },Modifier.focusRing(controlRadius)) { Text("撤销授权") }
                             }
                         }
                     }

@@ -45,9 +45,17 @@ private val tvFilter = listSaver<SearchFilter,String>(
     val revision by model.store.revision.collectAsState()
     val repos by model.catalog.entries.collectAsState()
     val generation by model.catalog.generation.collectAsState()
-    val sites = remember(repos,generation) { model.catalog.sites().filter {
-        it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it))
-    }.distinctBy { it.hash } }
+    val sites = remember(repos,generation,model.selected?.source,model.selected?.hash) {
+        val activeRepo = model.selected?.source.orEmpty()
+        val activeHash = model.selected?.hash.orEmpty()
+        model.catalog.sites().filter {
+            it.offersSearch && (model.catalog.authorized(it) || model.catalog.canAutoEnable(it))
+        }.distinctBy { it.hash }.sortedWith(compareBy<Site> {
+            if (activeHash.isNotEmpty() && it.hash == activeHash) 0
+            else if (activeRepo.isNotEmpty() && it.source == activeRepo) 1
+            else 2
+        })
+    }
     val private = remember(revision) { model.store.flag("private") }
     val recent = remember(revision) { if (private) emptyList() else model.store.array("searches").strings() }
     var edited by rememberSaveable(state.keyword) { mutableStateOf(false) }
@@ -61,9 +69,13 @@ private val tvFilter = listSaver<SearchFilter,String>(
             .filter { it.vodTag.isBlank() && matchesScope(it.site,scope,subset) }.distinctBy { it.identity }.take(12)
     }
     var filter by rememberSaveable(state.keyword,scope,subset,stateSaver=tvFilter) { mutableStateOf(SearchFilter()) }
-    val groups = key(state.started,scope,subset,filter) {
+    val currentRepoHashes = remember(repos,generation,model.selected?.source) { model.currentRepoSiteHashes() }
+    val selectedSiteHash = model.selected?.hash.orEmpty()
+    val groups = key(state.started,scope,subset,filter,currentRepoHashes,selectedSiteHash) {
         val items by produceState<List<SearchGroup>>(emptyList(),state.results) {
-            value = withContext(Dispatchers.Default) { filter.groups(state.results,state.keyword) }
+            value = withContext(Dispatchers.Default) {
+                filter.groups(state.results,state.keyword,currentRepoHashes,selectedSiteHash)
+            }
         }
         items
     }

@@ -299,7 +299,7 @@ internal enum class Drawer(val title: String) {
         touch()
     }
     fun seek(to: Long) {
-        if (!engine.rollingWindow && duration > 0 && player.isCurrentMediaItemSeekable) {
+        if (!engine.rangeRestricted && !engine.rollingWindow && duration > 0 && player.isCurrentMediaItemSeekable) {
             pos = to.coerceIn(0, duration)
             engine.viewing.userSeek(pos,duration)
             engine.seekFromUser(pos)
@@ -412,6 +412,7 @@ internal enum class Drawer(val title: String) {
     val layout = LocalLayout.current
     val focus = remember { FocusRequester() }
     val actionFocus = remember { FocusRequester() }
+    val failureFocus = remember { FocusRequester() }
     val scope = rememberCoroutineScope()
     val pip = activity.inPip || miniature
     // Keep a tablet's split and the original video surface. Only the controls
@@ -531,6 +532,12 @@ internal enum class Drawer(val title: String) {
             state.buffered = player.bufferedPosition.coerceAtLeast(0)
             if (!item.audio && !pip) state.pictureHeight = player.videoSize.height
             delay(if (!pip && (state.controls || item.audio)) 160L else 800L)
+        }
+    }
+    LaunchedEffect(engine.failure, tvControls, state.drawer, item.historyKey) {
+        if (tvControls && engine.failure.isNotEmpty() && state.drawer == null) {
+            withFrameNanos { }
+            runCatching { failureFocus.requestFocus() }
         }
     }
     LaunchedEffect(item.historyKey,item.line,item.index) {
@@ -797,15 +804,21 @@ internal enum class Drawer(val title: String) {
                             Text(engine.failure, color = palette.onSurface)
                             Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 val blocked = engine.biliBlocked
-                                if (blocked == null) Action("重试", Icons.Outlined.Refresh, true) { engine.retry() }
+                                if (blocked == null) Action("重试", Icons.Outlined.Refresh, true,
+                                    modifier = Modifier.focusRequester(failureFocus)) { engine.retry() }
                                 else {
                                     val canLogin = model.catalog.biliOrigin(model.store,blocked.film) && model.store.string("bili.session").isEmpty()
-                                    Action(if (canLogin) "登录后播放" else "重试所选集",Icons.Outlined.Refresh,true) {
+                                    Action(if (canLogin) "登录后播放" else "重试所选集",Icons.Outlined.Refresh,true,
+                                        modifier = Modifier.focusRequester(failureFocus)) {
                                         fun active() = model.screen == Screen.Player && engine.current === item && engine.biliBlocked === blocked
                                         fun retry() { if (active()) model.requestPlay(blocked,accept=::active) }
                                         if (canLogin) model.askBiliLogin(valid=::active,complete=::retry) else retry()
                                     }
                                 }
+                                if (BiliClient.refreshable(item)) Action(
+                                    if (engine.biliRefreshing) "正在刷新 B 站地址…" else "刷新 B 站地址",
+                                    Icons.Outlined.Refresh, enabled = !engine.biliRefreshing
+                                ) { engine.refreshBili(item) }
                                 if (ExternalPlayback.allowed(item)) Action("外部播放", Icons.AutoMirrored.Outlined.OpenInNew) {
                                     state.drawer = Drawer.External
                                 }

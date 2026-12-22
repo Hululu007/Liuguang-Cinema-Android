@@ -5,15 +5,27 @@ globalThis.lgRules = async function(rule,q,env,fail,bindings) {
     const absolute = value => env.urljoin(host+'/',String(value||''));
     const classes = Array.isArray(rule.classes) ? rule.classes.slice() : [];
     const headers = {...(rule.header||{}),...(rule.headers||{})};
-    if (typeof headers['User-Agent']==='string') headers['User-Agent']=env[headers['User-Agent']]||headers['User-Agent'];
+    const uaHeader = Object.keys(headers).find(key => key.toLowerCase()==='user-agent');
+    if (uaHeader && typeof headers[uaHeader]==='string') {
+        const wanted = headers[uaHeader].toLowerCase();
+        const uaKey = Object.keys(env).find(key => {
+            const lower = key.toLowerCase();
+            return (lower==='ua' || lower.endsWith('_ua')) && lower===wanted;
+        });
+        if (uaKey && typeof env[uaKey]==='string') headers[uaHeader]=env[uaKey];
+    }
     const searchMethod=q.op==='search' && String(rule.searchUrl||'').match(/;(postjson|post)\s*$/i)?.[1]?.toLowerCase();
-    const get = url => env.request(url,{headers});
-    function requestOptions(options) {
+    const get = url => env.request(url,requestOptions({},url));
+    function requestOptions(options, url) {
         const h = {...headers};
         for (const [name,value] of Object.entries(options.headers || options.header || {})) {
             const old=Object.keys(h).find(key=>key.toLowerCase()===name.toLowerCase());
             if (old && old!==name) delete h[old];
             h[name]=value;
+        }
+        if (!Object.keys(h).some(key=>key.toLowerCase()==='referer')) {
+            const origin=/https?:\/\/[^/?#\s]+/i.exec(String(url || ''));
+            if (origin) h['Referer']=origin[0]+'/';
         }
         // A string body is already encoded. Keep it byte-for-byte, and
         // supply the declared form type only when the provider omitted it.
@@ -23,7 +35,7 @@ globalThis.lgRules = async function(rule,q,env,fail,bindings) {
         }
         return {...options,headers:h};
     }
-    const post = (url,data,extraHeaders) => env.request(url,requestOptions({method:'POST',data,headers:extraHeaders}));
+    const post = (url,data,extraHeaders) => env.request(url,requestOptions({method:'POST',data,headers:extraHeaders},url));
     const parse = s => typeof s === 'string' ? JSON.parse(s || '{}') : s || {};
     const defaults=q.op==='category' ? rule.filter_def?.[q.value] : null;
     const filters={...(defaults && typeof defaults==='object' ? defaults : {}),...q.filters};
@@ -71,9 +83,9 @@ globalThis.lgRules = async function(rule,q,env,fail,bindings) {
     }
     async function evaluate(script, input, html, variable, player=false) {
         let answer;
-        const mergeHeaders = opts => {
-            if (!opts || typeof opts !== 'object') return { headers };
-            return requestOptions(opts);
+        const mergeHeaders = (opts, url) => {
+            if (!opts || typeof opts !== 'object') return requestOptions({}, url);
+            return requestOptions(opts, url);
         };
         const isPostOpts = v => v && typeof v === 'object' && !Array.isArray(v) &&
             ('body' in v || 'headers' in v || 'header' in v || 'method' in v || 'data' in v || 'json' in v);
@@ -81,10 +93,10 @@ globalThis.lgRules = async function(rule,q,env,fail,bindings) {
             {rule,input,html,HOST:host,MY_HOME:host,MY_URL:input,MY_PAGE:q.page,MY_CATE:q.value,
             MY_FL:filters,KEY:q.value, VOD:{vod_id:q.value},VODS:[],TABS:[],LISTS:[],
             fetch_params:{headers},rule_fetch_params:{headers},
-            request:(url,options)=>env.request(url,mergeHeaders(options)),
-            fetch:(url,options)=>env.request(url,mergeHeaders(options)),
+            request:(url,options)=>env.request(url,mergeHeaders(options,url)),
+            fetch:(url,options)=>env.request(url,mergeHeaders(options,url)),
             post:(url,data,extra)=>extra === undefined && isPostOpts(data)
-                ? env.request(url, mergeHeaders({ ...data, method:'POST' }))
+                ? env.request(url, mergeHeaders({ ...data, method:'POST' },url))
                 : post(url,data,extra),
             setResult:rows=>{ answer=rows;return rows; },
             setResult2:rows=>{ answer=rows;return rows; }});

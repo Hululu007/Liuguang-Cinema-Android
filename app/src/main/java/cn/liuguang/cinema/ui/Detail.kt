@@ -127,6 +127,8 @@ internal fun CinemaModel.canDownload(state: DetailState): Boolean {
                     model.store.toggleFavorite(film)
                 }
                 Action(if(site!=null) "换源" else "找片源",Icons.Outlined.SwapHoriz,onClick=::swap)
+                if (site != null && SiteAccounts.eligible(site) && !model.store.flag("private"))
+                    Action("仓库授权",Icons.Outlined.VerifiedUser) { model.openUnifiedAuth(site) }
                 if(downloadable) Action("下载",Icons.Outlined.Download) { saving=true }
             }
             if (film.description.isNotBlank()) Text(film.description,Modifier.fillMaxWidth().focusRing().clickable { expanded=!expanded }

@@ -125,8 +125,17 @@ private val sections = SettingsDirectory.groups
     BackHandler(search && model.screen==Screen.Mine) { closeSearch() }
     Column(Modifier.fillMaxSize().testTag("tv-room").padding(horizontal=8.dp)) {
         if(search) {
+            val focusManager = LocalFocusManager.current
+            val keyboard = LocalSoftwareKeyboardController.current
             Row(verticalAlignment=Alignment.CenterVertically) {
-                Field("查找设置",term,Modifier.weight(1f).then(if(room!=null) Modifier.focusRequester(room.roomFirst) else Modifier).focusRequester(scope),limit=72) { term=it }
+                Field("查找设置",term,Modifier.weight(1f).then(if(room!=null) Modifier.focusRequester(room.roomFirst) else Modifier)
+                    .focusRequester(scope).onPreviewKeyEvent { event ->
+                        if (event.key == Key.DirectionDown && event.type == KeyEventType.KeyDown) {
+                            keyboard?.hide()
+                            focusManager.moveFocus(FocusDirection.Down)
+                            true
+                        } else false
+                    },limit=72) { term=it }
                 Tool(Icons.Outlined.Close,"结束搜索") { closeSearch() }
             }
             LaunchedEffect(Unit) {
@@ -145,9 +154,7 @@ private val sections = SettingsDirectory.groups
                 item(title) {
                     Row(verticalAlignment=Alignment.CenterVertically,modifier=Modifier.fillMaxWidth().heightIn(min=40.dp)) {
                         Text(title,Modifier.weight(1f),style=typography.titleLarge)
-                        if(g==0 && !search) Box(Modifier.focusRequester(searchButton)) {
-                            Tool(Icons.Outlined.Search,"查找设置") { search=true }
-                        }
+                        if(g==0 && !search) Tool(Icons.Outlined.Search,"查找设置",Modifier.focusRequester(searchButton)) { search=true }
                     }
                 }
                 val perRow = items.size.coerceIn(1,columns)

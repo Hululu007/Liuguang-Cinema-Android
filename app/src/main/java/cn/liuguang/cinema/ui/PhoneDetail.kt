@@ -164,6 +164,9 @@ import cn.liuguang.cinema.data.*
                     model.shareFilm(state)
                 }
                 if (change != null) HeaderTool("换源",Icons.Outlined.SwapHoriz,action = change)
+                val siteForAuth = model.catalog.find(film.site)
+                if (siteForAuth != null && SiteAccounts.eligible(siteForAuth) && !model.store.flag("private"))
+                    HeaderTool("授权",Icons.Outlined.VerifiedUser) { model.openUnifiedAuth(siteForAuth) }
                 if (download != null) HeaderTool("下载",Icons.Outlined.Download,action = download)
             }
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(6.dp)) {

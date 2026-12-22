@@ -173,7 +173,8 @@ object CatalogCodec {
         val page = parsePage(raw,site.hash,request.page,"",if (request.op == "detail") request.value else "",
             keepTitles = site.recommendationShelf && local && (request.op == "home" || request.op == "category"),
             localUz = local && site.scriptSource?.uz == true,
-            category = if (request.op == "category") request.value else "")
+            category = if (request.op == "category") request.value else "",
+            search = request.op == "search")
         return DirectoryIcon.extract(page,local)
     }
 
@@ -205,7 +206,7 @@ object CatalogCodec {
         parsePage(raw,hash,page,base,fallbackId,false,category=category)
 
     private fun parsePage(raw: String,hash: String,page: Int,base: String,fallbackId: String,keepTitles: Boolean,
-                          localUz: Boolean = false,category: String = ""): CatalogPage {
+                          localUz: Boolean = false,category: String = "",search: Boolean = false): CatalogPage {
         val text=unwrap(raw)
         val doc=when {
             text.startsWith("<") -> parseXml(text)
@@ -266,15 +267,23 @@ object CatalogCodec {
             if (shares == null) item else UzVideoRows.withShares(item,shares)
         }
             .distinctBy { if (it.isCatalogFolder) "folder\u0000"+it.id else if (it.isCatalogAction) "action\u0000"+it.id else it.id }
-        if(rows!=null && rows.length()>0 && items.isEmpty() && categories.isEmpty())
-            throw UserProblem("片单中没有可识别的作品，请检查接口类型")
+        if(rows!=null && rows.length()>0 && items.isEmpty() && categories.isEmpty()) {
+            val hasRejectedUzTitle = rowObjects.any { it.opt("uzGoSearch") == true }
+            val recognizable = !hasRejectedUzTitle && rows.objects().any { row ->
+                listOf("vod_id","id","vod_name","vod_pic","pic","vod_play_url",
+                    "vod_play_list","vod_tag","cate","url","link","action").any { key ->
+                    !row.isNull(key) && row.text(key).isNotBlank()
+                }
+            }
+            if (hasRejectedUzTitle || (!search && !recognizable)) throw UserProblem("片单中没有可识别的作品，请检查接口类型")
+        }
         fun positive(vararg keys:String)=envelopes.asReversed().firstNotNullOfOrNull { it.number(*keys) }
         val total=positive("total","total_count","totalCount")
         val limit=positive("limit","pageSize","page_size","pagesize","per_page")
         val current=positive("page","current_page","pageIndex","page_index") ?: page.coerceAtLeast(1)
         val pages=positive("pagecount","pageCount","page_count","last_page","total_page","totalPage","pages")
             ?: if(limit!=null && total!=null) (total-1)/limit+1
-            else if(items.size>=20 && current<Int.MAX_VALUE) current+1 else current
+            else if(items.size>=10 && current<Int.MAX_VALUE) current+1 else current
         return CatalogPage(categories,items,current,pages.coerceAtLeast(current),
             envelopes.asReversed().firstNotNullOfOrNull { it.categoryFilters(category) },
             extensionNotice = localUz && fallbackId.isEmpty() && doc.opt("uzNotice") == true &&
@@ -288,14 +297,20 @@ object CatalogCodec {
                 CatalogAction.parse(rawAction) ?: return null
             else -> null
         }
-        val id = command?.id ?: row.text("vod_id").ifEmpty { row.text("id") }.ifEmpty { fallbackId }
+        val cate = row.optJSONObject("cate")
+        fun cateField(vararg keys: String): String = keys.firstNotNullOfOrNull { key ->
+            cate?.text(key)?.takeIf { it.isNotBlank() }
+        }.orEmpty()
+        val cateId = cateField("id","type_id","key","value")
+        val cateName = cateField("name","title","type_name")
+        val id = command?.id ?: row.text("vod_id").ifEmpty { row.text("id") }.ifEmpty { cateId }.ifEmpty { fallbackId }
         val tag = row.text("vod_tag").take(32)
         val kind = when {
             command != null || tag.equals("action",true) -> "action"
             row.optJSONObject("cate") != null || tag.equals("folder",true) -> "folder"
             else -> tag
         }
-        val rawName = row.text("vod_name").ifEmpty { row.text("name") }.plain()
+        val rawName = row.text("vod_name").ifEmpty { row.text("name") }.ifEmpty { cateName }.plain()
         val name = if (rawName.isBlank() && fallbackId.isNotBlank() &&
             (row.has("vod_play_url") || row.has("vod_play_list"))) "正片" else rawName
         if (id.isBlank() || name.isBlank() || name.length > 512) return null

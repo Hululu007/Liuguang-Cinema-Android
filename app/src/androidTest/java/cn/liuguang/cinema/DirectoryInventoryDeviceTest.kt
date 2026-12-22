@@ -747,7 +747,7 @@ class DirectoryInventoryDeviceTest {
                                         if (outline) {
                                             val groups = home?.categories.orEmpty()
                                             val safe = groups.take(32).withIndex().filter { (_,group) ->
-                                                group.id.length in 1..8192 && menuKind(group.name) != "other"
+                                                group.id.length in 1..MAX_DIRECTORY_ID && menuKind(group.name) != "other"
                                             }
                                             log("$key menu-groups total=${groups.size} allowed=${safe.size} home=${home?.films?.size ?: 0}")
                                             for ((index,entry) in safe) {
@@ -765,9 +765,9 @@ class DirectoryInventoryDeviceTest {
                                             }
                                             return@withTimeout
                                         }
-                                        val group = if (groupIndex == null) home?.categories?.firstOrNull { it.id.isNotBlank() && it.id.length <= 8192 }
+                                        val group = if (groupIndex == null) home?.categories?.firstOrNull { it.id.isNotBlank() && it.id.length <= MAX_DIRECTORY_ID }
                                             else checkNotNull(home?.categories?.getOrNull(groupIndex)).also {
-                                                check(it.id.length in 1..8192 && menuKind(it.name) != "other")
+                                                check(it.id.length in 1..MAX_DIRECTORY_ID && menuKind(it.name) != "other")
                                             }
                                         val primary = group?.let { stage("category",CatalogRequest("category",it.id)) }
                                         val category = primary?.films
@@ -807,7 +807,7 @@ class DirectoryInventoryDeviceTest {
                                             val visited = mutableSetOf<String>()
                                             for (depth in 1..3) {
                                                 val dir = listings.firstOrNull {
-                                                    it.vodTag.equals("folder",true) && it.id.length in 1..8192 &&
+                                                    it.vodTag.equals("folder",true) && it.id.length in 1..MAX_DIRECTORY_ID &&
                                                         !it.id.trimStart().startsWith("{") && it.id !in visited &&
                                                         !Regex("清除|退出|解绑|删除|导入|登录|授权|重置|设置|切换").containsMatchIn(it.name)
                                                 } ?: break
@@ -865,7 +865,7 @@ class DirectoryInventoryDeviceTest {
                                             } else if (site.wallpaperDirectory) {
                                                 if (trace && cards.none { RoomWallpaper.candidates(it).isNotEmpty() }) {
                                                     for (category in home?.categories.orEmpty().drop(1).take(4)) {
-                                                        if (category.id.length !in 1..8192) continue
+                                                        if (category.id.length !in 1..MAX_DIRECTORY_ID) continue
                                                         val rows = stage("wallpaper-shelf",CatalogRequest("category",category.id))?.films.orEmpty()
                                                         log("$key alternate-shelf entries=${rows.size} previewable=${rows.count { RoomWallpaper.candidates(it).isNotEmpty() }}")
                                                         if (rows.isNotEmpty()) cards = (cards+rows.filterNot { it.isCatalogFolder }).distinctBy { it.identity }

@@ -74,6 +74,9 @@ internal object CloudPlayback {
 class PlaybackService : MediaSessionService() {
     companion object {
         val instance = MutableStateFlow<PlaybackService?>(null)
+        internal fun liveCaptionsReset(previous: Playback?, next: Playback): Boolean =
+            previous == null || previous.historyKey != next.historyKey || previous.audio != next.audio ||
+                previous.live != next.live || previous.cacheId != next.cacheId
     }
     private var owned by mutableStateOf<Player?>(null)
     val player: Player get() = checkNotNull(owned)
@@ -304,6 +307,11 @@ class PlaybackService : MediaSessionService() {
         private set
     var failure by mutableStateOf("")
         private set
+    internal var rangeRestricted by mutableStateOf(false)
+        private set
+    internal var biliRefreshing by mutableStateOf(false)
+        private set
+    private var biliRefreshTried = false
     internal var hlsTimeline by mutableStateOf<HlsTimeline?>(null)
         private set
     internal var hlsEditable by mutableStateOf(false)
@@ -389,7 +397,18 @@ class PlaybackService : MediaSessionService() {
     val captions = LiveCaptions()
     private var manifestProbe: ManifestProbe? = null
     private var cloudProxy: CloudRangeProxy? = null
-    private fun getCloudProxy(): CloudRangeProxy = cloudProxy ?: CloudRangeProxy().also { cloudProxy = it }
+    private fun getCloudProxy(): CloudRangeProxy = cloudProxy ?: CloudRangeProxy().also {
+        cloudProxy = it
+        it.onRangeUnsupported = { url -> cloudRangeUnsupported(url) }
+    }
+    private fun cloudRangeUnsupported(url: String) {
+        scope.launch {
+            val item = current ?: return@launch
+            if (closing || current !== item || item.episode.url != url) return@launch
+            rangeRestricted = true
+            explanation = "该来源不支持随机访问，已按顺序播放，无法拖动进度"
+        }
+    }
     internal val davReadAhead get() = if (current?.davRoot.isNullOrEmpty()) ""
         else cloudProxy?.davReadAhead()?.ifEmpty { null } ?: "直接读取"
 
@@ -543,8 +562,15 @@ class PlaybackService : MediaSessionService() {
             val http = generateSequence<Throwable>(error) { it.cause }.take(12)
                 .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
                 .firstOrNull()?.responseCode
+            if (http == 403 && !biliRefreshTried && BiliClient.refreshable(item) &&
+                item.biliAccess?.usable(store) == true && !store.flag("private")) {
+                biliRefreshTried = true
+                if (refreshBili(item)) return
+            }
             failure = when (http) {
-                401,403 -> "来源拒绝访问（HTTP $http），请确认登录或选择其他来源"
+                401 -> "来源拒绝访问（HTTP $http），请确认登录或选择其他来源"
+                403 -> if (BiliClient.refreshable(item)) "哔哩哔哩播放地址已过期，请刷新 B 站地址"
+                    else "来源拒绝访问（HTTP $http），请确认登录或选择其他来源"
                 404,410 -> "此播放地址已失效（HTTP $http），请刷新详情或换源"
                 else -> when (error.errorCode / 1000) {
                 2 -> if (item.cacheId.isNotBlank()) "离线分片不完整，请重新下载" else "未能读取媒体，请检查网络、登录状态或文件权限"
@@ -1068,6 +1094,46 @@ class PlaybackService : MediaSessionService() {
         return true
     }
 
+    /** Re-resolve the signed Bili CDN URL after a 403 expiry while preserving
+     * the current position, play state and any live caption session. */
+    internal fun refreshBili(item: Playback): Boolean {
+        if (closing || current !== item || biliRefreshing || recovery?.isActive == true ||
+            nextLookup?.isActive == true || !BiliClient.refreshable(item) ||
+            item.biliAccess?.usable(store) != true || store.flag("private")) return false
+        val sessionId = selection
+        val mark = handoffPosition(item)
+        val running = player.playWhenReady
+        biliRefreshing = true
+        failure = ""
+        buffering = true
+        explanation = "正在刷新哔哩哔哩播放地址"
+        recovery = scope.launch {
+            try {
+                val fresh = withTimeoutOrNull(18_000L) {
+                    BiliClient.refreshPlayback(store,item.copy(start = mark))
+                } ?: throw UserProblem("刷新播放地址超时，请重试")
+                currentCoroutineContext().ensureActive()
+                if (closing || sessionId != selection || current !== item) return@launch
+                recovery = null
+                biliRefreshing = false
+                explanation = ""
+                open(fresh,force = true,overrideEngine = options.engine,recovering = true,playNow = running)
+            } catch (ex: CancellationException) { throw ex }
+            catch (ex: Exception) {
+                if (sessionId == selection && current === item && !closing) {
+                    recovery = null
+                    biliRefreshing = false
+                    buffering = false
+                    explanation = ""
+                    failure = ex.forUser()
+                }
+            } finally {
+                if (sessionId == selection) biliRefreshing = false
+            }
+        }
+        return true
+    }
+
     /** Only an explicit quality in a verified live directory may be selected here.
      * Keep the current connection while the new FLV header is being checked. */
     internal fun changeLiveTier(item: Playback,tier: LiveTier,automatic: Boolean = false) {
@@ -1367,6 +1433,7 @@ class PlaybackService : MediaSessionService() {
         endBoost()
         persist()
         recovery?.cancel(); recovery = null
+        biliRefreshing = false
         pictureRetry?.cancel(); pictureRetry = null
         nativeSurface = nativeSurface && current?.episode?.url == item.episode.url && current?.historyKey == item.historyKey
         inputFormat = null
@@ -1385,6 +1452,7 @@ class PlaybackService : MediaSessionService() {
             recoveredDecoder = false
             omitEffects = false
             stalls = 0
+            biliRefreshTried = false
         }
         attempted += item.unavailableLines
         attempted += item.line
@@ -1400,6 +1468,7 @@ class PlaybackService : MediaSessionService() {
         val continuing = force && current?.film?.identity == item.film.identity && current?.line == item.line &&
             current?.index == item.index && current?.streams == item.streams && current?.currentLine == item.currentLine
         val old = current
+        if (!recovering || old?.episode?.url != item.episode.url) rangeRestricted = false
         val liveChange = old != null && old.live && item.live && old.film === item.film &&
             old.liveTiers.isNotEmpty() && old.liveTiers == item.liveTiers &&
             old.liveTiers.any { it.selected(item) && !it.selected(old) }
@@ -1424,7 +1493,7 @@ class PlaybackService : MediaSessionService() {
         bitrate = 0
         waitingSince = 0
         buffering = false
-        captions.stop()
+        if (liveCaptionsReset(old,item)) captions.stop()
         nextLookup?.cancel()
         selection++
         prepared = false
@@ -1643,6 +1712,7 @@ class PlaybackService : MediaSessionService() {
                 pendingEpisode = EpisodePrompt(item,next,site,revision,issue,share)
             }
             nextLookup = scope.launch {
+                var preparedMagnet: Playback? = null
                 try {
                     if (site != null && catalog.linkedCloud(store,site,next) != null) {
                         defer()
@@ -1665,9 +1735,14 @@ class PlaybackService : MediaSessionService() {
                     val resolved = prepared.copy(streamHeaders = headers)
                     val stream = if (MagnetStream.isMagnet(resolved.episode.url)) {
                         MagnetStream.open(this@PlaybackService, resolved.episode.url, resolved.film.name, resolved.film.picture)
+                            .also { preparedMagnet = it }
                     } else resolved
                     ensureActive()
-                    if (selection == sessionId) { nextLookup = null; open(stream) }
+                    if (selection == sessionId) {
+                        nextLookup = null
+                        open(stream)
+                        preparedMagnet = null
+                    }
                 } catch (issue: SitePlaybackInteractionException) {
                     ensureActive()
                     defer(issue)
@@ -1676,6 +1751,10 @@ class PlaybackService : MediaSessionService() {
                         biliBlocked = next.takeIf { ex is BiliPermissionProblem }
                         failure = ex.forUser()
                     }
+                } finally {
+                    // A cancelled or superseded magnet preparation must not leave a
+                    // disposable session/temp directory behind.
+                    preparedMagnet?.takeIf { it !== current }?.film?.let { MagnetStream.close(it.id) }
                 }
             }
         } else open(next)
@@ -1690,7 +1769,10 @@ class PlaybackService : MediaSessionService() {
         return item.handoffPosition(pending ?: player.currentPosition,prepared,rollingWindow)
     }
     fun retry() = current?.let { open(it.copy(start = handoffPosition()), true) }
-    internal fun seekFromUser(position: Long) = withUserSeek(position) { player.seekTo(position) }
+    internal fun seekFromUser(position: Long) {
+        if (rangeRestricted) return
+        withUserSeek(position) { player.seekTo(position) }
+    }
 
     internal fun <T> withUserSeek(position: Long, perform: () -> T): T {
         seekRecord?.cancel()
@@ -1781,6 +1863,9 @@ class PlaybackService : MediaSessionService() {
         hlsEditable=false
         indexed = null
         fallbackStream = null
+        rangeRestricted = false
+        biliRefreshing = false
+        biliRefreshTried = false
         feedback.begin(false,false)
         current = null
         rollingWindow = false

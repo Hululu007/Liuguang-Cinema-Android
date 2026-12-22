@@ -239,7 +239,7 @@ internal object LocalMaintenance {
                         model.alert("海报缓存已清理")
                     }
                     "catalog" -> {
-                        model.catalog.clearLookupCache()
+                        model.catalog.clearLookupCache(keepVerification=true)
                         model.clearSearch()
                         refresh++
                         model.alert("目录与搜索缓存已清理")

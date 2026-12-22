@@ -33,6 +33,42 @@ internal object AliSpaces {
     private val id = Regex("[A-Za-z0-9_-]{1,160}")
     private const val ROOT = "ali-root."
     private const val ENTRY = "ali-item."
+    internal const val DISCOVERY_TTL_MS = 5 * 60_000L
+    internal const val DISCOVERY_FAILURE_TTL_MS = 60_000L
+    private class Discovery(val spaces: AliDriveSet?, val expiresAt: Long)
+    internal data class CachedDiscovery(val spaces: AliDriveSet?)
+    private val discoveryCache = object : LinkedHashMap<String, Discovery>(8, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Discovery>?) = size > 16
+    }
+
+    private fun discoveryKey(account: Account) =
+        listOf(account.source,account.userId,account.aliSpaces?.ownerTag.orEmpty()).joinToString("\u0000")
+
+    internal fun cachedDiscovery(account: Account, now: Long = System.nanoTime() / 1_000_000): CachedDiscovery? =
+        synchronized(discoveryCache) {
+            val key = discoveryKey(account)
+            val row = discoveryCache[key] ?: return null
+            if (row.expiresAt <= now) {
+                discoveryCache.remove(key)
+                return null
+            }
+            CachedDiscovery(row.spaces?.let { combine(account.aliSpaces,it) })
+        }
+
+    internal fun rememberDiscovery(account: Account, spaces: AliDriveSet?,
+                                   now: Long = System.nanoTime() / 1_000_000) {
+        val key = discoveryKey(account)
+        val missing = spaces == null || spaces.resource.isEmpty() && spaces.backup.isEmpty()
+        synchronized(discoveryCache) {
+            if (key !in discoveryCache && discoveryCache.size >= 16)
+                discoveryCache.keys.firstOrNull()?.let { discoveryCache.remove(it) }
+            discoveryCache[key] = Discovery(spaces,now + if (missing) DISCOVERY_FAILURE_TTL_MS else DISCOVERY_TTL_MS)
+        }
+    }
+
+    internal fun clearDiscoveryCache() {
+        synchronized(discoveryCache) { discoveryCache.clear() }
+    }
 
     internal fun conflict(): Nothing = throw UserProblem("阿里云盘账号或空间信息不一致，请重新打开目录")
     internal fun invalid(): Nothing = throw UserProblem("阿里云盘文件与所选目录不符，请刷新后重新选择")

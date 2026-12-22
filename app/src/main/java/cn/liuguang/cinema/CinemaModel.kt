@@ -42,6 +42,14 @@ data class PageState(
     val recovered: Boolean = false
 )
 
+internal const val MAX_DIRECTORY_ID = 65536
+internal const val MAX_DIRECTORY_DEPTH = 64
+internal fun directoryPathProblem(length: Int, depth: Int): String? = when {
+    length !in 1..MAX_DIRECTORY_ID -> "目录路径过长，请返回上一级"
+    depth >= MAX_DIRECTORY_DEPTH -> "目录层级过深，请返回上一级"
+    else -> null
+}
+
 /** Filters discovered on a category enrich the existing home. Keep the
  * exact card pages and selection of siblings belonging to that home only. */
 internal fun CatalogPage.mergeShelfFilters(
@@ -201,10 +209,77 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         private set
     internal var biliVerification by mutableStateOf<BiliVerificationRequest?>(null)
         private set
+    internal data class UnifiedAuthRequest(
+        val site: Site,
+        val login: LoginSite? = null,
+        val title: String = site.name,
+        val reason: String = "",
+        val onAuthorized: (() -> Unit)? = null,
+        val onFallbackOriginal: (() -> Unit)? = null
+    )
+    internal var unifiedAuth by mutableStateOf<UnifiedAuthRequest?>(null)
     internal var managingSite by mutableStateOf<Site?>(null)
     internal var spiderAction by mutableStateOf<cn.liuguang.cinema.ui.SpiderActionRequest?>(null)
         private set
-    fun openSpiderAction(site: Site, title: String, payload: String, initialResponse: Boolean = false) {
+
+    internal fun openUnifiedAuth(site: Site, login: LoginSite? = null, title: String = site.name,
+                                 reason: String = "", onAuthorized: (() -> Unit)? = null,
+                                 onFallbackOriginal: (() -> Unit)? = null) {
+        if (store.flag("private")) {
+            alert("无痕模式下不使用账号授权")
+            return
+        }
+        if (site.fromPeer || !SiteAccounts.eligible(site)) {
+            onFallbackOriginal?.invoke() ?: alert("当前站点不支持应用内统一账号授权")
+            return
+        }
+        unifiedAuth = UnifiedAuthRequest(site,login,title,reason,onAuthorized,onFallbackOriginal)
+    }
+
+    internal fun dismissUnifiedAuth() {
+        unifiedAuth = null
+        managingSite = null
+    }
+
+    private fun detectCloudLogin(site: Site, title: String, payload: String, lineName: String = "", rawUrl: String = ""): LoginSite? {
+        val parsed = runCatching { cn.liuguang.cinema.ui.SpiderActionParser.parse(payload,title) }.getOrNull()
+        parsed?.suggestedLogin?.let { return it }
+        cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(title)?.let { detected ->
+            val hints = listOf("登录","扫码","授权","账号","token","cookie","配置","绑定","网盘","云盘")
+            if (hints.any { title.contains(it,true) || payload.contains(it,true) }) return detected
+        }
+        if (lineName.isNotBlank()) CloudEpisode.lineService(lineName)?.let { return it }
+        if (rawUrl.isNotBlank()) {
+            CloudShare.parse(rawUrl)?.provider?.let { return LoginSite.of(it) }
+            CloudEpisode.parse(rawUrl,null)?.link?.provider?.let { return LoginSite.of(it) }
+        }
+        site.protocol.provider?.takeIf { !it.server }?.let { return LoginSite.of(it) }
+        if (site.bili) return LoginSite.BILI
+        return null
+    }
+
+    fun openSpiderAction(site: Site, title: String, payload: String, initialResponse: Boolean = false,
+                         bypassUnifiedAuth: Boolean = false) {
+        if (!bypassUnifiedAuth && !site.fromPeer && SiteAccounts.eligible(site) && !store.flag("private")) {
+            val detected = detectCloudLogin(site,title,payload)
+            if (detected != null && !catalog.siteAccounts.isUsingOriginalImpl(site.source,detected)) {
+                val isLoginCard = initialResponse ||
+                    listOf("登录","扫码","授权","账号","token","cookie","网盘","云盘","bili","b站").any {
+                        title.contains(it,true) || payload.contains(it,true)
+                    }
+                if (isLoginCard) {
+                    openUnifiedAuth(
+                        site = site,
+                        login = detected,
+                        title = title,
+                        reason = "检测到${detected.label}授权入口，可使用应用统一授权并复用给当前仓库。",
+                        onAuthorized = { openSpiderAction(site,title,payload,initialResponse,bypassUnifiedAuth=true) },
+                        onFallbackOriginal = { openSpiderAction(site,title,payload,initialResponse,bypassUnifiedAuth=true) }
+                    )
+                    return
+                }
+            }
+        }
         // Only locally opened catalog cards carry this indication. A pending
         // player command and a remote operation have their own entry points.
         val digest = if (site.script && !site.fromPeer) catalog.siteGrant(site) else null
@@ -388,6 +463,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 zoom = store.string("size", "中")
                 val initial = catalog.find(store.string("active")) ?: catalog.sites().firstOrNull()
                 if (initial != null) select(initial)
+                restoreSearchScope()
             } catch (ex: Exception) { message = ex.forUser() }
             finally { ready = true }
             launch {
@@ -572,15 +648,23 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     }
 
     internal fun driveSettings(drive: Site): Site? {
-        if (drive.protocol != DirectoryProtocol.RemoteDrive || drive !== selected || catalog.find(drive.hash) !== drive) return null
-        val repo = catalog.repositoryFor(drive)?.takeUnless { it.fromPeer } ?: return null
-        return drive.driveSettings(repo.sites)?.takeIf { catalog.find(it.hash) === it }
+        if (drive.protocol != DirectoryProtocol.RemoteDrive) return null
+        if (selected?.hash != drive.hash) return null
+        val current = catalog.find(drive.hash)?.takeIf { it.hash == drive.hash } ?: return null
+        val repo = catalog.repositoryFor(current)?.takeUnless { it.fromPeer } ?: return null
+        val sites = repo.sites.map { site -> catalog.find(site.hash)?.takeIf { it.hash == site.hash } ?: site }
+        return current.driveSettings(sites)?.let { found ->
+            catalog.find(found.hash)?.takeIf { it.hash == found.hash }
+        }
     }
 
     internal fun openDriveSettings(drive: Site, target: Site) {
-        if (screen != Screen.Home || driveSettings(drive) !== target) return
+        if (screen != Screen.Home) return
+        val current = driveSettings(drive) ?: return
+        if (current.hash != target.hash) return
         folders.clear()
-        folders.add(DirectoryFolder(target,Film(target.hash,"",target.name),0,returnDrive=drive))
+        val activeDrive = catalog.find(drive.hash)?.takeIf { it.hash == drive.hash } ?: drive
+        folders.add(DirectoryFolder(current,Film(current.hash,"",current.name),0,returnDrive=activeDrive))
         go(Screen.Folder)
     }
 
@@ -696,13 +780,49 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         afterCatalogChange()
         message = "已移除 ${repo.name}"
     }
+    internal fun currentRepoSiteHashes(): Set<String> {
+        val activeRepo = selected?.source ?: catalog.entries.value.firstOrNull()?.origin ?: return emptySet()
+        return catalog.sites().asSequence()
+            .filter { it.source == activeRepo && it.offersSearch && (catalog.authorized(it) || catalog.canAutoEnable(it)) }
+            .mapTo(linkedSetOf()) { it.hash }
+    }
+
+    private fun restoreSearchScope() {
+        if (store.flag("private")) return
+        val allowed = catalog.sites().asSequence()
+            .filter { it.offersSearch && (catalog.authorized(it) || catalog.canAutoEnable(it)) }
+            .mapTo(hashSetOf()) { it.hash }
+        val savedScope = store.string("search.scope")
+        val savedSubset = store.array("search.subset").strings().filterTo(linkedSetOf()) { it in allowed }
+        when {
+            savedScope == CUSTOM_SCOPE && savedSubset.size > 1 && savedSubset.size < allowed.size -> {
+                searchScope = CUSTOM_SCOPE
+                searchSubset = savedSubset
+            }
+            savedScope == CUSTOM_SCOPE && savedSubset.size == 1 -> {
+                searchScope = savedSubset.first()
+                searchSubset = emptySet()
+            }
+            savedScope.isNotEmpty() && savedScope in allowed -> {
+                searchScope = savedScope
+                searchSubset = emptySet()
+            }
+            searchScope == CUSTOM_SCOPE -> {
+                val kept = searchSubset.filterTo(linkedSetOf()) { it in allowed }
+                if (kept.size > 1 && kept.size < allowed.size) searchSubset = kept
+                else { searchScope = kept.singleOrNull().orEmpty(); searchSubset = emptySet() }
+            }
+            searchScope.isNotEmpty() && searchScope !in allowed -> searchScope = ""
+        }
+    }
+
     private fun afterCatalogChange(preferred: Site? = null) {
         shelves.clear()
         val next = preferred ?: catalog.find(store.string("active")) ?: catalog.sites().firstOrNull()
         searching?.cancel()
         aggregate = null
         search = SearchState()
-        if (catalog.find(searchScope) == null) searchScope = ""
+        restoreSearchScope()
         val changingRepository = next?.source != selected?.source
         if (next !== selected) {
             leaveDetails()
@@ -726,6 +846,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             aggregate = null
             search = SearchState()
             searchScope = ""
+            searchSubset = emptySet()
         }
         listing?.cancel()
         interruptedPage = null
@@ -953,7 +1074,8 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         }
         val next = if (append) search.next else emptyMap()
         val candidates = catalog.sites().filter { matchesScope(it.hash,scope,searchSubset) }
-        val ranked = searchOrder(candidates.filter { catalog.authorized(it) || catalog.canAutoEnable(it) },selected,store.array("pinnedSites").strings(),next)
+        val ranked = searchOrder(candidates.filter { catalog.authorized(it) || catalog.canAutoEnable(it) },
+            selected,store.array("pinnedSites").strings(),next,exclude=null,currentRepo=selected?.source.orEmpty())
         val available = ranked.take(96)
         val previous = search.takeIf { append }
         val old = previous?.results.orEmpty()
@@ -1065,6 +1187,10 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         if (target == searchScope && (target != CUSTOM_SCOPE || selected == searchSubset)) return
         predictionCache.clear()
         searchSubset = if (target == CUSTOM_SCOPE) selected else emptySet()
+        if (!store.flag("private")) {
+            store.put("search.scope",target.ifEmpty { null })
+            store.put("search.subset",if (target == CUSTOM_SCOPE) JSONArray(selected.toList()) else null)
+        }
         if (!submit || query.isBlank()) searchScope = target else searchFor(scope=target,submitted=true)
     }
 
@@ -1122,13 +1248,13 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
             // Browsing a search hit must not change the home site, its selected
             // shelf or the search session underneath this directory.
             if (screen != Screen.Folder) folders.clear()
-            val ancestor = folders.indexOfFirst { it.site === site && it.id == film.id }
+            val ancestor = folders.indexOfFirst { it.site.hash == site.hash && it.id == film.id }
             if (ancestor >= 0) {
                 if (ancestor < folders.lastIndex) folders.removeRange(ancestor+1,folders.size)
                 return
             }
-            if (film.id.length !in 1..8192 || folders.size >= 32) {
-                message = "目录路径过长，请返回上一级"
+            directoryPathProblem(film.id.length, folders.size)?.let {
+                message = it
                 return
             }
             val filters = when {
@@ -1477,6 +1603,7 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     // External metadata shares the resolver job so back, navigation and newer media cancel it.
     private fun resolvePlayback(accept: () -> Boolean, onReady: (Playback) -> Unit, useSite: Boolean = false,
                                 offerLogin: Boolean = true, initialIssue: SitePlaybackInteractionException? = null,
+                                bypassUnifiedAuth: Boolean = false,
                                 input: suspend () -> Playback) {
         val owner = ++playbackAttemptId
         resolving?.cancel()
@@ -1560,6 +1687,25 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 val source = catalog.find(value.film.site)
                 resolving = null
                 playbackIssue = e.forUser()
+                if (!bypassUnifiedAuth && source != null && !source.fromPeer && SiteAccounts.eligible(source) &&
+                    !store.flag("private") && !catalog.siteAccounts.isUsingOriginalImpl(source.source,LoginSite.BILI)) {
+                    openUnifiedAuth(
+                        site = source,
+                        login = LoginSite.BILI,
+                        title = "${value.film.name} · ${value.currentLine.name}",
+                        reason = e.forUser(),
+                        onAuthorized = {
+                            if (owner == playbackAttemptId && screen == origin && detail?.film?.identity == id && accept() &&
+                                catalog.find(value.film.site) === source)
+                                resolvePlayback(accept,onReady,useSite,offerLogin=false,bypassUnifiedAuth=true) { value }
+                        },
+                        onFallbackOriginal = {
+                            if (screen == origin && detail?.film?.identity == id && accept())
+                                resolvePlayback(accept,onReady,useSite=true,offerLogin=true,bypassUnifiedAuth=true) { value }
+                        }
+                    )
+                    return@work
+                }
                 askBiliLogin(e,valid = {
                     owner == playbackAttemptId && screen == origin && detail?.film?.identity == id && accept() &&
                         catalog.find(value.film.site) === source && catalog.biliOrigin(store,value.film)
@@ -1572,21 +1718,84 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                 if (episode != null && episode.link.provider != Provider.UC &&
                     catalog.siteAccounts.status(e.site,LoginSite.of(episode.link.provider)) in setOf(SiteAccess.NATIVE,SiteAccess.LINKED) &&
                     CloudCredentials.saved(store,episode.link.provider)) {
-                    offerFile(e.site,episode,e.request) { resolvePlayback(accept,onReady,useSite=true) { value } }
+                    offerFile(e.site,episode,e.request) { resolvePlayback(accept,onReady,useSite=true,bypassUnifiedAuth=true) { value } }
                     return@work
                 }
                 val currentScreen = screen
                 val currentDetail = detail
-                val pending = cn.liuguang.cinema.ui.SpiderActionRequest(e.site,"${value.film.name} · ${value.currentLine.name}",e.payload,
+                val rawPending = cn.liuguang.cinema.ui.SpiderActionRequest(e.site,"${value.film.name} · ${value.currentLine.name}",e.payload,
                     initialResponse = !e.dispatchAction,
                     onAuthorized = {
                         if (screen == currentScreen && detail === currentDetail && accept() &&
                             catalog.find(e.site.hash) === e.site && catalog.authorized(e.site))
                             requestPlay(value,accept,onReady)
                     })
-                spiderAction = pending
+                val detected = detectCloudLogin(e.site,"${value.film.name} · ${value.currentLine.name}",e.payload,
+                    value.currentLine.name,rawUrl)
+                val genericLoginHint = detected == null &&
+                    listOf("登录","扫码","授权","cookie","token","网盘","云盘").any {
+                        e.payload.contains(it,true) || value.currentLine.name.contains(it,true)
+                    }
+                val canUnified = !bypassUnifiedAuth && !e.site.fromPeer && SiteAccounts.eligible(e.site) &&
+                    !store.flag("private") &&
+                    ((detected != null && !catalog.siteAccounts.isUsingOriginalImpl(e.site.source,detected)) ||
+                        (genericLoginHint && LoginSite.entries.none { catalog.siteAccounts.isUsingOriginalImpl(e.site.source,it) }))
+                if (canUnified) {
+                    openUnifiedAuth(
+                        site = e.site,
+                        login = detected,
+                        title = "${value.film.name} · ${value.currentLine.name}",
+                        reason = if (detected != null) "当前播放需要${detected.label}授权，可使用应用统一授权并复用给当前仓库。"
+                            else "站点提示需要登录网盘或 B 站账号，可在下方选择复用给当前仓库，或返回原仓库实现。",
+                        onAuthorized = {
+                            if (screen == currentScreen && detail === currentDetail && accept() &&
+                                catalog.find(e.site.hash) === e.site && catalog.authorized(e.site))
+                                requestPlay(value,accept,onReady)
+                        },
+                        onFallbackOriginal = {
+                            if (screen == currentScreen && detail === currentDetail && accept() &&
+                                catalog.find(e.site.hash) === e.site && catalog.authorized(e.site))
+                                spiderAction = rawPending
+                        }
+                    )
+                    resolving = null
+                    return@work
+                }
+                spiderAction = rawPending
                 resolving = null
                 return@work
+            } catch (e: cn.liuguang.cinema.catalog.DirectoryGapProblem) {
+                currentCoroutineContext().ensureActive()
+                val source = catalog.find(value.film.site)
+                val detected = if (source != null) detectCloudLogin(source,"${value.film.name} · ${value.currentLine.name}","",
+                    value.currentLine.name,rawUrl) else null
+                if (!bypassUnifiedAuth && source != null && detected != null && !source.fromPeer &&
+                    SiteAccounts.eligible(source) && !store.flag("private") &&
+                    e.gap in setOf(cn.liuguang.cinema.catalog.DirectoryGap.GUARDED_PLAYER,
+                        cn.liuguang.cinema.catalog.DirectoryGap.EMPTY_PLAYER) &&
+                    !catalog.siteAccounts.isUsingOriginalImpl(source.source,detected)) {
+                    val currentScreen = screen
+                    val currentDetail = detail
+                    openUnifiedAuth(
+                        site = source,
+                        login = detected,
+                        title = "${value.film.name} · ${value.currentLine.name}",
+                        reason = e.forUser(),
+                        onAuthorized = {
+                            if (screen == currentScreen && detail === currentDetail && accept() &&
+                                catalog.find(source.hash) === source && catalog.authorized(source))
+                                requestPlay(value,accept,onReady)
+                        },
+                        onFallbackOriginal = {
+                            if (screen == currentScreen && detail === currentDetail && accept() &&
+                                catalog.find(source.hash) === source && catalog.authorized(source))
+                                resolvePlayback(accept,onReady,useSite=true,bypassUnifiedAuth=true) { value }
+                        }
+                    )
+                    resolving = null
+                    return@work
+                }
+                throw e
             }
             currentCoroutineContext().ensureActive()
             if (!accept()) return@work

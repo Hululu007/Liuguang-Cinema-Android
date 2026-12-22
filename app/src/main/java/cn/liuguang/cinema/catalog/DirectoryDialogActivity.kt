@@ -81,16 +81,23 @@ internal object DirectoryForeground {
     fun available() = current.get() != null
     fun show(ticket: String, caption: String, provider: LoginSite?, reminders: Boolean, active: () -> Boolean): Boolean {
         val activity = current.get() ?: return false
-        activity.runOnUiThread {
+        fun launch(): Boolean = try {
             if (!active() || current.get() !== activity || activity.isFinishing || activity.isDestroyed ||
-                activity.isInPictureInPictureMode) return@runOnUiThread
-            runCatching {
+                activity.isInPictureInPictureMode) false
+            else {
                 activity.startActivity(Intent(activity,DirectoryDialogActivity::class.java)
                     .putExtra("reminders",reminders)
                     .putExtra("ticket",ticket).putExtra("provider",provider?.name).putExtra("site",caption.filterNot(Char::isISOControl).take(48)))
+                true
             }
+        } catch (_: Throwable) { false }
+        try {
+            if (Looper.myLooper() == Looper.getMainLooper()) return launch()
+            activity.runOnUiThread { launch() }
+            return true
+        } catch (_: Throwable) {
+            return false
         }
-        return true
     }
 }
 
@@ -108,6 +115,9 @@ internal class DirectoryWindow private constructor(
     @Volatile var dialog = false
     @Volatile var presented = false
         private set
+    @Volatile var touched = false
+        private set
+    @Volatile private var opened = false
     private var obscured = false
     private var customContent = false
     private var offeredQr = false
@@ -177,6 +187,7 @@ internal class DirectoryWindow private constructor(
     }
 
     fun awaitDialog() {
+        if (activity == null && !touched) return
         // A spider may post its dialog on Main and immediately return a status.
         // Give the posted work a chance to run, then retain the owner until dismissal.
         val start = SystemClock.elapsedRealtime()
@@ -186,6 +197,17 @@ internal class DirectoryWindow private constructor(
             Thread.sleep(50)
         }
         if (active) cancelled()
+    }
+
+    @Synchronized fun ensure() {
+        if (!active) return
+        touched = true
+        if (opened) return
+        opened = true
+        try {
+            if (bridge.showWindow(ticket) && ready.await(5000,TimeUnit.MILLISECONDS) &&
+                active && activity != null) return
+        } catch (_: Throwable) { }
     }
 
     override fun close() {
@@ -198,12 +220,28 @@ internal class DirectoryWindow private constructor(
     companion object {
         private val windows = ConcurrentHashMap<String,DirectoryWindow>()
         private val thread = ThreadLocal<DirectoryWindow>()
+        private val lazyTickets = ConcurrentHashMap.newKeySet<String>()
         fun find(ticket: String) = windows[ticket]?.takeIf { it.active }
         fun release(ticket: String) { windows[ticket]?.close() }
         fun leave() { thread.remove() }
+        @JvmStatic fun defer(ticket: String) { if (ticket.isNotEmpty()) lazyTickets.add(ticket) }
+
+        private fun onMain(): Boolean = try {
+            Looper.myLooper() == Looper.getMainLooper()
+        } catch (_: Throwable) { false }
+
+        @JvmStatic fun ensureOpen(): Activity? {
+            val window = if (onMain()) null else {
+                val current = DirectoryTransport.current()
+                thread.get()?.takeIf { it.active } ?: windows.values.filter { it.active }
+                    .firstOrNull { current != null && it.networkScope === current }
+            }
+            runCatching { window?.ensure() }
+            return currentActivity()
+        }
 
         @JvmStatic fun dispatchNetwork(owner: DirectoryContext, activity: Activity, task: Runnable) {
-            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.activity === activity }
+            val window = windows.values.filter { it.active && it.owner === owner && it.activity === activity }.firstOrNull()
             DirectoryTransport.dispatch(window?.networkScope) {
                 val previous = com.github.catvod.Init.context()
                 val loader = Thread.currentThread().contextClassLoader
@@ -224,9 +262,9 @@ internal class DirectoryWindow private constructor(
         @JvmStatic fun bindCallback(callback: Runnable): Runnable? {
             if (windows.isEmpty() || DirectoryTransport.current() != null ||
                 Looper.myLooper() != Looper.getMainLooper() || com.github.catvod.Init.context() != null) return null
-            val window = windows.values.singleOrNull {
+            val window = windows.values.filter {
                 it.active && (it.owner.classLoader as? JarFirstClassLoader)?.owns(callback.javaClass) == true
-            } ?: return null
+            }.firstOrNull() ?: return null
             val view = window.activity ?: return null
             return Runnable {
                 if (window.active && windows[window.ticket] === window && window.networkScope?.active == true &&
@@ -237,33 +275,42 @@ internal class DirectoryWindow private constructor(
 
         @JvmStatic fun currentActivity(): Activity? {
             val current = DirectoryTransport.current()
+            val active = windows.values.filter { it.active }
             val value = when {
-                current != null -> windows.values.singleOrNull { it.networkScope === current }
-                Looper.myLooper() == Looper.getMainLooper() -> windows.values.singleOrNull()
+                current != null -> active.firstOrNull { it.networkScope === current }
+                onMain() -> active.firstOrNull()
                 else -> thread.get()
             }
+            if (value != null && value.active && value.activity == null && !onMain())
+                runCatching { value.ensure() }
             return value?.takeIf { it.active }?.activity?.takeUnless { it.isDestroyed || it.isFinishing }
         }
 
         @JvmStatic fun currentCookieBridge(owner: DirectoryContext): IReadPublic? {
-            if (Looper.myLooper() != Looper.getMainLooper()) return null
-            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.cookies } ?: return null
+            if (!onMain()) return null
+            val window = windows.values.filter { it.active && it.owner === owner && it.cookies }.firstOrNull() ?: return null
             return window.bridge.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
         }
 
         @JvmStatic fun currentEdits(owner: DirectoryContext): DirectoryOptions.Edits? {
-            if (Looper.myLooper() != Looper.getMainLooper()) return null
-            val window = windows.values.singleOrNull { it.active && it.owner === owner && it.edits != null } ?: return null
+            if (!onMain()) return null
+            val window = windows.values.filter { it.active && it.owner === owner && it.edits != null }.firstOrNull() ?: return null
             return window.edits?.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
         }
 
         fun open(ticket: String, owner: DirectoryContext, bridge: IReadPublic, cookies: Boolean, edits: DirectoryOptions.Edits?): DirectoryWindow? {
             if (ticket.isEmpty()) return null
+            val deferred = lazyTickets.remove(ticket)
             val window = DirectoryWindow(ticket,owner,bridge,cookies,edits)
             if (windows.putIfAbsent(ticket,window) != null) return null
+            if (deferred) {
+                thread.set(window)
+                return window
+            }
             try {
-                if (bridge.showWindow(ticket) && window.ready.await(3500,TimeUnit.MILLISECONDS) &&
+                if (bridge.showWindow(ticket) && window.ready.await(5000,TimeUnit.MILLISECONDS) &&
                     window.active && window.activity != null) {
+                    window.opened = true
                     thread.set(window)
                     return window
                 }

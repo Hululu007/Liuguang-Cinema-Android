@@ -64,6 +64,7 @@ internal class CloudRangeProxy {
         @Volatile var davSize = minOf(chunkBytes,384 * 1024)
         @Volatile var probe: Probe? = null
         @Volatile var sequential = false
+        @Volatile var rangeUnsupported = false
     }
 
     internal class Probe(
@@ -147,6 +148,8 @@ internal class CloudRangeProxy {
 
     @Volatile private var server: ServerSocket? = null
     val port: Int get() = server?.localPort ?: 0
+    /** Invoked with the origin URL when a probe proves the source ignores Range. */
+    @Volatile internal var onRangeUnsupported: ((String) -> Unit)? = null
 
     @Synchronized fun start() {
         if (server != null) return
@@ -260,9 +263,18 @@ internal class CloudRangeProxy {
         }
     }
 
+    /** After a 200/non-range probe this route is streamed sequentially only. */
+    @Synchronized internal fun supportsRandomAccess(url: String): Boolean {
+        if (!isOwnUrl(url)) return false
+        val id = url.toHttpUrlOrNull()?.pathSegments?.getOrNull(1) ?: return false
+        val route = routes[id] ?: return false
+        return !route.rangeUnsupported
+    }
+
     @Synchronized fun davReadAhead(): String {
         val route = routes.values.lastOrNull { it.dav } ?: return ""
         return when {
+            route.rangeUnsupported -> "顺序读取（不支持拖动）"
             route.sequential -> "顺序读取"
             route.window > 1 -> "并行预读 · ${route.window} 块 · 单块最多 ${route.chunkBytes / 1024} KiB"
             route.probe == null -> "正在确认分段读取支持"
@@ -300,12 +312,24 @@ internal class CloudRangeProxy {
                         Probe(part.total,type,true,etag,modified)
                     }
                     // Accept-Ranges is only a hint. A 200 did not demonstrate random access.
-                    200 -> Probe(response.identityLength(),type,false,etag,modified)
+                    200 -> {
+                        val hinted = response.header("Accept-Ranges")
+                            ?.split(',')?.any { it.trim().equals("bytes",true) } == true
+                        if (!hinted) {
+                            route.rangeUnsupported = true
+                            route.sequential = true
+                        }
+                        Probe(response.identityLength(),type,false,etag,modified)
+                    }
                     else -> throw ProtocolException("Probe failed")
                 }
             }
             transfer.checkActive()
             route.probe = probe
+            if (route.rangeUnsupported && probe.partial == false) {
+                val callback = onRangeUnsupported
+                if (callback != null) runCatching { callback(route.request.url.toString()) }
+            }
             probe
         } catch (e: IOException) {
             transfer.checkActive()
@@ -428,6 +452,15 @@ internal class CloudRangeProxy {
             } else requested
             val info = probe(route,transfer)
             if (route.dav && (!info.partial || info.validator == null)) route.sequential = true
+            if (route.rangeUnsupported) {
+                // The origin ignores Range. Behave like a real non-range server:
+                // ignore the client's Range and stream the identity from byte zero
+                // with 200 and no Accept-Ranges instead of pretending to seek.
+                val total = info.size
+                if (request.method == "HEAD") return reply.start(200,info.type,total,false)
+                transfer.checkActive()
+                return direct(transfer,route,info,null,null,reply)
+            }
             transfer.checkActive()
             val total = info.size
             if (request.method == "HEAD") {
@@ -593,6 +626,19 @@ internal class CloudRangeProxy {
                     range.first == 0L && range.last == null -> null
                     else -> throw ProtocolException("Unverifiable file size")
                 }
+                // Some non-DAV cloud servers answer the one-byte probe with 200 + Accept-Ranges
+                // but still ignore every real Range. Detect that on the first ranged GET and
+                // expose the source as non-seekable from then on. WebDAV keeps single-pass skip.
+                val ignoredRange = !route.dav && range != null && received == null && !info.partial &&
+                    target != null && target.first > 0L
+                if (ignoredRange) {
+                    route.rangeUnsupported = true
+                    route.sequential = true
+                    onRangeUnsupported?.let { callback ->
+                        runCatching { callback(route.request.url.toString()) }
+                    }
+                }
+                val outTarget = if (ignoredRange) null else target
                 if (received != null && (target != received && (range != null || received.length != total)))
                     throw ProtocolException("Unexpected range in direct response")
                 val input = response.body!!.byteStream()
@@ -600,14 +646,14 @@ internal class CloudRangeProxy {
                 val buffer = ByteArray(COPY_BUFFER)
                 // A 200 starts at byte zero even when its advertised length matches a chunk.
                 // Discard the real prefix once, before claiming a nonzero range to the player.
-                var skip = if (received == null && target != null) target.first else 0L
+                var skip = if (received == null && outTarget != null) outTarget.first else 0L
                 while (skip > 0) {
                     transfer.checkActive()
                     val n = input.read(buffer,0,minOf(skip,buffer.size.toLong()).toInt())
                     if (n <= 0) throw EOFException("File ended before requested offset")
                     skip -= n
                 }
-                val length = target?.length ?: total
+                val length = outTarget?.length ?: total
                 var left = length ?: Long.MAX_VALUE
                 val requireEnd = received != null || declared == null && (target == null || target.last == target.total-1)
                 if (left == 0L && !reply.committed) {
@@ -617,8 +663,8 @@ internal class CloudRangeProxy {
                 if (left <= COPY_BUFFER) {
                     if (requireEnd) input.readCloudChunk(buffer,left.toInt()) else input.readCloudBytes(buffer,left.toInt())
                     transfer.checkActive()
-                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,length,
-                        received != null || target != null,target?.contentRange)
+                    if (!reply.committed) reply.start(if (outTarget == null) 200 else 206,type,length,
+                        received != null || outTarget != null,outTarget?.contentRange)
                     reply.out.write(buffer,0,left.toInt())
                     reply.out.flush()
                     return
@@ -633,8 +679,8 @@ internal class CloudRangeProxy {
                     left -= n
                     if (left == 0L && requireEnd && input.read() != -1)
                         throw ProtocolException("Oversized media range")
-                    if (!reply.committed) reply.start(if (target == null) 200 else 206,type,length,
-                        received != null || target != null,target?.contentRange)
+                    if (!reply.committed) reply.start(if (outTarget == null) 200 else 206,type,length,
+                        received != null || outTarget != null,outTarget?.contentRange)
                     reply.out.write(buffer,0,n)
                 }
                 if (!reply.committed) reply.start(200,type,0,false)

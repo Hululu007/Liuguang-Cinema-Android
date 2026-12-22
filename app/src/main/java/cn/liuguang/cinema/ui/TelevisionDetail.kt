@@ -108,7 +108,10 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                     }
                     if(!short && film.actor.isNotBlank()) Text("主演    ${film.actor}",Modifier.fillMaxWidth(.58f),
                         color=pearl.copy(.86f),style=typography.bodyLarge,maxLines=1,overflow=TextOverflow.Ellipsis)
-                    if(film.description.isNotBlank()) Text(film.description,Modifier.fillMaxWidth(.56f),
+                    if(film.description.isNotBlank()) Text(film.description,
+                        Modifier.fillMaxWidth(.62f).focusRing(controlRadius,Optic.Cinema).clip(controlRadius)
+                            .clickable(role=Role.Button,onClickLabel="查看完整简介") { sheet = TvSheet.Synopsis }
+                            .padding(horizontal=6.dp,vertical=4.dp),
                         style=typography.bodyLarge,color=pearl.copy(.87f),maxLines=if(short) 2 else 3,overflow=TextOverflow.Ellipsis)
                     FlowRow(Modifier.fillMaxWidth().padding(horizontal = 6.dp, vertical = 8.dp),
                         verticalArrangement=Arrangement.spacedBy(12.dp),horizontalArrangement=Arrangement.spacedBy(14.dp)) {
@@ -141,6 +144,8 @@ private enum class TvSheet { Synopsis, Sources, Download, Line, Episodes, Relate
                             }
                         }
                         TvCommand("简介",Icons.Outlined.Info,focusFor(TvSheet.Synopsis)) { sheet=TvSheet.Synopsis }
+                        if (site != null && SiteAccounts.eligible(site) && !model.store.flag("private"))
+                            TvCommand("仓库授权",Icons.Outlined.VerifiedUser) { model.openUnifiedAuth(site) }
                         if(model.canDownload(state)) TvCommand("下载",Icons.Outlined.Download,focusFor(TvSheet.Download)) { sheet=TvSheet.Download }
                     }
                     if(state.error.isNotEmpty()) Text(state.error,style=typography.bodyMedium,color=pearl)

@@ -128,7 +128,11 @@ class LinkService : Service() {
         startForeground(41765, notification("正在连接电脑"))
         lastPostedAt = SystemClock.elapsedRealtime()
         val target = invite?.peer ?: Peer.read(store.json("link.peer"))
-        if (target == null) { stopSelf(); return START_NOT_STICKY }
+        if (target == null) {
+            clearMissingTarget({ store.put("link.enabled", it) }, ::report)
+            stopSelf()
+            return START_NOT_STICKY
+        }
         val previous = runner
         previous?.cancel()
         active?.close()
@@ -337,6 +341,12 @@ class LinkService : Service() {
             route == LinkPath.USB -> "数据线通道未就绪：请连接数据线并允许 USB 调试，或切换其他方式"
             route == LinkPath.RADIO -> "确认电脑端显示蓝牙已就绪，并核对系统蓝牙配对"
             else -> "检查两端网络与电脑防火墙"
+        }
+        internal const val MISSING_TARGET_STATUS = "配对未完成，请重新与电脑配对"
+        /** A service can be started with a stale enabled flag after its pairing was removed. */
+        internal fun clearMissingTarget(disable: (Boolean) -> Unit, report: (String) -> Unit) {
+            disable(false)
+            report(MISSING_TARGET_STATUS)
         }
         fun resume(context: Context) {
             val store = CinemaData.vault

@@ -137,7 +137,7 @@ internal fun Modifier.stageEdge(enabled: Boolean = true): Modifier =
 @Composable internal fun HomeSection(title: String, trailing: String = "", more: (() -> Unit)? = null) {
     Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp).heightIn(min = 36.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(title,Modifier.weight(1f),style = typography.titleLarge,fontWeight = FontWeight.Bold)
-        if (more != null) Row(Modifier.heightIn(min = 48.dp).focusRing().clip(radius).clickable(role = Role.Button,onClick = more),
+        if (more != null) Row(Modifier.heightIn(min = 48.dp).focusRing().clip(radius).menuAction { more() },
             verticalAlignment = Alignment.CenterVertically) {
             Text(trailing,style = typography.labelMedium,color = palette.onSurfaceVariant)
             Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint = palette.onSurfaceVariant)

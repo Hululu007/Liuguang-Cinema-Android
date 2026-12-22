@@ -432,8 +432,10 @@ open class DirectoryService : Service() {
                     runtime.editSettings(edits)
                     editing = edits != null
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
-                    if (!isolated && request.optString("_window") == requestId)
+                    if (!isolated && request.optString("_window") == requestId) {
+                        if (request.optBoolean("_windowLazy")) DirectoryWindow.defer(requestId)
                         window = runtime.openWindow(requestId,network,edits)
+                    }
                     if (request.optString("op") == "proxy") {
                         // The worker can be recreated between playback and a
                         // playlist/key request. Rebind only its local archive.
@@ -712,6 +714,11 @@ open class DirectoryService : Service() {
                 .headers(wire.headers()).body(wire.body.toResponseBody(null)).build()
         }
 
+    override fun onCreate() {
+        super.onCreate()
+        installHelperThreadShield()
+    }
+
     override fun onBind(intent: Intent) = binder
     override fun onUnbind(intent: Intent?): Boolean {
         runtimes.closeAll()
@@ -722,6 +729,36 @@ open class DirectoryService : Service() {
         runtimes.closeAll()
         executor.shutdown()
         super.onDestroy()
+    }
+
+    companion object {
+        private val threadShieldInstalled = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        /** Contain non-fatal errors (e.g. optional native LinkageError or RuntimeException)
+         * thrown by third-party spider daemon threads so they cannot kill :directory / :directory_native
+         * and abort concurrent requests with PIPE_EMPTY. Main-looper errors and JVM-level
+         * VirtualMachineErrors keep default crash handling. */
+        internal fun shouldContainHelperThreadError(
+            thread: Thread,
+            mainThread: Thread?,
+            error: Throwable
+        ): Boolean = thread !== mainThread && error !is VirtualMachineError
+
+        private fun installHelperThreadShield() {
+            if (!threadShieldInstalled.compareAndSet(false, true)) return
+            val previous = Thread.getDefaultUncaughtExceptionHandler()
+            Thread.setDefaultUncaughtExceptionHandler { thread, error ->
+                val main = runCatching { android.os.Looper.getMainLooper()?.thread }.getOrNull()
+                if (shouldContainHelperThreadError(thread, main, error)) {
+                    android.util.Log.w(
+                        "DirectoryService",
+                        "Contained uncaught ${error.javaClass.simpleName} on helper thread ${thread.name}"
+                    )
+                } else {
+                    previous?.uncaughtException(thread, error)
+                }
+            }
+        }
     }
 }
 

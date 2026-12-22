@@ -684,4 +684,23 @@ object BiliClient {
                 accessHint(doc,parsed,session.isNotBlank()),owner,consent)
         )
     }
+
+    /** A resolved Bili stream can be re-signed after its CDN URL expires (HTTP 403). */
+    internal fun refreshable(play: Playback): Boolean {
+        val access = play.biliAccess ?: return false
+        return access.episodeId.isNotBlank() && play.resolvedIndex == play.index && !play.live &&
+            play.cacheId.isEmpty() && play.cast == null
+    }
+
+    internal suspend fun refreshPlayback(store: Vault, play: Playback): Playback {
+        val access = play.biliAccess ?: throw UserProblem("请重新打开本集")
+        if (!refreshable(play) || !access.usable(store) || store.flag("private"))
+            throw UserProblem("站点或账号已变化，请重新打开本集")
+        val personal = access.allowed && !store.flag("private")
+        val updated = resolve(store,play,personal=personal,episodeId=access.episodeId,owner=access.owner)
+        currentCoroutineContext().ensureActive()
+        if (!access.usable(store) || updated.biliAccess?.usable(store) != true || !refreshable(updated))
+            throw UserProblem("账号或站点已变化，请重新打开本集")
+        return updated
+    }
 }

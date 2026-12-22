@@ -238,7 +238,7 @@ class CinemaRegressionTest {
         assertTrue(url.contains("pg=2"))
         assertFalse(url.contains("#"))
         assertThrows(IllegalArgumentException::class.java) { CatalogRequest("player") }
-        assertThrows(IllegalArgumentException::class.java) { CatalogRequest("search","x".repeat(8193)) }
+        assertThrows(IllegalArgumentException::class.java) { CatalogRequest("search","x".repeat(65537)) }
     }
     @Test fun m3uAndTxtPreserveIndependentGroups() {
         val text = """#EXTM3U x-tvg-url="./guide.xml"

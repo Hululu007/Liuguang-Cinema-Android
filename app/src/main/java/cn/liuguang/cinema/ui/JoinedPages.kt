@@ -8,6 +8,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.RectangleShape
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
@@ -227,6 +228,12 @@ private class LastContent<T>(var value: T)
                     clip = true
                     shape = if (left >= right || (start == 0 && end == width)) RectangleShape
                         else if (rtl) PaneClip(width-end,width-start) else PaneClip(start,end)
+                    val coverage = (run.edge(index + 1, t) - run.edge(index, t)).coerceIn(0f, 1f)
+                    val calm = reduced || tv
+                    val scale = if (calm) 1f else .992f + .008f * coverage
+                    transformOrigin = TransformOrigin(.5f, .5f)
+                    scaleX = scale
+                    scaleY = scale
                 }
                 val bounds = if (wrap) Modifier.fillMaxWidth() else Modifier.fillMaxSize()
                 Box(bounds.then(traveling).pageInput(selected == page)) { content(page) }

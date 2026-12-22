@@ -119,10 +119,17 @@ internal object QualityMenu {
     // full-screen alpha layer over the decoder surface on large displays.
     AnimatedVisibility(menu != null,
         enter = EnterTransition.None,exit = ExitTransition.None) {
-        Box(Modifier.fillMaxSize().interactiveFrames().background(Color.Black.copy(.42f)),
+        Box(Modifier.fillMaxSize().interactiveFrames(),
             contentAlignment = if (wide) Alignment.CenterEnd else Alignment.BottomCenter) {
-            Box(Modifier.matchParentSize().focusProperties { canFocus = false }.clickable(indication = null, interactionSource = null,
-                onClickLabel = "关闭面板", onClick = state::dismissDrawer))
+            Box(Modifier.matchParentSize()
+                .then(if (layout.reduce || layout.tv) Modifier else Modifier.animateEnterExit(
+                    enter = fadeIn(tween(enterMs, easing = pageEase)),
+                    exit = fadeOut(tween(exitMs, easing = returnEase))
+                ))
+                .background(Color.Black.copy(.42f))
+                .focusProperties { canFocus = false }
+                .clickable(indication = null, interactionSource = null,
+                    onClickLabel = "关闭面板", onClick = state::dismissDrawer))
             val font = LocalDensity.current.fontScale
             // Give the three segmented video settings room to stay side by side
             // even on 720p TVs with enlarged text. Keep the left picture visible.
@@ -144,9 +151,27 @@ internal object QualityMenu {
             val drag = rememberDraggableState { movement ->
                 progress.floatValue = (progress.floatValue+movement).coerceIn(0f,threshold*3f)
             }
+            val panelEnter = if (layout.reduce) EnterTransition.None else {
+                val slide = slideIn(tween(enterMs, easing = pageEase)) {
+                    if (layout.tv) androidx.compose.ui.unit.IntOffset(shift, 0)
+                    else if (wide) androidx.compose.ui.unit.IntOffset(it.width / 2, 0)
+                    else androidx.compose.ui.unit.IntOffset(0, it.height / 3)
+                }
+                val scale = scaleIn(tween(enterMs, easing = pageEase), initialScale = .94f)
+                if (layout.tv) slide + scale else slide + fadeIn(tween(enterMs, easing = pageEase)) + scale
+            }
+            val panelExit = if (layout.reduce) ExitTransition.None else {
+                val slide = slideOut(tween(exitMs, easing = returnEase)) {
+                    if (layout.tv) androidx.compose.ui.unit.IntOffset(shift, 0)
+                    else if (wide) androidx.compose.ui.unit.IntOffset(it.width / 2, 0)
+                    else androidx.compose.ui.unit.IntOffset(0, it.height / 3)
+                }
+                val scale = scaleOut(tween(exitMs, easing = returnEase), targetScale = .94f)
+                if (layout.tv) slide + scale else slide + fadeOut(tween(exitMs, easing = returnEase)) + scale
+            }
             if (visible != null) Surface(panel.animateEnterExit(
-                enter = slideIn(tween(enterMs,easing = glide)) { if (layout.tv) androidx.compose.ui.unit.IntOffset(shift,0) else if (wide) androidx.compose.ui.unit.IntOffset(it.width/2,0) else androidx.compose.ui.unit.IntOffset(0,it.height/3) },
-                exit = if (layout.tv) ExitTransition.None else slideOut(tween(exitMs)) { if (wide) androidx.compose.ui.unit.IntOffset(it.width/2,0) else androidx.compose.ui.unit.IntOffset(0,it.height/3) }
+                enter = panelEnter,
+                exit = panelExit
             ).graphicsLayer {
                 val distance = if (settling) rebound.value else progress.floatValue
                 translationX = if (wide) distance else 0f
@@ -204,12 +229,15 @@ internal object QualityMenu {
                         val moveBack = initialState.second > targetState.second
                         val effect = when {
                             layout.reduce -> EnterTransition.None togetherWith ExitTransition.None
-                            moveBack -> EnterTransition.None togetherWith slideOutHorizontally(tween(ms,easing=glide)) { it }
-                            else -> slideInHorizontally(tween(ms,easing=glide)) { it } togetherWith
+                            moveBack -> EnterTransition.None togetherWith (
+                                slideOutHorizontally(tween(ms, easing = returnEase)) { it } +
+                                    fadeOut(tween(ms, easing = returnEase)))
+                            else -> (slideInHorizontally(tween(ms, easing = pageEase)) { it } +
+                                fadeIn(tween(ms, easing = pageEase))) togetherWith
                                 ExitTransition.KeepUntilTransitionsFinished
                         }
                         effect.apply { targetContentZIndex = targetState.second.toFloat() } using
-                            SizeTransform(clip = true) { _,_ -> tween(ms,easing = glide) }
+                            SizeTransform(clip = true) { _,_ -> tween(ms, easing = pageEase) }
                     },label = "播放面板切换") { (page,_) ->
                         Box(Modifier.fillMaxWidth().background(palette.surface.copy(alpha = 1f))) {
                             PlaybackOptions(model,item,state,page,launch)

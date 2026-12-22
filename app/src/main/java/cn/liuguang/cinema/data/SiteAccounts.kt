@@ -69,6 +69,8 @@ internal class SiteAccounts(private val store: Vault) {
         internal fun canDelegateScript(site: Site, login: LoginSite) = eligible(site) && site.script &&
             login in setOf(LoginSite.BILI,LoginSite.QUARK,LoginSite.UC,LoginSite.BAIDU)
         private fun key(site: Site, login: LoginSite) = site.hash + "." + login.name
+        private fun repoKey(source: String, login: LoginSite) = "repo:" + source.sha256() + "." + login.name
+        private fun originalKey(source: String, login: LoginSite) = "local.siteOriginal." + source.sha256() + "." + login.name
         private fun identity(account: Account) = (account.id + ":" + account.canonicalIdentity()).sha256()
         private val keyCharacters = Regex("[A-Za-z0-9._-]{6,48}")
         private val separators = Regex("[._-]")
@@ -187,37 +189,150 @@ internal class SiteAccounts(private val store: Vault) {
         return index
     }
     private fun row(site: Site, login: LoginSite) = grants().optJSONObject(key(site,login))
+    private fun repoRow(source: String, login: LoginSite) = grants().optJSONObject(repoKey(source,login))
+    private fun effectiveRow(site: Site, login: LoginSite) = row(site,login) ?: repoRow(site.source,login)
     private fun digest(site: Site) = store.string(site.componentId)
+
+    /** Whether the user explicitly chose the repository's own implementation for this service. */
+    fun isUsingOriginalImpl(source: String, login: LoginSite): Boolean = synchronized(store) {
+        source.isNotBlank() && store.flag(originalKey(source,login),false)
+    }
+
+    fun setUseOriginalImpl(source: String, login: LoginSite, original: Boolean) = synchronized(store) {
+        if (source.isBlank()) return@synchronized
+        store.put(originalKey(source,login),if (original) true else null)
+    }
+
     fun status(site: Site, login: LoginSite): SiteAccess = synchronized(store) {
         if (!eligible(site)) return@synchronized SiteAccess.NATIVE
-        val entry = row(site,login) ?: return@synchronized SiteAccess.NATIVE
-        if (entry.optBoolean("off")) return@synchronized SiteAccess.DETACHED
-        if (store.flag("private") || entry.text("component") != site.componentId ||
-            entry.text("jar") != digest(site)) return@synchronized SiteAccess.CHANGED
-        val id = entry.text("owner")
-        // Script grants are a distinct, read-only record. Never reinterpret an
-        // old native record or a malformed selection as script permission.
-        if (site.script != entry.optBoolean("script") || site.script &&
-            (!canDelegateScript(site,login) || entry.optBoolean("shared") || entry.text("group").isNotBlank() ||
-                id.isEmpty() || entry.text("id").isBlank() || !entry.text("jar").matches(digestPattern)))
-            return@synchronized SiteAccess.CHANGED
-        if (id != current(login)) SiteAccess.CHANGED
-        else if (id.isEmpty()) SiteAccess.RECEIVE
-        else if (entry.optBoolean("shared")) SiteAccess.SHARED else SiteAccess.LINKED
+        val siteEntry = row(site,login)
+        if (siteEntry != null) {
+            if (siteEntry.optBoolean("off")) return@synchronized SiteAccess.DETACHED
+            if (store.flag("private") || siteEntry.text("component") != site.componentId ||
+                siteEntry.text("jar") != digest(site)) return@synchronized SiteAccess.CHANGED
+            val id = siteEntry.text("owner")
+            // Script grants are a distinct, read-only record. Never reinterpret an
+            // old native record or a malformed selection as script permission.
+            if (site.script != siteEntry.optBoolean("script") || site.script &&
+                (!canDelegateScript(site,login) || siteEntry.optBoolean("shared") || siteEntry.text("group").isNotBlank() ||
+                    id.isEmpty() || siteEntry.text("id").isBlank() || !siteEntry.text("jar").matches(digestPattern)))
+                return@synchronized SiteAccess.CHANGED
+            return@synchronized if (id != current(login)) SiteAccess.CHANGED
+            else if (id.isEmpty()) SiteAccess.RECEIVE
+            else if (siteEntry.optBoolean("shared")) SiteAccess.SHARED else SiteAccess.LINKED
+        }
+        val repoEntry = repoRow(site.source,login) ?: return@synchronized SiteAccess.NATIVE
+        if (repoEntry.optBoolean("off")) return@synchronized SiteAccess.DETACHED
+        if (store.flag("private")) return@synchronized SiteAccess.CHANGED
+        val id = repoEntry.text("owner")
+        if (id.isEmpty() || id != current(login)) return@synchronized SiteAccess.CHANGED
+        if (!digest(site).matches(digestPattern)) return@synchronized SiteAccess.NATIVE
+        if (site.script) {
+            if (canDelegateScript(site,login)) SiteAccess.LINKED else SiteAccess.NATIVE
+        } else if (canShare(site)) {
+            if (repoEntry.optBoolean("shared")) SiteAccess.SHARED
+            else if (login == LoginSite.ALI) SiteAccess.NATIVE
+            else SiteAccess.LINKED
+        } else SiteAccess.NATIVE
+    }
+
+    fun repoStatus(source: String, sites: List<Site>, login: LoginSite): SiteAccess = synchronized(store) {
+        if (source.isBlank() || store.flag("private")) return@synchronized SiteAccess.NATIVE
+        val entry = repoRow(source,login)
+        if (entry != null) {
+            if (entry.optBoolean("off")) return@synchronized SiteAccess.DETACHED
+            val id = entry.text("owner")
+            if (id.isEmpty() || id != current(login)) return@synchronized SiteAccess.CHANGED
+            return@synchronized if (entry.optBoolean("shared")) SiteAccess.SHARED else SiteAccess.LINKED
+        }
+        val states = sites.filter(::eligible).map { status(it,login) }
+        when {
+            states.any { it == SiteAccess.SHARED } -> SiteAccess.SHARED
+            states.any { it == SiteAccess.LINKED } -> SiteAccess.LINKED
+            states.any { it == SiteAccess.CHANGED } -> SiteAccess.CHANGED
+            states.isNotEmpty() && states.all { it == SiteAccess.DETACHED } -> SiteAccess.DETACHED
+            else -> SiteAccess.NATIVE
+        }
+    }
+
+    /** Authorize the app's logged-in cloud/Bili account for the entire repository
+     * (all compatible native components and script sites in one atomic grant). */
+    fun configureRepository(source: String, sites: List<Site>, digests: Map<String,String>, login: LoginSite,
+                            shared: Boolean, expectedLogin: Long, expectedAccess: Long): Int = synchronized(store) {
+        val owner = current(login)
+        if (source.isBlank() || store.flag("private") || owner.isBlank() ||
+            expectedLogin != store.loginRevision(login) || expectedAccess != store.siteAccountRevision.value)
+            throw UserProblem("账号或授权已变化，请重新打开")
+        val useShared = shared || login == LoginSite.ALI
+        val entries = store.json(KEY)
+        val group = UUID.randomUUID().toString()
+        val rKey = repoKey(source,login)
+        entries.put(rKey,JSONObject().put("repo",true).put("source",source).put("owner",owner)
+            .put("off",false).put("shared",useShared)
+            .put("publicSearch",login == LoginSite.BILI).put("officialPlayback",login == LoginSite.BILI)
+            .put("group",group).put("id",UUID.randomUUID().toString()))
+        var count = 0
+        for (site in sites) {
+            if (!eligible(site) || site.source != source) continue
+            val name = key(site,login)
+            val jar = digests[site.hash]?.takeIf { it.matches(digestPattern) && it == digest(site) }
+            if (jar == null) {
+                entries.remove(name)
+                continue
+            }
+            if (!entries.has(name) && entries.length() >= LIMIT) break
+            if (site.script) {
+                if (!canDelegateScript(site,login)) continue
+                entries.put(name,JSONObject().put("component",site.componentId).put("jar",jar)
+                    .put("owner",owner).put("off",false).put("shared",false)
+                    .put("publicSearch",login == LoginSite.BILI)
+                    .put("script",true).put("officialPlayback",login == LoginSite.BILI)
+                    .put("id",UUID.randomUUID().toString()))
+                count++
+            } else if (canShare(site)) {
+                entries.put(name,JSONObject().put("component",site.componentId).put("jar",jar)
+                    .put("owner",owner).put("off",false).put("shared",useShared)
+                    .put("publicSearch",login == LoginSite.BILI)
+                    .put("group",group).put("id",UUID.randomUUID().toString()))
+                count++
+            }
+        }
+        store.put(originalKey(source,login),null)
+        store.put(KEY,entries)
+        dismiss()
+        count
+    }
+
+    fun detachRepository(source: String, sites: List<Site>, login: LoginSite, expectedAccess: Long) = synchronized(store) {
+        if (source.isBlank() || store.flag("private") || store.siteAccountRevision.value != expectedAccess)
+            throw UserProblem("授权已变化，请重新打开")
+        val entries = store.json(KEY)
+        entries.remove(repoKey(source,login))
+        for (site in sites) {
+            if (site.source != source) continue
+            val name = key(site,login)
+            if (entries.has(name)) {
+                entries.optJSONObject(name)?.put("owner","")?.put("off",true)?.put("shared",false)
+                    ?.put("id",UUID.randomUUID().toString())?.remove("group")
+            }
+        }
+        store.put(KEY,entries)
+        dismiss()
     }
 
     /** An official Bili page may be resolved locally for an ordinary catalog.
      * A revoked or mismatched component must remain a guest, even on refresh. */
     fun biliConsent(site: Site): String? = synchronized(store) {
         if (site.fromPeer || store.flag("private")) return@synchronized null
+        val entry = effectiveRow(site,LoginSite.BILI)
         if (site.script) {
             if (status(site,LoginSite.BILI) != SiteAccess.LINKED) return@synchronized null
-            return@synchronized row(site,LoginSite.BILI)?.takeIf { it.optBoolean("officialPlayback") }
+            return@synchronized entry?.takeIf { it.optBoolean("officialPlayback") }
                 ?.text("id")?.takeIf(String::isNotBlank)
         }
         when (status(site,LoginSite.BILI)) {
             SiteAccess.NATIVE -> ""
-            SiteAccess.LINKED, SiteAccess.SHARED -> row(site,LoginSite.BILI)?.text("id")?.takeIf(String::isNotBlank)
+            SiteAccess.LINKED, SiteAccess.SHARED -> entry?.text("id")?.takeIf(String::isNotBlank)
             else -> null
         }
     }
@@ -366,7 +481,7 @@ internal class SiteAccounts(private val store: Vault) {
     internal fun allowsPublicSearch(site: Site): Boolean = synchronized(store) {
         when (status(site,LoginSite.BILI)) {
             SiteAccess.SHARED -> true
-            SiteAccess.LINKED -> row(site,LoginSite.BILI)?.optBoolean("publicSearch") == true
+            SiteAccess.LINKED -> effectiveRow(site,LoginSite.BILI)?.optBoolean("publicSearch") == true
             else -> false
         }
     }
@@ -380,7 +495,7 @@ internal class SiteAccounts(private val store: Vault) {
             if (status(site,login) != SiteAccess.SHARED) return
             val owner = CloudCredentials.preferred(store,Provider.ALI) ?: return
             if (!owner.aliWeb || owner.expiresAt > System.currentTimeMillis()+45_000L) return
-            row(site,login)?.text("id") to owner
+            effectiveRow(site,login)?.text("id") to owner
         }
         val active = try { withTimeoutOrNull(15_000L) { AliSession.active(account,store,transport) } }
             catch (e: CancellationException) { throw e }
@@ -388,7 +503,7 @@ internal class SiteAccounts(private val store: Vault) {
         currentCoroutineContext().ensureActive()
         if (active == null) throw UserProblem("阿里云盘续期失败，请检查网络或重新登录")
         synchronized(store) {
-            if (row(site,login)?.text("id") != id || status(site,login) != SiteAccess.SHARED ||
+            if (effectiveRow(site,login)?.text("id") != id || status(site,login) != SiteAccess.SHARED ||
                 active != CloudCredentials.preferred(store,Provider.ALI)) throw UserProblem("账号或授权已变化，请重新选择")
         }
     }
@@ -409,7 +524,11 @@ internal class SiteAccounts(private val store: Vault) {
     fun revoke(component: String) = pruneWhere { _,row -> row.text("component") == component }
     fun prune(sites: List<Site>) {
         val hashes = sites.asSequence().map { it.hash }.toHashSet()
-        pruneWhere { name,_ -> name.substringBefore('.') !in hashes }
+        val repoKeys = sites.asSequence().map { "repo:" + it.source.sha256() }.toHashSet()
+        pruneWhere { name,_ ->
+            val prefix = name.substringBefore('.')
+            if (prefix.startsWith("repo:")) prefix !in repoKeys else prefix !in hashes
+        }
     }
 
     /** A reference is only a routing hint. The host also validates the original
@@ -420,10 +539,12 @@ internal class SiteAccounts(private val store: Vault) {
     }
     fun bindings(site: Site, jar: String): List<Binding> = synchronized(store) {
         if (!eligible(site) || store.flag("private") || store.string(KEY).isEmpty() || jar != digest(site)) return@synchronized emptyList()
-        val entries = grants()
         LoginSite.entries.mapNotNull { login ->
-            val row = entries.optJSONObject(key(site,login)) ?: return@mapNotNull null
-            if (site.script && status(site,login) != SiteAccess.LINKED) return@mapNotNull null
+            val row = effectiveRow(site,login) ?: return@mapNotNull null
+            if (row.optBoolean("off")) return@mapNotNull null
+            val currentStatus = status(site,login)
+            if (site.script && currentStatus != SiteAccess.LINKED) return@mapNotNull null
+            if (row.optBoolean("repo") && currentStatus !in setOf(SiteAccess.LINKED,SiteAccess.SHARED)) return@mapNotNull null
             val id = row.text("id")
             val proof = if (login == LoginSite.BILI) store.biliDirectory.proofRevision() else 0L
             Binding(site,login,id,store.loginRevision(login),jar,row.text("group").ifBlank { id },store.siteAccountRevision.value,proof)
@@ -433,7 +554,7 @@ internal class SiteAccounts(private val store: Vault) {
         if (store.flag("private") || b.accessRevision != store.siteAccountRevision.value ||
             b.revision != store.loginRevision(b.login) || b.jar != digest(b.site) ||
             b.login == LoginSite.BILI && b.proof != store.biliDirectory.proofRevision() ||
-            b.id != row(b.site,b.login)?.text("id")) SiteAccess.CHANGED else status(b.site,b.login)
+            b.id != effectiveRow(b.site,b.login)?.text("id")) SiteAccess.CHANGED else status(b.site,b.login)
     }
 
     // A ticket is owned by the selected playback only. The actual reply

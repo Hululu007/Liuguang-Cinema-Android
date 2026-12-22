@@ -123,7 +123,8 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
     val title = if (metadata) "查看详情" else if (resume) "继续播放" else "播放"
     val height = (if (compact) 144.dp else if (layout.tv) 189.dp else 220.dp) +
         ((scale-1f).coerceAtLeast(0f) * (if (compact) 85f else 112f)).dp
-    Box(modifier.fillMaxWidth().testTag("vod-featured").heightIn(min = height).clip(largeRadius).background(ink)) {
+    Box(modifier.fillMaxWidth().testTag("vod-featured").heightIn(min = height).clip(largeRadius).background(ink)
+        .filmAction("查看详情") { model.open(film) }) {
         Crossfade(film,modifier = Modifier.matchParentSize(),animationSpec = tween(if (layout.reduce) 0 else 205),label = "海报背景") {
             Box(Modifier.fillMaxSize(),contentAlignment = Alignment.CenterEnd) {
                 Artwork(it,true,Modifier.fillMaxWidth(if (layout.tv || layout.tablet) .63f else 1f).fillMaxHeight(),
@@ -246,7 +247,8 @@ internal val LocalCatalogNotice = compositionLocalOf<SnackbarHostState?> { null 
                         val film = last
                         val seen = model.store.resume(film)
                         Row(Modifier.fillMaxWidth().heightIn(min = 56.dp).focusRing().clip(radius)
-                            .glass(radius,Optic.Card).clickable { model.open(film,playNow = true) }.padding(horizontal = 10.dp),
+                            .glass(radius,Optic.Card).filmAction("继续播放") { model.open(film,playNow = true) }
+                            .padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                             Icon(Icons.Outlined.PlayCircle,"继续播放",tint = palette.secondary)
                             Text(film.name,Modifier.weight(1f),style = typography.titleMedium,maxLines = 1, overflow = TextOverflow.Ellipsis)

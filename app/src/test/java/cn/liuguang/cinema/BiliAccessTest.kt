@@ -2,11 +2,20 @@ package cn.liuguang.cinema
 
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.player.CaptionSources
+import kotlinx.coroutines.runBlocking
+import okhttp3.Headers
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
 
 class BiliAccessTest {
+    private fun jsonReply(url: String, body: String, cookies: List<String> = emptyList()): Pair<Boolean, WebResult> {
+        val headers = Headers.Builder().apply {
+            add("Content-Type","application/json")
+            cookies.forEach { add("Set-Cookie",it) }
+        }.build()
+        return false to WebResult(body.toByteArray(Charsets.UTF_8),headers,url)
+    }
     private val advert = """{"support_formats":[{"quality":32,"need_login":true},
         {"quality":80,"need_login":1},{"quality":120,"need_vip":true,"need_login":true},
         {"quality":9999,"need_login":true,"new_description":"spoof"}],
@@ -64,5 +73,76 @@ class BiliAccessTest {
         assertNull(CaptionSources.reference(next))
         assertTrue(BiliAccess("bili:1:2:0",2,false,false,"").usable(5,true))
         assertFalse(BiliAccess("bili:1:2:0",2,false,true,"").usable(2,false))
+    }
+
+    @Test fun qrLoginReusesVisitorTicketAndOrdinaryCacheClearKeepsProof() = runBlocking {
+        val reuse = BiliDirectory.Credentials(
+            "buvid3=existing3; buvid4=existing4; bili_ticket=existing-ticket",
+            "existing3","existing4","a".repeat(64),"OldAgent")
+        val visitor = BiliDirectory.loginVisitor(
+            "session-new","SESSDATA=session-new; bili_jct=csrf",BiliClient.BROWSER_UA,null,reuse)
+        assertNotNull(visitor)
+        assertEquals("existing3",visitor!!.buvid3)
+        assertEquals("existing4",visitor.buvid4)
+        assertTrue("SESSDATA=session-new" in visitor.cookie)
+        assertTrue("buvid3=existing3" in visitor.cookie)
+        assertTrue("bili_ticket=existing-ticket" in visitor.cookie)
+        assertFalse("bili_jct" in visitor.cookie)
+        assertNull(BiliDirectory.loginVisitor("session-new","SESSDATA=session-new",BiliClient.BROWSER_UA,null,null))
+
+        val directory = BiliDirectory { url,_ -> error("unexpected $url") }
+        directory.acceptLogin(LoginStep.Bili(BiliClient.Profile(7,"测试"),"session-new","",visitor))
+        val marker = directory.proofRevision()
+        assertTrue(marker > 0)
+        assertEquals("existing3",directory.cachedVisitor()?.buvid3)
+        assertNotNull(directory.verifiedCredentials("session-new"))
+        directory.clearCache()
+        assertEquals(marker,directory.proofRevision())
+        assertNotNull(directory.verifiedCredentials("session-new"))
+        directory.clearCache(keepVerification=false)
+        assertNull(directory.verifiedCredentials("session-new"))
+    }
+
+    @Test fun qrLoginSessionInstallsReusedVisitorForNewSession() = runBlocking {
+        val transport = LoginTransport { request ->
+            val url = request.url.toString()
+            when {
+                request.url.encodedPath.endsWith("/generate") -> jsonReply(url,
+                    """{"code":0,"data":{"qrcode_key":"bkey123","url":"https://account.bilibili.com/h5/account-h5/auth/scan-web?navhide=1&qrcode_key=bkey123"}}""")
+                request.url.encodedPath.endsWith("/poll") -> jsonReply(url,
+                    """{"code":0,"data":{"code":0}}""",
+                    listOf("SESSDATA=new-session; Domain=.bilibili.com; Path=/; Secure"))
+                request.url.encodedPath == "/x/web-interface/nav" -> {
+                    val cookie = request.header("Cookie").orEmpty()
+                    assertTrue("buvid3=existing3" in cookie)
+                    assertTrue("SESSDATA=new-session" in cookie)
+                    jsonReply(url,
+                        """{"code":0,"data":{"isLogin":true,"mid":12,"uname":"测试","wbi_img":{"img_url":"https://i0.hdslb.com/bfs/wbi/${"a".repeat(32)}.png","sub_url":"https://i0.hdslb.com/bfs/wbi/${"b".repeat(32)}.png"}}}""")
+                }
+                else -> error("unexpected $url")
+            }
+        }
+        val reuse = BiliDirectory.Credentials("buvid3=existing3; buvid4=existing4",
+            "existing3","existing4","r".repeat(64),"OldAgent")
+        val session = LoginSession(LoginSite.BILI,transport,{ 4_000_000L },visitorSource = { reuse })
+        session.start()
+        val step = session.poll() as LoginStep.Bili
+        assertEquals(12L,step.profile.id)
+        assertNotNull(step.visitor)
+        assertEquals("existing3",step.visitor!!.buvid3)
+        assertTrue("SESSDATA=new-session" in step.visitor!!.cookie)
+        assertFalse("bili_jct" in step.visitor!!.cookie)
+    }
+
+    @Test fun signedCdnPlaybackIsRefreshableOnlyForResolvedBiliAccess() {
+        val media = singleFilm("作品","https://cdn.example.org/v.m4s","bili")
+        val signed = BiliAccess("bili:1:2:0",1,true,true,"")
+        val play = Playback(media,stream="https://cdn.example.org/v.m4s",resolvedIndex=0,biliAccess=signed)
+        assertTrue(BiliClient.refreshable(play))
+        assertTrue(BiliClient.refreshable(play.copy(biliAccess=BiliAccess("bili:1:2:0",1,true,false,""))))
+        assertFalse(BiliClient.refreshable(play.copy(resolvedIndex=-1)))
+        assertFalse(BiliClient.refreshable(play.copy(live=true)))
+        assertFalse(BiliClient.refreshable(play.copy(cacheId="cached")))
+        assertFalse(BiliClient.refreshable(play.copy(biliAccess=null)))
     }
 }

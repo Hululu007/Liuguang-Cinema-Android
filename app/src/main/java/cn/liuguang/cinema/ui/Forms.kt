@@ -50,19 +50,20 @@ import kotlinx.coroutines.launch
 
 /** The dialog can be composed before Android routes remote keys to its window.
  * Focus once on entry, never again when returning from the input method. */
-@Composable internal fun TvInitialFocus(initial: FocusRequester) {
+@Composable internal fun TvInitialFocus(initial: FocusRequester, vararg keys: Any?) {
     val window = androidx.compose.ui.platform.LocalWindowInfo.current
-    LaunchedEffect(initial,window) {
+    LaunchedEffect(initial,window,*keys) {
         snapshotFlow { window.isWindowFocused }.first { it }
-        initial.requestFocus()
+        runCatching { initial.requestFocus() }
     }
 }
 
-@Composable private fun SheetClose(dismiss: () -> Unit) {
+@Composable private fun SheetClose(dismiss: () -> Unit, requester: FocusRequester? = null) {
     if (LocalLayout.current.tv) {
-        val initial = remember { FocusRequester() }
-        Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close,"关闭",dismiss) }
-        TvInitialFocus(initial)
+        val own = remember { FocusRequester() }
+        val target = requester ?: own
+        Box(Modifier.focusRequester(target)) { Tool(Icons.Outlined.Close,"关闭",dismiss) }
+        if (requester == null) TvInitialFocus(target)
     } else Tool(Icons.Outlined.Close,"关闭",dismiss)
 }
 
@@ -74,45 +75,84 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                                      content: @Composable ColumnScope.() -> Unit) {
     val layout = LocalLayout.current
     if(layout.rail) {
-        Dialog(onDismissRequest=dismiss,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
-            val enter = remember { Animatable(if (layout.reduce) 1f else 0f) }
-            LaunchedEffect(Unit) { if (!layout.reduce) enter.animateTo(1f, tween(175, easing = glide)) }
+        val reduce = layout.reduce
+        val scope = rememberCoroutineScope()
+        val enter = remember { Animatable(if (reduce) 1f else 0f) }
+        var closing by remember { mutableStateOf(false) }
+        val initial = remember { FocusRequester() }
+        LaunchedEffect(Unit) {
+            if (!reduce) enter.animateTo(1f, tween(230, easing = pageEase))
+        }
+        val close: () -> Unit = {
+            if (!closing) {
+                closing = true
+                if (reduce) dismiss() else scope.launch {
+                    try { enter.animateTo(0f, tween(180, easing = returnEase)) } finally { dismiss() }
+                }
+            }
+        }
+        if (layout.tv) TvInitialFocus(initial)
+        Dialog(onDismissRequest=close,properties=androidx.compose.ui.window.DialogProperties(usePlatformDefaultWidth=false,decorFitsSystemWindows=false)) {
             Column(Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().padding(horizontal=26.dp,vertical=18.dp)
                 .widthIn(max=if(layout.tv) 694.dp else 620.dp).fillMaxWidth()
                 .graphicsLayer {
                     val v = enter.value
                     alpha = v
-                    val s = .95f + .05f * v
+                    val s = .94f + .06f * v
                     scaleX = s; scaleY = s
+                    translationY = (1f - v) * 14.dp.toPx()
                 }
                 .clip(largeRadius).glass(largeRadius,Optic.Standard,LocalDaylight.current.unifiedHeaderSurface.copy(.96f)).padding(18.dp),
                 verticalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically) {
                     Text(title,Modifier.weight(1f),style=typography.titleLarge,fontWeight=FontWeight.Bold)
-                    if (focusClose) SheetClose(dismiss) else Tool(Icons.Outlined.Close,"关闭",dismiss)
+                    if (focusClose) SheetClose(close, initial)
+                    else if (layout.tv) Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close,"关闭",close) }
+                    else Tool(Icons.Outlined.Close,"关闭",close)
                 }
                 content()
             }
         }
         return
     }
+    val reduce = layout.reduce
     val sheet = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val shape = RoundedCornerShape(topStart = 28.dp,topEnd = 28.dp)
     val scope = rememberCoroutineScope()
     var closing by remember { mutableStateOf(false) }
+    val enter = remember { Animatable(if (reduce) 1f else 0f) }
+    val initial = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        if (!reduce) enter.animateTo(1f, tween(230, easing = pageEase))
+    }
+    if (layout.tv) TvInitialFocus(initial)
     val submit: (() -> Unit) -> Unit = { commit ->
         if (!closing) {
             closing = true
             commit()
-            if (layout.reduce) dismiss()
+            if (reduce) dismiss()
             else scope.launch {
-                try { sheet.hide() } finally {
-                    if (!sheet.isVisible) dismiss() else closing = false
+                try {
+                    enter.animateTo(0f, tween(160, easing = returnEase))
+                    sheet.hide()
+                } finally {
+                    if (!sheet.isVisible) dismiss() else {
+                        closing = false
+                        enter.snapTo(1f)
+                    }
                 }
             }
         }
     }
-    ModalBottomSheet(onDismissRequest = { if (!closing) dismiss() },sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
+    ModalBottomSheet(onDismissRequest = {
+        if (!closing) {
+            closing = true
+            if (reduce || !sheet.isVisible) dismiss()
+            else scope.launch {
+                try { enter.animateTo(0f, tween(160, easing = returnEase)) } finally { dismiss() }
+            }
+        }
+    },sheetState = sheet, sheetMaxWidth = 640.dp,shape = shape,
         dragHandle = null, containerColor = Color.Transparent,contentColor = palette.onSurface,
         // Leave the clock over the scrim even when a long sheet fills the viewport.
         modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top)),
@@ -121,6 +161,13 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
         contentWindowInsets = { WindowInsets(0) },
         scrimColor = Color(0x8206111b)) {
         Column(Modifier.fillMaxWidth().clip(shape).glass(shape,Optic.Standard,LocalDaylight.current.unifiedHeaderSurface.copy(.96f))
+            .graphicsLayer {
+                val v = enter.value
+                alpha = v
+                val s = .94f + .06f * v
+                scaleX = s; scaleY = s
+                translationY = (1f - v) * 10.dp.toPx()
+            }
             .windowInsetsPadding(WindowInsets.safeDrawing.union(phoneBottom)
                 .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom))
             .imePadding().padding(horizontal = 18.dp).padding(bottom = 18.dp),
@@ -129,7 +176,8 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                 .size(36.dp,4.dp).background(palette.outline.copy(.44f),glassPill))
             Row(Modifier.fillMaxWidth(),verticalAlignment = Alignment.CenterVertically) {
                 Text(title, Modifier.weight(1f),style = typography.titleLarge,fontWeight = FontWeight.Bold)
-                Tool(Icons.Outlined.Close,"关闭") { submit {} }
+                if (layout.tv) Box(Modifier.focusRequester(initial)) { Tool(Icons.Outlined.Close,"关闭") { submit {} } }
+                else Tool(Icons.Outlined.Close,"关闭") { submit {} }
             }
             CompositionLocalProvider(LocalSheetSubmit provides submit) { content() }
         }
@@ -144,16 +192,27 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
         }
         return
     }
-    Dialog(onDismissRequest = dismiss, properties = androidx.compose.ui.window.DialogProperties(decorFitsSystemWindows = false)) {
-        val reduce = LocalLayout.current.reduce
-        val enter = remember { Animatable(if (reduce) 1f else 0f) }
-        LaunchedEffect(Unit) { if (!reduce) enter.animateTo(1f, tween(175, easing = glide)) }
+    val formReduce = LocalLayout.current.reduce
+    val formScope = rememberCoroutineScope()
+    val formEnter = remember { Animatable(if (formReduce) 1f else 0f) }
+    var formClosing by remember { mutableStateOf(false) }
+    val formClose: () -> Unit = {
+        if (!formClosing) {
+            formClosing = true
+            if (formReduce) dismiss() else formScope.launch {
+                try { formEnter.animateTo(0f, tween(180, easing = returnEase)) } finally { dismiss() }
+            }
+        }
+    }
+    LaunchedEffect(Unit) { if (!formReduce) formEnter.animateTo(1f, tween(230, easing = pageEase)) }
+    Dialog(onDismissRequest = formClose, properties = androidx.compose.ui.window.DialogProperties(decorFitsSystemWindows = false)) {
         Surface(
             modifier = Modifier.windowInsetsPadding(WindowInsets.safeDrawing).imePadding().graphicsLayer {
-                val v = enter.value
+                val v = formEnter.value
                 alpha = v
-                val s = .95f + .05f * v
+                val s = .94f + .06f * v
                 scaleX = s; scaleY = s
+                translationY = (1f - v) * 12.dp.toPx()
             },
             shape = largeRadius, color = androidx.compose.ui.graphics.Color.Transparent, contentColor = palette.onSurface
         ) {
@@ -162,7 +221,7 @@ internal val LocalSheetSubmit = staticCompositionLocalOf<((() -> Unit) -> Unit)?
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(title, Modifier.weight(1f), style = typography.titleLarge)
-                    SheetClose(dismiss)
+                    SheetClose(formClose)
                 }
                 content()
             }

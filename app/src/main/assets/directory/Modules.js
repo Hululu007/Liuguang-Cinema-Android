@@ -420,14 +420,33 @@
     uriModule.uri = Uri;
     uriModule.URL = Uri;
     uriModule.default = uriModule;
+    function gbkHost(op, value) {
+        if (globalThis.lgHostGbk !== true || typeof globalThis.lgHostGbkCall !== 'function') return null;
+        try {
+            const result = globalThis.lgHostGbkCall(op, value);
+            return typeof result === 'string' ? result : null;
+        } catch (error) {
+            // A pending host request suspends the guest by throwing kind 'gbk'.
+            // Propagate it so Directory.js can report the replay state.
+            if (error && error.kind === 'gbk') throw error;
+            return null;
+        }
+    }
     function gbkDecode(input) {
         const bytes = toBytes(input);
+        const decoded = gbkHost('decode', b64Encode(bytes));
+        if (decoded !== null) return decoded;
         try {
             if (typeof TextDecoder !== 'undefined') return new TextDecoder('gbk').decode(new Uint8Array(bytes));
         } catch (_) { /* fall through */ }
         return utf8String(bytes);
     }
-    function gbkEncode(text) { return utf8Bytes(String(text)); }
+    function gbkEncode(text) {
+        const value = String(text);
+        const encoded = gbkHost('encode', value);
+        if (encoded !== null) return b64Decode(encoded);
+        return utf8Bytes(value);
+    }
     const gbk = { decode: gbkDecode, decodeURI: gbkDecode, encode: gbkEncode };
     function htmlparser2() {
         const sel = globalThis.lgSelectors || {};

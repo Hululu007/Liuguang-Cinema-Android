@@ -349,7 +349,7 @@
             // Never treat a catch block observing that suspension as the final
             // provider response. A real error is checked again on replay.
             if (waiting && /^(?:(?:读取|获取|请求|加载|网络|访问)(?:分类|列表|目录|页面|数据)?(?:失败|异常|错误):?)?(?:error:)?get$/.test(plain)) return;
-            if (/失败|错误|异常|无效|不可用|无法|不能|超时|过期|已停|停用|停止服务|维护中|失效|不支持|未找到|无结果|为空|重试|error|failed|failure|disabled|unavailable|unsupported|expired|timeout/.test(plain))
+            if (/失败|错误|异常|无效|不可用|无法|不能|超时|过期|已停|停用|停止服务|维护中|失效|不支持|为空|重试|error|failed|failure|disabled|unavailable|unsupported|expired|timeout/.test(plain))
                 return deny('uzRejected','TOAST');
             notice();
         }
@@ -423,16 +423,30 @@
         return provider;
     }
 
+    const rowKeys = ['list','data','rows','items','records','videos','vod_list','search_list',
+        'result','results','content'];
+    function extractRows(data,depth) {
+        if (Array.isArray(data)) return data;
+        if (depth >= 4 || !record(data)) return null;
+        for (const key of rowKeys) {
+            if (!Object.prototype.hasOwnProperty.call(data,key)) continue;
+            const found=extractRows(data[key],depth+1);
+            if (found) return found;
+        }
+        return null;
+    }
     function rows(data,fail) {
-        if (!Array.isArray(data)) fail('uzFormat','LIST');
-        return data;
+        const list = extractRows(data,0);
+        if (!list) fail('uzFormat','LIST');
+        return list;
     }
 
     // Ignore isolated placeholders without turning a nonempty but malformed
     // provider response into a successful empty page.
     function validRows(data,fail) {
-        const list = rows(data,fail).filter(record);
-        if (data.length && !list.length) fail('uzFormat','LIST');
+        const source = rows(data,fail);
+        const list = source.filter(record);
+        if (source.length && !list.length) fail('uzFormat','LIST');
         return list;
     }
 
@@ -480,7 +494,9 @@
         const categories = [], seen = new Set();
         const simpleOnly = typeof provider.getVideoList === 'function' &&
             typeof provider.getSubclassList !== 'function' && typeof provider.getSubclassVideoList !== 'function';
-        for (const item of validRows(response.data,fail)) {
+        const source = rows(response.data,fail), items = source.filter(record);
+        if (source.length && !items.length) fail('uzFormat','LIST');
+        for (const item of items) {
             const id = valueOf(item?.type_id), name = valueOf(item?.type_name);
             if (!name || !id || id.length > 8187 || /[\x00-\x1f\x7f]/.test(id)) continue;
             const key = (!simpleOnly && active(item.hasSubclass) ? 'uz.s:' : 'uz.c:') + id;
@@ -488,7 +504,7 @@
             seen.add(key);
             categories.push({type_id:key,type_name:name});
         }
-        if (response.data.length && !categories.length) fail('uzFormat','CLASS');
+        if (source.length && !categories.length) fail('uzFormat','CLASS');
         return {class:categories,list:[]};
     }
 
@@ -558,7 +574,8 @@
             return true;
         };
         if (!empty(response.headers)) return reject('SNIFFHEADER');
-        if ((response.urls?.length || 0) !== entries.length || entries.length > 1) return reject('SNIFFMULTI');
+        const urlList = rows(response.urls ?? [],fail);
+        if (urlList.length !== entries.length || entries.length > 1) return reject('SNIFFMULTI');
         if (!only(response,['error','data','urls','headers','sniffer','danMu']) ||
             response.sniffer != null && !record(response.sniffer) ||
             response.danMu != null && (!Array.isArray(response.danMu) || response.danMu.length) ||

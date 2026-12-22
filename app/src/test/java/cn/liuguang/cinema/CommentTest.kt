@@ -120,4 +120,40 @@ class CommentTest {
         task.cancelAndJoin()
         assertEquals(0,count)
     }
+
+    @Test fun nonSegmentedCommentFailureDoesNotPermanentlySuppressRetry() = runBlocking {
+        var calls = 0
+        val api = CommentCatalog(http = CommentHttp { _,_,_,_ ->
+            if (++calls == 1) throw IOException("temporary")
+            """<i><d p="2,1,25,16777215">A</d></i>""".toByteArray()
+        })
+        val track = CommentWindow(api,CommentMatch(CommentSource.Bili,CommentEpisode("888","上集",1),"测试"),"","")
+        assertEquals(0L,track.slot(1000))
+        assertEquals(0L,track.slot(6000))
+        try {
+            track.update(1000,0) { fail() }
+            fail("first fetch must fail")
+        } catch (_: IOException) {}
+        assertNotEquals("failed slot 0 must not stay permanently deduplicated",
+            track.slot(1000),track.slot(6000))
+        var cues = emptyList<TimedText.Cue>()
+        track.update(6000,0) { cues = it }
+        assertEquals(1,cues.size)
+        assertEquals(0L,track.slot(1000))
+        assertEquals(0L,track.slot(6000))
+    }
+
+    @Test fun liveCaptionsSurviveVariantReopenButNotEpisodeOrSourceChanges() {
+        val media = singleFilm("夜航","https://example.org/v.mp4","bili")
+        val base = Playback(media,stream="https://example.org/v.mp4",audioStream="https://example.org/a.m4s")
+        assertFalse(PlaybackService.liveCaptionsReset(base,
+            base.copy(stream="https://example.org/hd.mp4",audioStream="https://example.org/hd-a.m4s")))
+        assertFalse(PlaybackService.liveCaptionsReset(base,base.copy(stream="https://example.org/other.mp4")))
+        assertTrue(PlaybackService.liveCaptionsReset(base,
+            base.copy(film=media.copy(id="another"))))
+        assertTrue(PlaybackService.liveCaptionsReset(base,base.copy(audio=true)))
+        assertTrue(PlaybackService.liveCaptionsReset(base,base.copy(live=true)))
+        assertTrue(PlaybackService.liveCaptionsReset(base,base.copy(cacheId="offline")))
+        assertTrue(PlaybackService.liveCaptionsReset(null,base))
+    }
 }

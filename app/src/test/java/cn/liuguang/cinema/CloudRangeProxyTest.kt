@@ -490,4 +490,28 @@ class CloudRangeProxyTest {
         assertEquals(0,upstream.requestCount)
         get(fresh,"bytes=150-222").use { assertArrayEquals(data.copyOfRange(150,223),it.body!!.bytes()) }
     }
+
+    @Test fun sourceWithoutRangeStreamsFullIdentityAndIsMarkedNonSeekable() {
+        val ranges = CopyOnWriteArrayList<String?>()
+        val url = route { request ->
+            ranges += request.getHeader("Range")
+            full()
+        }
+        val offset = 2*block + 19
+        val last = offset + block + 36
+        get(url,"bytes=$offset-$last").use { response ->
+            assertEquals(200,response.code)
+            assertNull(response.header("Content-Range"))
+            assertNull(response.header("Accept-Ranges"))
+            assertArrayEquals(data,response.body!!.bytes())
+        }
+        assertFalse(proxy.supportsRandomAccess(url))
+        ranges.clear()
+        get(url,"bytes=$offset-$last").use { response ->
+            assertEquals(200,response.code)
+            assertArrayEquals(data,response.body!!.bytes())
+        }
+        assertTrue("subsequent requests must not send Range to a non-range origin",
+            ranges.all { it == null })
+    }
 }

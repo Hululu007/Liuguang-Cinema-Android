@@ -10,14 +10,18 @@ import android.net.Uri
 import androidx.core.net.toUri
 import cn.liuguang.cinema.data.*
 import kotlinx.coroutines.*
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
 import org.json.JSONObject
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 object MediaExtras {
     data class Song(val cover: ByteArray? = null, val title: String = "", val artist: String = "")
-    private val previews = Mutex()
+    private class Preview(val ranged: IjkInput?) {
+        fun cancel() { runCatching { ranged?.close() } }
+    }
+    private val previewTicket = AtomicLong()
+    private val activePreview = AtomicReference<Preview?>(null)
     suspend fun song(context: Context, item: Playback): Song = withContext(Dispatchers.IO) {
         if (!item.episode.url.startsWith("content:") && !item.episode.url.startsWith("file:")) return@withContext Song()
         val reader = MediaMetadataRetriever()
@@ -28,30 +32,44 @@ object MediaExtras {
                 reader.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ARTIST).orEmpty())
         } catch (_: Exception) { Song() } finally { runCatching { reader.release() } }
     }
-    /** Only one decode in flight, and an obsolete result is never installed by the caller. */
+    /** Latest preview wins. A stale extraction is cancelled instead of blocking
+     * later requests behind a global mutex; obsolete results are never installed. */
     suspend fun preview(context: Context, item: Playback, position: Long, network: Boolean): Bitmap? {
         if (item.audio || item.live || item.discImage || item.cacheId.isNotBlank()) return null
         val url = item.episode.url
         if (url.web() && (!network || !item.headers.isEmpty() ||
                 !Regex("""(?i)\.(mp4|mkv|webm|mov)(\?|$)""").containsMatchIn(url))) return null
         if (!(url.web() || url.startsWith("file:") || url.startsWith("content:"))) return null
-        return previews.withLock {
-            withContext(Dispatchers.IO) {
-                val reader = MediaMetadataRetriever()
-                val ranged = if (url.web() && (item.publicOnly || item.cast != null)) IjkInput(MediaNetwork.source(item),url.toUri()) else null
-                try {
-                    if (ranged != null) reader.setDataSource(ranged as android.media.MediaDataSource)
-                    else if (url.web()) reader.setDataSource(url, emptyMap())
-                    else reader.setDataSource(context, url.toUri())
-                    val time = position.coerceAtLeast(0L) * 1000
-                    if (android.os.Build.VERSION.SDK_INT >= 27) reader.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 203)
-                    else reader.getFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                } catch (ex: CancellationException) { throw ex }
-                catch (_: Exception) { null }
-                finally {
-                    runCatching { reader.release() }
-                    runCatching { ranged?.close() }
-                }
+        val ticket = previewTicket.incrementAndGet()
+        return withContext(Dispatchers.IO) {
+            currentCoroutineContext().ensureActive()
+            val reader = MediaMetadataRetriever()
+            val ranged = if (url.web() && (item.publicOnly || item.cast != null)) IjkInput(MediaNetwork.source(item),url.toUri()) else null
+            val handle = Preview(ranged)
+            activePreview.getAndSet(handle)?.cancel()
+            val job = currentCoroutineContext()[Job]
+            val cancellation = job?.invokeOnCompletion { cause ->
+                if (cause != null) handle.cancel()
+            }
+            try {
+                if (ticket != previewTicket.get()) return@withContext null
+                if (ranged != null) reader.setDataSource(ranged as android.media.MediaDataSource)
+                else if (url.web()) reader.setDataSource(url, emptyMap())
+                else reader.setDataSource(context, url.toUri())
+                currentCoroutineContext().ensureActive()
+                val time = position.coerceAtLeast(0L) * 1000
+                val frame = if (android.os.Build.VERSION.SDK_INT >= 27)
+                    reader.getScaledFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 360, 203)
+                else reader.getFrameAtTime(time, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                currentCoroutineContext().ensureActive()
+                if (ticket == previewTicket.get()) frame else null
+            } catch (ex: CancellationException) { throw ex }
+            catch (_: Exception) { null }
+            finally {
+                cancellation?.dispose()
+                activePreview.compareAndSet(handle,null)
+                runCatching { reader.release() }
+                runCatching { ranged?.close() }
             }
         }
     }

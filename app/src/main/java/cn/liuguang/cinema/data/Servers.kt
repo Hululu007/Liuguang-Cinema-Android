@@ -392,6 +392,9 @@ object Servers {
     private suspend fun aliProfile(account: Account, login: DriveFileLogin?, discover: Boolean = true): Account {
         val verified = AliSpaces.verified(account,aliReply(account,login,AliSession.url(account,"profile"),JSONObject()))
         if (!discover || !AliSpaces.needsPersonalDrives(verified)) return verified
+        AliSpaces.cachedDiscovery(verified)?.let { cached ->
+            return if (cached.spaces == null) verified else verified.copy(aliSpaces = cached.spaces)
+        }
         // Optional discovery cannot take away access to a verified default
         // drive. Qualified references are still checked against the final set.
         val scoped = withTimeoutOrNull(4_000L) {
@@ -401,6 +404,7 @@ object Servers {
         }
         currentCoroutineContext().ensureActive()
         if (login?.current() == false) AliSpaces.conflict()
+        AliSpaces.rememberDiscovery(verified,scoped?.aliSpaces)
         return scoped ?: verified
     }
 

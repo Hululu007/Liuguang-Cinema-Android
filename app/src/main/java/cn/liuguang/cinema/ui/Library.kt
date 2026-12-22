@@ -220,8 +220,9 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                     Tool(Icons.Outlined.Close,"退出管理") { exitBatch() }
                     Text("已选 ${chosen.size}",Modifier.weight(1f),style = typography.titleMedium)
                     val all = items.isNotEmpty() && items.all { it.identity in chosen }
-                    TextButton({ chosen = if (all) emptySet() else items.map { it.identity }.toSet() }) { Text(if (all) "取消全选" else "全选") }
-                    IconButton({ clear = true },enabled = chosen.isNotEmpty()) { Icon(Icons.Outlined.DeleteOutline,"移除所选",tint = palette.error) }
+                    TextButton({ chosen = if (all) emptySet() else items.map { it.identity }.toSet() },
+                        Modifier.focusRing(controlRadius)) { Text(if (all) "取消全选" else "全选") }
+                    IconButton({ clear = true },Modifier.focusRing(),enabled = chosen.isNotEmpty()) { Icon(Icons.Outlined.DeleteOutline,"移除所选",tint = palette.error) }
                 }
             }
         } else if (phone) {
@@ -280,7 +281,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                             if (busy != null) row("progress") {
                                 Row(verticalAlignment = Alignment.CenterVertically) {
                                     LinearProgressIndicator(Modifier.weight(1f))
-                                    TextButton({ busy?.cancel(); busy = null }) { Text("取消") }
+                                    TextButton({ busy?.cancel(); busy = null },Modifier.focusRing(controlRadius)) { Text("取消") }
                                 }
                             }
                             if (folders.isNotEmpty()) row("folders") {
@@ -327,8 +328,8 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                                     1 -> "我的收藏"
                                     else -> "${items.size} 项"
                                 }, Modifier.weight(1f), style = typography.titleMedium,fontWeight = FontWeight.Bold,maxLines = 1,overflow = TextOverflow.Ellipsis)
-                                TextButton({ sort = (sort + 1) % 3 }) { Text(listOf("默认顺序", "按名称", "倒序")[sort]) }
-                                if (tab in 0..1 && (savedIds?.size ?: 0) > 0) TextButton({ managing = true }) { Text("管理") }
+                                TextButton({ sort = (sort + 1) % 3 },Modifier.focusRing(controlRadius)) { Text(listOf("默认顺序", "按名称", "倒序")[sort]) }
+                                if (tab in 0..1 && (savedIds?.size ?: 0) > 0) TextButton({ managing = true },Modifier.focusRing(controlRadius)) { Text("管理") }
                             }
                         }
                         if (items.isEmpty() && busy == null && cloud?.loading != true) row("empty") {
@@ -336,7 +337,7 @@ private fun LazyGridScope.row(key: String, content: @Composable () -> Unit) =
                                 when {
                                     current && !managing && tab in 0..1 && cloud?.more == true && cloud.error.isBlank() -> {
                                         FeedContinuation("本页没有匹配的媒体",feed)
-                                        if (term.isNotBlank()) TextButton({ term = "" }) { Text("清空搜索") }
+                                        if (term.isNotBlank()) TextButton({ term = "" },Modifier.focusRing(controlRadius)) { Text("清空搜索") }
                                     }
                                     term.isNotBlank() -> Hint("没有符合条件的媒体。", "清空搜索") { term = "" }
                                     screen == Screen.History -> Hint(if (privateMode) "无痕观看已开启，暂停记录观看进度。" else "还没有观看记录。播放后可以从这里继续观看。")

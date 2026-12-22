@@ -228,7 +228,7 @@ data class Repository(val origin: String, val name: String, val raw: JSONObject,
 data class CatalogRequest(val op: String, val value: String = "", val page: Int = 1, val filters: Map<String, String> = emptyMap()) {
     init {
         require(op in setOf("home", "category", "search", "detail"))
-        require(page in 1..100000 && value.length <= 8192 && filters.size <= 32)
+        require(page in 1..100000 && value.length <= 65536 && filters.size <= 32)
     }
 }
 data class Category(val id: String, val name: String)

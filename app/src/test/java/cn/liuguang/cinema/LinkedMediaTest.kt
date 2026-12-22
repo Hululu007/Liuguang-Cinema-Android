@@ -29,4 +29,14 @@ class LinkedMediaTest {
             assertFalse(LinkedMedia.recognize(block(data)))
         for (size in 0..15) assertFalse(LinkedMedia.recognize(block("ID3").copyOf(size)))
     }
+
+    @Test fun segmentedBlocksMustMatchRequestedBytesAndCurrentVersionSize() {
+        assertTrue(LinkedMedia.consistentBlock(0,10,100,100,10))
+        assertTrue(LinkedMedia.consistentBlock(90,10,100,100,10))
+        assertFalse("short read",LinkedMedia.consistentBlock(0,10,100,100,9))
+        assertFalse("oversized read",LinkedMedia.consistentBlock(0,10,100,100,11))
+        assertFalse("file shortened",LinkedMedia.consistentBlock(0,10,100,90,10))
+        assertFalse("file grew",LinkedMedia.consistentBlock(0,10,100,110,10))
+        assertFalse("past end",LinkedMedia.consistentBlock(95,10,100,100,10))
+    }
 }

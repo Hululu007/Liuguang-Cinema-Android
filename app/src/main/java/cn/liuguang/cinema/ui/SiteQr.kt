@@ -26,12 +26,16 @@ internal class SiteQr private constructor(
 
     companion object {
         private fun challenge(bitmap: Bitmap, text: String, hint: LoginSite?): SiteQr {
-            val code = LoginCode.fromSite(text,hint)
+            val value = text.trim().trim('\uFEFF','\u200B').take(4096)
+            if (value.isEmpty() || value.any { it.isISOControl() && it !in "\r\n\t" })
+                return SiteQr(bitmap,hint,null,false)
+            val code = runCatching { LoginCode.fromSite(value,hint) }.getOrNull()
             // A recognized origin may identify the scanner even when this client
             // cannot safely pass the URL as a deep link.
-            val host = text.takeIf { it.length <= 4096 }?.toHttpUrlOrNull()?.host
-            val known = host?.let { h -> LoginSite.entries.singleOrNull { it.owns(h) } }
-            return SiteQr(bitmap, code?.site ?: known ?: hint, code, true, text.sha256())
+            val host = runCatching { value.toHttpUrlOrNull()?.host }.getOrNull()
+            val known = host?.let { h -> LoginSite.entries.firstOrNull { it.owns(h) } }
+            val app = code?.site ?: known ?: hint ?: LoginSite.detect(value)
+            return SiteQr(bitmap, app, code, true, value.sha256())
         }
 
         /** Examine only an image offered by the active site. No screenshot, file or upload. */
@@ -45,10 +49,12 @@ internal class SiteQr private constructor(
         suspend fun load(view: SpiderActionModel, ownProxy: Boolean): SiteQr? = withContext(Dispatchers.IO) {
             try {
                 if (view.qrContent.isNotBlank()) {
-                    val bitmap = BarcodeEncoder().encodeBitmap(view.qrContent, BarcodeFormat.QR_CODE,600,600)
-                    return@withContext challenge(bitmap,view.qrContent,view.suggestedLogin)
+                    val content = view.qrContent.trim().takeIf { it.length in 1..4096 } ?: return@withContext null
+                    val bitmap = BarcodeEncoder().encodeBitmap(content, BarcodeFormat.QR_CODE,600,600)
+                    return@withContext challenge(bitmap,content,view.suggestedLogin)
                 }
-                val address = view.imageUrl
+                val address = view.imageUrl.trim()
+                if (address.isEmpty() || address.length > 16384) return@withContext null
                 val bytes = if (address.startsWith("data:image",true)) {
                     val data = address.substringAfter("base64,", "")
                     require(data.length in 1..2_000_000)
@@ -66,6 +72,7 @@ internal class SiteQr private constructor(
                 read(bitmap,view.suggestedLogin) ?: SiteQr(bitmap,null,null,false)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { null }
+            catch (_: OutOfMemoryError) { null }
         }
     }
 }

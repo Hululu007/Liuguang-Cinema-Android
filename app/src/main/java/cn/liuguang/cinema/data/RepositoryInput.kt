@@ -143,6 +143,7 @@ internal object RepositoryInput {
 
     fun children(origin: String, doc: JSONObject): List<Pair<String,String>> {
         val found = linkedMapOf<String,String>()
+        val localOrigin = LocalRepositoryStorage.isManagedFile(origin)
         for (field in collectionKeys) {
             if (found.size >= 120) break
             val list = doc.optJSONArray(field) ?: continue
@@ -154,8 +155,8 @@ internal object RepositoryInput {
                     list.opt(i) is String -> list.getString(i)
                     else -> ""
                 }
-                val address = absolute(origin,url)
-                if (!address.web()) continue
+                val address = if (localOrigin) LocalRepositoryStorage.resolveRelative(origin, url) else absolute(origin, url)
+                if (!address.web() && !(localOrigin && LocalRepositoryStorage.samePackage(origin, address))) continue
                 found.putIfAbsent(address,row?.run { text("name").ifBlank { text("sourceName") }.ifBlank { text("名称") } }.orEmpty())
             }
         }

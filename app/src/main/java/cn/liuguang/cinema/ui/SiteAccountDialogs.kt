@@ -47,6 +47,7 @@ import kotlinx.coroutines.*
         var failure by remember { mutableStateOf("") }
         var retry by remember { mutableStateOf<SpiderActionRequest?>(null) }
         var preferDirectReuse by remember { mutableStateOf(true) }
+        val authScope = rememberCoroutineScope()
         val login = selected
         fun closeAll() {
             if (!saving) model.dismissUnifiedAuth()
@@ -106,11 +107,28 @@ import kotlinx.coroutines.*
             ) {
                 signingIn = null
                 retry = null
-                val active = accounts.repoStatus(site.source,repoSites,login)
-                if (active in setOf(SiteAccess.LINKED,SiteAccess.SHARED)) {
-                    applied(true)
-                    model.alert("本机已登录，已保留当前仓库授权")
-                } else model.alert("本机已登录，请确认授权复用给当前仓库")
+                authScope.launch {
+                    try {
+                        withContext(Dispatchers.IO) {
+                            runCatching { model.catalog.ensureLocal(site) }
+                            val freshLogin = synchronized(model.store) { model.store.loginRevision(login) }
+                            val freshAccess = synchronized(model.store) { model.store.siteAccountRevision.value }
+                            val targetRepo = model.catalog.repositoryFor(site) ?: repo
+                                ?: Repository(site.source, repoName, org.json.JSONObject(), repoSites, emptyList())
+                            model.catalog.grantRepositoryAccount(
+                                targetRepo, login,
+                                shared = !site.script && (preferDirectReuse || login == LoginSite.ALI),
+                                expected = freshLogin, expectedAccess = freshAccess
+                            )
+                            model.store.flush(SiteAccounts.KEY)
+                        }
+                        model.alert("已登录并自动复用给当前仓库")
+                        applied(true)
+                    } catch (e: CancellationException) { throw e }
+                    catch (_: Exception) {
+                        model.alert("本机已登录，请确认授权复用给当前仓库")
+                    }
+                }
             }
         } else Form(if (login == null) "应用统一授权" else "${login.label} · 统一授权",::dismiss) {
             Text("仓库：${repoName.take(64)}",style=typography.titleMedium)
@@ -305,7 +323,6 @@ private class Consent(val login: Long, val access: Long, val owner: String)
     val binding = change.binding
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
-    var all by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     fun decline() { accounts.dismiss(change) }
     val revision by model.store.siteAccountRevision.collectAsState()
@@ -340,21 +357,15 @@ private class Consent(val login: Long, val access: Long, val owner: String)
         decline()
     }
     val label = binding.login.label
-    if (all) {
-        Confirm("退出这一个账号？","会从本机移除当前${label}登录，所有关联站点都将失去该账号。其他账号和网盘文件不受影响。","退出账号",{ all = false }) {
-            all = false
-            accept(true)
-        }
-    } else Form(if (change.clear) "站点请求退出" else "站点请求保存登录",::decline) {
+    Form(if (change.clear) "站点请求退出" else "站点请求保存登录",::decline) {
         Text("「${binding.site.name.take(64)}」 · $label")
-        Text(if (change.clear) "可以只断开本站，保留本机账号与其他站点的关联。"
+        Text(if (change.clear) "只断开当前仓库，保留本机账号与其他仓库的关联。"
             else "仅当你刚在这个站点完成登录时确认。流光影院会向官方服务核验身份，保存或更新本机登录并关联本站。其他已获授权的组件也可按原权限使用更新后的登录。")
         if (error.isNotBlank()) Text(error,color=palette.error)
         if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
         else {
-            Action(if (change.clear) "仅断开本站" else "验证并保存",Icons.Outlined.VerifiedUser,primary=true,
+            Action(if (change.clear) "仅断开当前仓库" else "验证并保存",Icons.Outlined.VerifiedUser,primary=true,
                 modifier=Modifier.fillMaxWidth()) { accept(false) }
-            if (change.clear) TextButton({ all = true },Modifier.focusRing(controlRadius)) { Text("从本机退出当前账号") }
         }
         TextButton(::decline,Modifier.focusRing(controlRadius)) { Text("取消") }
     }

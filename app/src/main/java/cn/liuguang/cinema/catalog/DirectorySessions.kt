@@ -17,10 +17,10 @@ import kotlinx.coroutines.sync.withPermit
 /** One service connection per verified repository / JAR and caller scope. Queries
  * for a single API are serial. Private and peer sessions serialize the entire JAR. */
 internal class DirectorySessions(private val context: Context) {
-    private val limit = 10
+    private val limit = 12
     private val slots = Semaphore(limit)
     private val locks = Array(127) { Mutex() }
-    private val byComponent = Array(59) { Semaphore(6) }
+    private val byComponent = Array(59) { Semaphore(8) }
     private val live = LinkedHashMap<String,Connection>(limit,1f,true)
     private val cleanup = CoroutineScope(Dispatchers.IO + SupervisorJob())
     @Volatile private var warmConn: ServiceConnection? = null

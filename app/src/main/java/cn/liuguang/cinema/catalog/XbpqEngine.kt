@@ -31,6 +31,11 @@ object XbpqEngine {
                 when {
                     text.startsWith("{") -> runCatching { JSONObject(RepositoryInput.normalizeJson(text)) }.getOrNull()
                     text.startsWith("[") -> runCatching { JSONObject().put("list", JSONArray(RepositoryInput.normalizeJson(text))) }.getOrNull()
+                    !site.fromPeer && LocalRepositoryStorage.isManagedForSite(site, text) -> runCatching {
+                        val bytes = LocalRepositoryStorage.readBytes(text, 2 * 1024 * 1024)
+                        val body = RepositoryInput.text(bytes, "", 2 * 1024 * 1024).trimStart('\uFEFF', ' ', '\n', '\r', '\t')
+                        JSONObject(RepositoryInput.normalizeJson(body))
+                    }.getOrNull()
                     text.startsWith("http://", true) || text.startsWith("https://", true) ||
                         text.startsWith("./") || text.startsWith("../") || text.startsWith("/") -> {
                         val url = if (text.startsWith("http://", true) || text.startsWith("https://", true)) text

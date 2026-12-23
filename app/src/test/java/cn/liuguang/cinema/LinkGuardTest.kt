@@ -47,8 +47,8 @@ class LinkGuardTest {
     @Test fun playbackSpeedAndRepeatOutagesUseWallClock() {
         val g = LinkGuard(true)
         val good = fast.copy(bps=13e6)
-        assertFalse(g.update(0,good,15_000,speed=2f))
-        assertTrue(g.update(1300,good,13_000,speed=2f))
+        assertFalse(g.update(0,good,13_000,speed=2f))
+        assertTrue(g.update(1300,good,11_000,speed=2f))
         g.reset()
         g.stall(3000)
         assertFalse(g.update(3000,unknown,0,waiting=true))
@@ -122,9 +122,9 @@ class LinkGuardTest {
         assertNull(sample(10_000,best,slow,true,manual=true))
         assertEquals(sd,sample(11_000,best,slow,true))
         assertNull(sample(14_000,sd,fast,false))
-        assertNull(sample(40_000,sd,fast,false))
-        assertEquals(hd,sample(48_000,sd,fast,false))
-        assertNull(sample(49_000,hd,fast,false))
-        assertEquals(lean,sample(84_000,hd,fast,false))
+        assertNull(sample(30_000,sd,fast,false))
+        assertEquals(hd,sample(31_000,sd,fast,false))
+        assertNull(sample(32_000,hd,fast,false))
+        assertEquals(lean,sample(51_000,hd,fast,false))
     }
 }

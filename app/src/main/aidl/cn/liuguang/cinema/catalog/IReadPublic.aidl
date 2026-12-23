@@ -9,6 +9,9 @@ interface IReadPublic {
     // The host selects a verified component scope. Only the first load needs
     // a snapshot. A gesture may stage one typed delta before its reply.
     String readSettings();
+    // Encrypted repository-scoped storage for native-scanned credentials.
+    String readNativeCredentials();
+    boolean stageNativeCredentials(String changes);
     // Synchronous edges only on a new archive. Never retry an interrupted
     // native bootstrap as if the old reader had simply been disconnected.
     void initializing(boolean active);

@@ -13,7 +13,8 @@ internal object NativePlaylist {
     private val imageSuffix = Regex("""(?i)\.(?:jpg|jpeg|png|webp)$""")
     private val reserved = Regex("""(?i)(?:login|signin|sign-in|passport|qrcode|oauth|authorize)""")
     private val fields = setOf("url","parse","jx","playUrl","header","headers","danmaku","danmu",
-        "sub","subtitle","subtitles","flag","from","code","status","msg","message","quality","format","type","ua")
+        "sub","subtitle","subtitles","subs","flag","from","code","status","msg","message","quality","format","type","ua",
+        "parse_extra","click","playerType","timeout","site","jx_url","extra","ext","key","name","title","id","position","values")
     private val publicHints = setOf("user-agent","referer","origin","accept-language","accept")
 
     fun directValue(site: Site,document: JSONObject): String? {

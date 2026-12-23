@@ -68,11 +68,11 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
         }
         fun instanceCallback(spider: com.github.catvod.crawler.Spider, owns: (Class<*>) -> Boolean): LocalProxyEndpoint? =
             if (hasProxyHandler(spider, owns)) LocalProxyEndpoint(unbound,checked=true,mediaOnly=true) else null
-        private const val unbound = "http://127.0.0.1:-1/proxy?do="
-        private const val legacy = "http://127.0.0.1:9978/proxy?do="
-        private const val legacyLocalhost = "http://localhost:9978/proxy?do="
+        private const val unbound = "http://127.0.0.1:-1/proxy?"
+        private const val legacy = "http://127.0.0.1:9978/proxy?"
+        private const val legacyLocalhost = "http://localhost:9978/proxy?"
         private val slot = Regex("[a-zA-Z0-9._-]{1,64}")
-        private val scheme = Regex("^[a-zA-Z][a-zA-Z0-9+.-]*:")
+        private val forbiddenScheme = Regex("^(?:file|content|data|javascript|intent|jar|http|https|ftp|rtsp|rtmp):", RegexOption.IGNORE_CASE)
         private fun safeArgument(value: String): Boolean =
             value.none(Char::isISOControl) && value == value.trim() && '\\' !in value &&
                 !value.startsWith("//") && value.split('/').none { it == ".." }
@@ -97,7 +97,10 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
 
         private fun checkedRoute(raw: String, declared: String?, mediaOnly: Boolean): String {
             val prefix = when {
-                declared != null -> declared.takeIf { raw.startsWith(it) } ?: return raw
+                declared != null -> {
+                    val base = if (declared.endsWith("do=")) declared.removeSuffix("do=") else declared
+                    base.takeIf { raw.startsWith(it) } ?: return raw
+                }
                 raw.startsWith(unbound) -> unbound
                 raw.startsWith(legacy) -> legacy
                 raw.startsWith(legacyLocalhost) -> legacyLocalhost
@@ -105,28 +108,43 @@ internal class LocalProxyEndpoint private constructor(private val prefix: String
             }
             val query = raw.substring(prefix.length)
             val fields = query.split('&',limit=34)
-            if (fields.size !in 2..33 || !slot.matches(fields[0])) return raw
-            val seen = mutableSetOf("do","site")
-            for (i in 1 until fields.size) {
-                val key = fields[i].substringBefore('=')
-                if (!slot.matches(key) || !seen.add(key.lowercase()) || '=' !in fields[i]) return raw
+            if (fields.size !in 2..33) return raw
+            var doIndex = -1
+            var doValue = ""
+            val seen = mutableSetOf("site")
+            for (i in fields.indices) {
+                val field = fields[i]
+                if ('=' !in field) return raw
+                val key = field.substringBefore('=')
+                if (!slot.matches(key) || !seen.add(key.lowercase())) return raw
                 val value = try {
-                    java.net.URLDecoder.decode(fields[i].substringAfter('=').replace("+","%2B"),"UTF-8")
+                    java.net.URLDecoder.decode(field.substringAfter('=').replace("+","%2B"),"UTF-8")
                 } catch (_: IllegalArgumentException) { return raw }
                 if (!safeArgument(value)) return raw
+                if (key.equals("do", true)) {
+                    if (!slot.matches(value)) return raw
+                    doIndex = i
+                    doValue = field.substringAfter('=')
+                    continue
+                }
                 if (mediaOnly && key != "url" && !(key=="type" && slot.matches(value))) return raw
                 if (key.equals("url",true)) {
                     if (!publicMedia(value)) return raw
-                } else if (scheme.containsMatchIn(value) &&
+                } else if (("://" in value || forbiddenScheme.containsMatchIn(value)) &&
                     !cn.liuguang.cinema.data.Net.isPublicEndpoint(value)) return raw
             }
-            if (mediaOnly && "url" !in seen) return raw
-            return "proxy://do=$query"
+            if (doIndex < 0 || mediaOnly && "url" !in seen) return raw
+            if (doIndex == 0) return "proxy://$query"
+            val reordered = buildList {
+                add("do=$doValue")
+                for (i in fields.indices) if (i != doIndex) add(fields[i])
+            }
+            return "proxy://" + reordered.joinToString("&")
         }
         // A public builder can explicitly declare any valid port or placeholder.
         private val allowed = Regex("""http://(?:127\.0\.0\.1|localhost):(-1|0|[1-9][0-9]{0,4})/proxy\?do=""")
         private val uri = Regex("URI=\"([^\"]+)\"")
-        private val fields = setOf("url","urls","playUrl","play_url","data","list","video","src","subtitle","subt")
+        private val fields = setOf("url","urls","playUrl","play_url","data","list","video","src","subtitle","subt","values","v","result")
         /** An incomplete public facade delegates to its own bootstrap. Match
          * both halves of that ABI, never an archive or site name. */
         fun bootstrap(entry: Class<*>, facade: Class<*>, owns: (Class<*>) -> Boolean): Method? {

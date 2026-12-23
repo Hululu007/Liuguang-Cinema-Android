@@ -50,11 +50,14 @@ internal class WebMediaObserver(val record: (Event,Int) -> Unit) : AbstractCorou
 /** Controlled 12 second headless WebView sniffer for real media URLs and headers. */
 object WebSniffer {
     const val DEFAULT_TIMEOUT = 12_000L
-    private val media = Regex(
-        """(?i)\.(?:m3u8?|mpd|mp4|m4v|mov|webm|flv|mkv|ts)(?:[?#]|$)|/(?:m3u8|playlist)(?:[/?#]|$)""")
+    private val mediaPath = Regex(
+        """(?i)\.(?:m3u8?|mpd|mp4|m4v|mov|webm|flv|mkv|ts)$|/(?:m3u8|hls|dash|playlist|live)(?:/|$)""")
+    private val mediaQuery = Regex(
+        """(?i)(?:^|&)(?:format|type|mime)=(?:m3u8|hls|mp4|mpd|flv)(?:&|$)""")
     private val staticFile = Regex(
         """(?i)\.(?:js|css|png|jpe?g|gif|webp|svg|ico|woff2?|ttf|eot|html?|php)(?:[?#]|$)""")
     private val urlPattern = Regex("""https?://[^\s"'<>\\]+""")
+    private val protocolRelativePattern = Regex("""(?<=["'])(//[a-zA-Z0-9.-]+/[^\s"'<>\\]+)""")
 
     fun isMediaUrl(url: String): Boolean = candidate(url.trim(),emptyList(),publicOnly=false,element=false)
 
@@ -101,9 +104,13 @@ object WebSniffer {
     private fun candidate(address: String,rules: List<SniffRule>,publicOnly: Boolean,element: Boolean): Boolean {
         if (address.length !in 8..16384 || !address.web()) return false
         if (publicOnly && !Net.isPublicEndpoint(address)) return false
-        val path = URI(address).rawPath.orEmpty()
-        if (staticFile.containsMatchIn(path) || !(media.containsMatchIn(path) || element && audioPath.containsMatchIn(path)))
-            return false
+        val parsed = runCatching { URI(address) }.getOrNull() ?: return false
+        val path = parsed.rawPath.orEmpty()
+        val query = parsed.rawQuery.orEmpty()
+        if (staticFile.containsMatchIn(path)) return false
+        val explicitMedia = mediaPath.containsMatchIn(path) || mediaQuery.containsMatchIn(query) ||
+            element && audioPath.containsMatchIn(path)
+        if (!explicitMedia) return false
         return !excluded(address,rules)
     }
 
@@ -122,6 +129,14 @@ object WebSniffer {
             if (!candidate(target,rules,publicOnly,false)) continue
             if (URI(target).rawPath.orEmpty().endsWith(".m3u8",true)) return target
             if (first==null) first=target
+        }
+        if (base.web()) {
+            for (match in protocolRelativePattern.findAll(decoded).take(128)) {
+                val target = resolve(base, amp.replace(match.groupValues[1].trimEnd(',', ';', ')', ']', '}'), "&"))
+                if (!candidate(target, rules, publicOnly, false)) continue
+                if (URI(target).rawPath.orEmpty().endsWith(".m3u8", true)) return target
+                if (first == null) first = target
+            }
         }
         return first
     }
@@ -259,8 +274,8 @@ object WebSniffer {
         // media elements, never the previous page or partial inline scripts.
         val script = if (loading) "location.href===${org.json.JSONObject.quote(base)}?($FIND_MEDIA):null" else FIND_MEDIA
         var playerPending = false
-        for (wait in longArrayOf(0L,700L,1500L,2000L)) {
-            if (wait==2000L && !playerPending && !loading) break
+        for (wait in longArrayOf(0L,350L,800L,1400L,2200L)) {
+            if (wait==2200L && !playerPending && !loading) break
             delay(wait)
             val result = evaluate(view,script)
             val found = withContext(Dispatchers.Default) {
@@ -277,7 +292,7 @@ object WebSniffer {
                 domMedia(groups,base,rules,publicOnly)
             }
             if (found != null) return found
-            if (!loading && wait == 700L) {
+            if (!loading && wait == 800L) {
                 val html = evaluate(view,PAGE_TEXT) ?: continue
                 if (!html.startsWith('"') || html.length>3_200_000) continue
                 withContext(Dispatchers.Default) {
@@ -298,11 +313,35 @@ object WebSniffer {
         return raw
     }
 
+    private suspend fun fastProbe(url: String, headers: Map<String, String>, publicOnly: Boolean): Sniffed? {
+        if (!Net.isPublicEndpoint(url)) return null
+        return try {
+            val probeHeaders = LinkedHashMap<String, String>().apply {
+                putAll(headers)
+                if (keys.none { it.equals("Range", true) }) put("Range", "bytes=0-65535")
+            }
+            val resp = Net.exchange(url, "GET", probeHeaders, null, 65536, publicOnly = publicOnly,
+                timeoutSeconds = 3, follow = true, singleAttempt = true, allowAnyPort = true)
+            if (resp.code !in 200..299) return null
+            val type = resp.headers["Content-Type"].orEmpty().lowercase()
+            val head = String(resp.bytes, 0, minOf(resp.bytes.size, 256), Charsets.ISO_8859_1).trimStart()
+            val direct = type.startsWith("video/") || type.contains("mpegurl") || type.contains("dash+xml") ||
+                head.startsWith("#EXTM3U") || head.startsWith("<MPD", true) || head.contains("<MPD ", true)
+            if (!direct) return null
+            val ua = headers.entries.firstOrNull { it.key.equals("User-Agent", true) }?.value.orEmpty()
+            Sniffed(resp.url.takeIf(String::web) ?: url, headers, ua)
+        } catch (e: CancellationException) { throw e }
+        catch (_: Throwable) { null }
+    }
+
     /** Returns null when no WebView/main looper is available (for example JVM tests). */
     suspend fun sniff(context: Context, url: String, headers: Map<String, String> = emptyMap(),
                       rules: List<SniffRule> = emptyList(), timeoutMs: Long = DEFAULT_TIMEOUT,
                       explicit: Boolean = false,publicOnly: Boolean = false): Sniffed? {
         if (!shouldSniff(url,rules,explicit) || publicOnly && !Net.isPublicEndpoint(url)) return null
+        if (explicit) {
+            fastProbe(url, headers, publicOnly)?.let { return it }
+        }
         return try {
             withTimeoutOrNull(timeoutMs.coerceIn(500L, 20_000L)) {
                 sniffInternal(context,url,headers,rules,publicOnly)
@@ -353,7 +392,9 @@ object WebSniffer {
                     web = view
                     val settings = view.settings
                     settings.javaScriptEnabled = true
-                    settings.domStorageEnabled = false
+                    settings.domStorageEnabled = true
+                    settings.mediaPlaybackRequiresUserGesture = false
+                    settings.mixedContentMode = android.webkit.WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                     settings.cacheMode = android.webkit.WebSettings.LOAD_NO_CACHE
                     settings.allowFileAccess = false
                     settings.allowContentAccess = false
@@ -403,7 +444,7 @@ object WebSniffer {
                             inspection?.cancel()
                             val base = address?.takeIf(::allowed) ?: return finish(null)
                             inspection = CoroutineScope(continuation.context).launch(Dispatchers.Main) {
-                                if (loading) delay(700L)
+                                if (loading) delay(350L)
                                 if (done.get()) return@launch
                                 observe(WebMediaObserver.Event.Scan)
                                 val target = try { pageMedia(view,base,rules,publicOnly,loading,observer) }

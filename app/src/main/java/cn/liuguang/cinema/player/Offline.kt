@@ -111,6 +111,10 @@ object MediaNetwork {
     }
     private fun proxyPublicTransport(owner: Catalog, siteHash: String): OkHttpClient {
         fun isAllowedPublicMedia(url: okhttp3.HttpUrl) = owner.ownsPlaybackProxy(url,siteHash) || Net.publicEndpoint(url)
+        val forwardedHeaders = object : LinkedHashMap<String, Map<String, String>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Map<String, String>>?) = size > 32
+        }
+        val safeNames = setOf("referer", "origin", "user-agent", "accept")
         return base.newBuilder().proxy(java.net.Proxy.NO_PROXY)
             .dns(proxyDns)
             .addInterceptor { chain ->
@@ -118,8 +122,33 @@ object MediaNetwork {
                 chain.proceed(chain.request())
             }
             .addNetworkInterceptor { chain ->
-                if (!isAllowedPublicMedia(chain.request().url)) throw IOException("禁止访问本地媒体")
-                checkedResponse(chain.proceed(chain.request()),::isAllowedPublicMedia)
+                val req = chain.request()
+                if (!isAllowedPublicMedia(req.url)) throw IOException("禁止访问本地媒体")
+                val pending = if (Net.publicEndpoint(req.url)) synchronized(forwardedHeaders) {
+                    forwardedHeaders.remove(req.url.toString())
+                } else null
+                val outgoing = if (pending.isNullOrEmpty()) req else req.newBuilder().apply {
+                    for ((k, v) in pending) if (req.header(k) == null) header(k, v)
+                }.build()
+                val response = checkedResponse(chain.proceed(outgoing), ::isAllowedPublicMedia)
+                if (response.isRedirect && owner.ownsPlaybackProxy(outgoing.url, siteHash)) {
+                    val target = response.header("Location")?.let(outgoing.url::resolve)
+                    if (target != null && Net.publicEndpoint(target)) {
+                        val carried = LinkedHashMap<String, String>()
+                        for (name in response.headers.names()) {
+                            if (name.lowercase() in safeNames) {
+                                val value = response.header(name)?.trim()
+                                if (!value.isNullOrEmpty() && value.length <= 2048 && value.none(Char::isISOControl)) {
+                                    carried[name] = value
+                                }
+                            }
+                        }
+                        if (carried.isNotEmpty()) synchronized(forwardedHeaders) {
+                            forwardedHeaders[target.toString()] = carried
+                        }
+                    }
+                }
+                response
             }.followRedirects(true).callTimeout(0, TimeUnit.MILLISECONDS).build()
     }
     fun source(item: Playback? = null,agent: String = "",ranges: okhttp3.Interceptor? = null,

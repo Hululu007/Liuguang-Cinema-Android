@@ -74,8 +74,13 @@ object LiveCodec {
         val headers = requestHeaders(source)
         val listing = if (source.inline.isBlank()) {
             if (source.url.hasSiteMarker()) throw UserProblem("直播列表地址无效，请检查链接")
-            val result = Net.read(source.url,headers,limit = 10_485_760,publicOnly = source.publicOnly)
-            parse(result.catalogText(10_485_760),result.url)
+            if (!source.publicOnly && LocalRepositoryStorage.isManagedFile(source.url)) {
+                val bytes = LocalRepositoryStorage.readBytes(source.url, 10_485_760)
+                parse(RepositoryInput.text(bytes, "", 10_485_760), source.url)
+            } else {
+                val result = Net.read(source.url,headers,limit = 10_485_760,publicOnly = source.publicOnly)
+                parse(result.catalogText(10_485_760),result.url)
+            }
         } else parse(source.inline,source.baseUrl)
         val resolved = if (!source.publicOnly) {
             if (headers.isEmpty()) listing else listing.copy(channels = listing.channels.map {

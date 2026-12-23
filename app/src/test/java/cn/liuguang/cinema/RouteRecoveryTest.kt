@@ -82,8 +82,20 @@ class RouteRecoveryTest {
                 resolveSameEpisode(item,site,automatic,{}) { called += it.line; throw EmptyPlaybackAddress() }
                 fail("no addresses")
             } catch (_: EmptyPlaybackAddress) { }
-            assertEquals(if (automatic) listOf(0,3,4) else listOf(0),called)
+            assertEquals(if (automatic) listOf(0,3,4,5) else listOf(0),called)
         }
+        val extraLines = episodes + listOf(
+            Line("线路6",listOf(Episode("第2集","six"))),
+            Line("线路7",listOf(Episode("第2集","seven"))),
+            Line("线路8",listOf(Episode("第2集","eight")))
+        )
+        val many = item.copy(film=item.film.copy(lines=extraLines))
+        val capped = mutableListOf<Int>()
+        try {
+            resolveSameEpisode(many,site,true,{}) { capped += it.line; throw EmptyPlaybackAddress() }
+            fail("capped")
+        } catch (_: EmptyPlaybackAddress) { }
+        assertEquals(5,capped.size) // MAX_AUTO_LINES (5)
         val denied=UserProblem("需要授权")
         var count=0
         try { resolveSameEpisode(item,site,true,{}) { count++; throw denied }; fail("should reject") }
@@ -114,10 +126,13 @@ class RouteRecoveryTest {
             value.copy(stream="https://cdn.example/video.mp4",resolvedIndex=value.index)
         }
         assertEquals(setOf(0),viaBackup.unavailableLines)
-        val last = requireNotNull(viaBackup.nextRecovery(site,emptySet(),31450))
-        assertEquals(4,last.line)
-        assertEquals(31450L,last.start)
-        assertEquals(setOf(0,3),last.unavailableLines)
+        val next = requireNotNull(viaBackup.nextRecovery(site,emptySet(),31450))
+        assertEquals(4,next.line)
+        assertEquals(31450L,next.start)
+        assertEquals(setOf(0,3),next.unavailableLines)
+        val last = requireNotNull(next.nextRecovery(site,emptySet(),38000))
+        assertEquals(5,last.line)
+        assertEquals(setOf(0,3,4),last.unavailableLines)
         assertNull(last.nextRecovery(site,emptySet(),42000))
         assertTrue(last.selectEpisode(0,0).unavailableLines.isEmpty())
         assertNull(item.copy(line=2).nextRecovery(site,emptySet(),100))

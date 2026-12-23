@@ -69,7 +69,7 @@ internal fun Site.needsWindow(operation: String, line: String): Boolean {
     return operation == "player" && (protocol == DirectoryProtocol.CloudPlayback ||
         cloudLabel.containsMatchIn(line) || settingsDirectory)
 }
-private val cloudLabel = Regex("网盘|云盘|夸克|阿里|百度|迅雷|天翼|移动云|(?:^|[^a-z])(?:uc|quark|ali|alipan|baidu|pikpak)(?:$|[^a-z])",RegexOption.IGNORE_CASE)
+private val cloudLabel = Regex("网盘|云盘|夸克|夸父|阿里|百度|迅雷|天翼|移动云|优汐|优视|115|123|(?:^|[^a-z])(?:uc|quark|ali|alipan|baidu|pikpak|pan|drive)(?:$|[^a-z])",RegexOption.IGNORE_CASE)
 internal val Site.settingsDirectory get() = protocol.interactive
 
 /** Main process. Only an active foreground gesture can mint a one-request capability.
@@ -105,7 +105,8 @@ internal object DirectoryForeground {
  * implementations that show their own Android dialogs while playerContent is waiting. */
 internal class DirectoryWindow private constructor(
     val ticket: String, val owner: DirectoryContext, private val bridge: IReadPublic,
-    private val cookies: Boolean, private val edits: DirectoryOptions.Edits?
+    private val cookies: Boolean, private val edits: DirectoryOptions.Edits?,
+    private val nativeCreds: DirectoryNativeCredentials.Edits?
 ) : AutoCloseable {
     private val networkScope = DirectoryTransport.current()
     private val ready = CountDownLatch(1)
@@ -286,22 +287,28 @@ internal class DirectoryWindow private constructor(
             return value?.takeIf { it.active }?.activity?.takeUnless { it.isDestroyed || it.isFinishing }
         }
 
-        @JvmStatic fun currentCookieBridge(owner: DirectoryContext): IReadPublic? {
-            if (!onMain()) return null
-            val window = windows.values.filter { it.active && it.owner === owner && it.cookies }.firstOrNull() ?: return null
-            return window.bridge.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
+        private fun matchingWindow(owner: DirectoryContext, predicate: (DirectoryWindow) -> Boolean): DirectoryWindow? {
+            val current = DirectoryTransport.current()
+            val candidates = windows.values.filter { it.active && it.owner === owner && predicate(it) }
+            val match = if (current != null) candidates.firstOrNull { it.networkScope === current } ?: candidates.singleOrNull()
+                else candidates.firstOrNull()
+            return match?.takeIf { it.activity?.let { act -> !act.isDestroyed && !act.isFinishing } != false }
         }
 
-        @JvmStatic fun currentEdits(owner: DirectoryContext): DirectoryOptions.Edits? {
-            if (!onMain()) return null
-            val window = windows.values.filter { it.active && it.owner === owner && it.edits != null }.firstOrNull() ?: return null
-            return window.edits?.takeIf { window.activity?.let { !it.isDestroyed && !it.isFinishing } == true }
-        }
+        @JvmStatic fun currentCookieBridge(owner: DirectoryContext): IReadPublic? =
+            matchingWindow(owner) { it.cookies }?.bridge
 
-        fun open(ticket: String, owner: DirectoryContext, bridge: IReadPublic, cookies: Boolean, edits: DirectoryOptions.Edits?): DirectoryWindow? {
+        @JvmStatic fun currentEdits(owner: DirectoryContext): DirectoryOptions.Edits? =
+            matchingWindow(owner) { it.edits != null }?.edits
+
+        @JvmStatic fun currentNativeCreds(owner: DirectoryContext): DirectoryNativeCredentials.Edits? =
+            matchingWindow(owner) { it.nativeCreds != null }?.nativeCreds
+
+        fun open(ticket: String, owner: DirectoryContext, bridge: IReadPublic, cookies: Boolean,
+                 edits: DirectoryOptions.Edits?, nativeCreds: DirectoryNativeCredentials.Edits? = null): DirectoryWindow? {
             if (ticket.isEmpty()) return null
             val deferred = lazyTickets.remove(ticket)
-            val window = DirectoryWindow(ticket,owner,bridge,cookies,edits)
+            val window = DirectoryWindow(ticket,owner,bridge,cookies,edits,nativeCreds)
             if (windows.putIfAbsent(ticket,window) != null) return null
             if (deferred) {
                 thread.set(window)

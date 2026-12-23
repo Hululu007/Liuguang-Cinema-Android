@@ -224,10 +224,15 @@ public final class IjkEngine extends SimpleBasePlayer implements SurfaceHolder.C
             mp.setOption(p,"infbuf",0);
             mp.setOption(f,"reconnect",1);
             mp.setOption(f,"reconnect_streamed",1);
+            mp.setOption(f,"reconnect_at_eof",1);
             mp.setOption(f,"reconnect_delay_max",5);
+            mp.setOption(f,"probesize",live ? 524288L : 2097152L);
+            mp.setOption(f,"analyzeduration",live ? 800000L : 1500000L);
+            mp.setOption(f,"fflags","fastseek");
+            mp.setOption(f,"http-detect-range-support",1);
             mp.setOption(f,"timeout",plan.getWeak() ? 25000000L : 14000000L);
             mp.setOption(f,"rw_timeout",plan.getWeak() ? 25000000L : 14000000L);
-            mp.setOption(f,"dns_cache_clear",1);
+            if (plan.getWeak()) mp.setOption(f,"dns_cache_clear",1);
             mp.setVolume(volume,volume);
             mp.setSpeed(parameters.speed);
             mp.setOnPreparedListener(sender -> {

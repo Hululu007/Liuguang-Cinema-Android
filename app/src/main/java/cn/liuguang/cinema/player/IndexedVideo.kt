@@ -84,10 +84,15 @@ internal class IndexedVideo private constructor(val choices: List<StreamChoice>,
                 append("""<Period start="PT0S"><AdaptationSet contentType="video" mimeType="video/mp4">""")
                 rows.forEachIndexed { n, video ->
                     val i = requireNotNull(video.index)
-                    val url = video.url.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
+                    fun xmlUrl(value: String) = value.replace("&","&amp;").replace("<","&lt;").replace(">","&gt;")
                     append("""<Representation id="lgv$n" bandwidth="${video.bps}" codecs="${i.codec}" width="${i.width}" height="${video.height}" """)
                     if (i.fps.isNotEmpty()) append("""frameRate="${i.fps}" """)
-                    append("""><BaseURL>$url</BaseURL><SegmentBase indexRange="${i.index}">""")
+                    append("""><BaseURL>${xmlUrl(video.url)}</BaseURL>""")
+                    video.backupUrls.asSequence()
+                        .filter { it != video.url && it.length in 10..8192 && it.all { ch -> ch.code in 33..126 } && BiliClient.permittedMedia(it) }
+                        .distinct().take(3)
+                        .forEach { backup -> append("""<BaseURL>${xmlUrl(backup)}</BaseURL>""") }
+                    append("""<SegmentBase indexRange="${i.index}">""")
                     append("""<Initialization range="${i.initialization}"/></SegmentBase></Representation>""")
                 }
                 append("</AdaptationSet></Period></MPD>")

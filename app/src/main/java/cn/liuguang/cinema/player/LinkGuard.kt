@@ -44,7 +44,7 @@ internal class LinkGuard(private val enabled: Boolean, private val live: Boolean
         at = now
         val ratio = if (!reading.stale && reading.bps.isFinite() && reading.bps > 0 && requiredBps > 0)
             reading.bps / (requiredBps.toDouble() * speed) else 0.0
-        val safety = if (live) 3.0 else 10.0
+        val safety = if (live) 3.0 else 7.0
         val plentiful = ratio >= 1.4 && (!waiting || slope > .15)
         val draining = slope < -.18 && loading
         // With a long progressive response there may be no completed meter sample.

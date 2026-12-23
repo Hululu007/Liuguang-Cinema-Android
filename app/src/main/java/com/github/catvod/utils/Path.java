@@ -49,18 +49,27 @@ public final class Path {
             case "quark.txt":
             case "quark_cookie.txt":
             case "quarkcookie.txt":
+            case "quark_ck.txt":
+            case "quark_cookie":
+            case "pan_quark.txt":
             case "quark_pan_cookie.txt":
             case "cookie_quark.txt":
                 return "quark_cookie";
             case "uc.txt":
             case "uc_cookie.txt":
             case "uccookie.txt":
+            case "uc_ck.txt":
+            case "uc_cookie":
+            case "pan_uc.txt":
+            case "uc_token.txt":
             case "uc_pan_cookie.txt":
             case "cookie_uc.txt":
                 return "uc_cookie";
             case "baidu.txt":
             case "baidu_cookie.txt":
             case "baiducookie.txt":
+            case "baidu_ck.txt":
+            case "baidu_cookie":
             case "bd_cookie.txt":
             case "cookie_baidu.txt":
                 return "baidu_cookie";
@@ -69,12 +78,18 @@ public final class Path {
                 return "baidu_bduss";
             case "bili.txt":
             case "bili_cookie.txt":
+            case "bili_ck.txt":
+            case "bili_cookie":
             case "bilibili.txt":
             case "bilibili_cookie.txt":
             case "bilicookie.txt":
             case "cookie_bili.txt":
                 return "bili_cookie";
             case "ali_access_token.txt":
+            case "ali_token.txt":
+            case "alipan_token.txt":
+            case "aliyun_token.txt":
+            case "ali.txt":
             case "alipan_access_token.txt":
             case "aliyun_access_token.txt":
                 return "ali_access_token";
@@ -134,10 +149,25 @@ public final class Path {
         return file;
     }
     public static File mkdir(String path) { return mkdir(new File(path)); }
+    private static String localPath(String path) {
+        if (path == null) return null;
+        if (path.regionMatches(true, 0, "file://", 0, 7)) {
+            try {
+                java.net.URI uri = new java.net.URI(path);
+                if ("file".equalsIgnoreCase(uri.getScheme()) &&
+                    (uri.getRawAuthority() == null || uri.getRawAuthority().isEmpty() ||
+                     "localhost".equalsIgnoreCase(uri.getRawAuthority()))) {
+                    return new File(uri).getAbsolutePath();
+                }
+            } catch (Exception ignored) { /* keep original string */ }
+        }
+        return path;
+    }
     public static boolean exists(String path) {
         if (path == null) return false;
         if (matchBridge(path) != null) return true;
-        if (new File(path).exists()) return true;
+        String resolved = localPath(path);
+        if (resolved != null && new File(resolved).exists()) return true;
         return matchVirtual(path) != null;
     }
     public static String read(File file) {
@@ -147,7 +177,8 @@ public final class Path {
         String bridged = matchBridge(path);
         if (bridged != null) return bridged;
         try {
-            File file = new File(path);
+            String resolved = localPath(path);
+            File file = new File(resolved);
             if (file.isFile() && file.length() <= MAX) {
                 String disk = new String(Files.readAllBytes(file.toPath()), StandardCharsets.UTF_8);
                 if (!disk.trim().isEmpty()) return disk;
@@ -162,9 +193,18 @@ public final class Path {
     public static File write(String path, String content) {
         if (path == null) return null;
         String safe = content == null ? "" : content;
+        String norm = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String name = norm.substring(norm.lastIndexOf('/') + 1);
+        if (safe.isEmpty()) {
+            VIRTUAL.remove(norm);
+            VIRTUAL.remove(name);
+            try {
+                File file = new File(path);
+                if (file.exists()) { file.setWritable(true, true); file.delete(); }
+                return file;
+            } catch (Exception ignored) { return null; }
+        }
         if (safe.length() <= 32768) {
-            String norm = path.replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
-            String name = norm.substring(norm.lastIndexOf('/') + 1);
             if (VIRTUAL.size() < 64 || VIRTUAL.containsKey(name)) VIRTUAL.put(name, safe);
         }
         try {
@@ -178,7 +218,12 @@ public final class Path {
         } catch (IOException ignored) { return null; }
     }
     public static void clear(File file) {
-        if (file == null || !file.exists()) return;
+        if (file == null) return;
+        String norm = file.getAbsolutePath().replace('\\', '/').toLowerCase(java.util.Locale.ROOT);
+        String name = norm.substring(norm.lastIndexOf('/') + 1);
+        VIRTUAL.remove(norm);
+        VIRTUAL.remove(name);
+        if (!file.exists()) return;
         if (file.isDirectory()) {
             File[] children = file.listFiles();
             if (children != null) for (File child : children) clear(child);

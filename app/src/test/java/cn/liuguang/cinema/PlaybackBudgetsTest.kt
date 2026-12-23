@@ -49,11 +49,12 @@ class PlaybackBudgetsTest {
                 for (speed in listOf(.25f,1f,1.5f,3f)) for (rate in listOf(-1,0,120_000,900_000,18_000_000,92_000_000,Int.MAX_VALUE)) {
                     val bytes=p.targetBytes(rate,speed,false)
                     assertTrue(bytes in p.bytes..p.ceiling)
-                    assertTrue(bytes <= (size/(if(low) 7 else 4)).coerceIn(8,96)*1024*1024)
+                    assertTrue(bytes <= (size/(if(low) 7 else 3)).coerceIn(8,if(low) 64 else 128)*1024*1024)
                     if(live || low || rate<=0) assertEquals(p.bytes,bytes)
                     assertTrue(p.targetBytes(rate,speed,true)>=bytes)
                 }
-                assertEquals(0,p.back)
+                val expectedBack = if (live || low) 0 else (15_000 * minOf(multiplier,2)).coerceAtMost(30_000)
+                assertEquals(expectedBack,p.back)
             }
         val p=BufferPlan.plan(2,false,false,false,384)
         assertTrue(p.targetBytes(60_000_000,1f,false)>p.bytes)
@@ -69,7 +70,7 @@ class PlaybackBudgetsTest {
         val burst=policy.factor(5100,8_000_000,2000)
         assertTrue(drop<steady && burst<start)
         policy.rebuffer(6000)
-        assertTrue(policy.factor(7100,8_000_000,25000)<=.70f)
+        assertTrue(policy.factor(7100,8_000_000,25000)<=.72f)
         var last=0f
         repeat(32) { last=policy.factor(8000+it*1100L,8_000_000,25000) }
         assertTrue(last>.98f)

@@ -13,8 +13,13 @@ object CatalogCodec {
 
     fun repository(origin: String, label: String, doc: JSONObject, fromPeer: Boolean = false, address: String = origin): Repository {
         if (doc.text("msg").isNotBlank() && (!doc.has("sites") && !doc.has("lives") || doc.optInt("code", 1) < 0)) throw UserProblem("仓库拒绝了当前请求，请检查授权或地址")
-        val base = if (address.web()) address else ""
-        fun resolve(value: String) = if (base.isBlank()) value else absolute(base, value)
+        val managedLocal = !fromPeer && LocalRepositoryStorage.isManagedFile(address)
+        val base = if (address.web() || managedLocal) address else ""
+        fun resolve(value: String): String = when {
+            base.isBlank() -> value
+            managedLocal -> LocalRepositoryStorage.resolveRelative(base, value)
+            else -> absolute(base, value)
+        }
         val component = doc.opt("spider")
         val named = linkedMapOf<String,String>()
         if (component is JSONArray) for (row in component.objects().take(128)) {
@@ -66,12 +71,13 @@ object CatalogCodec {
                 jar, extension(row.opt("ext"), true),
                 row.opt("header"), row.text("playUrl"), row.enabled("searchable"), row.enabled("filterable"), row.enabled("changeable"),
                 fromPeer,row.optJSONArray("categories")?.strings().orEmpty().take(256),
-                if (!fromPeer && origin.web() && address!=origin) base else "",
+                if (!fromPeer && (origin.web() && address!=origin || managedLocal)) base else "",
                 row.text("playerType").toIntOrNull()?.coerceIn(0, 16) ?: 0,
                 row.text("click").take(512),
                 timeout,idn)
         }
-        val source = if (origin.web()) origin else "local:" + sites.map { it.digest("file") }.sorted().joinToString("").sha256()
+        val source = if (origin.web() || (!fromPeer && LocalRepositoryStorage.isManagedFile(origin))) origin
+            else "local:" + sites.map { it.digest("file") }.sorted().joinToString("").sha256()
         val liveRows = JSONArray()
         fun collectLives(value: Any?, depth: Int) {
             if (depth > 8) throw UserProblem("直播清单嵌套过深")
@@ -93,7 +99,7 @@ object CatalogCodec {
             val address = row.text("url").ifEmpty { legacy.takeIf { it.startsWith("proxy://",true) }.orEmpty() }
             val wrapped = address.startsWith("proxy://",true)
             val url = if (wrapped) LivePlaylist.legacyAddress(address) else
-                resolve(address).takeIf { it.web() && !it.hasSiteMarker() }.orEmpty()
+                resolve(address).takeIf { (it.web() || managedLocal && LocalRepositoryStorage.isManagedFile(it)) && !it.hasSiteMarker() }.orEmpty()
             val inline = row.text("inline").ifBlank {
                 when {
                     legacy.startsWith("proxy://",true) -> ""

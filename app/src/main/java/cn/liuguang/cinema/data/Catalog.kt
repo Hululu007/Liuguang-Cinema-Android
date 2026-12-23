@@ -62,7 +62,10 @@ internal class LocalDirectoryFlights(private val scope: CoroutineScope, parallel
 
 class Catalog(context: Context, private val store: Vault) {
     private val appContext = context.applicationContext ?: context
-    private val host = DirectoryHost(context, store, ::invalidateComponent)
+    init { LocalRepositoryStorage.init(appContext) }
+    private val host = DirectoryHost(context, store, ::invalidateComponent,
+        repoSitesFor = { site -> repositoryFor(site)?.sites ?: listOf(site) },
+        repoAccountCleared = ::accountChanged)
     internal val siteAccounts get() = host.accounts
     internal fun siteGrant(site: Site): String? =
         if (find(site.hash) === site && SiteAccounts.eligible(site)) host.trustedDigest(site) else null
@@ -90,6 +93,7 @@ class Catalog(context: Context, private val store: Vault) {
     @Synchronized internal fun detachRepositoryAccount(repo: Repository, login: LoginSite, expectedAccess: Long) {
         val currentRepo = entries.value.firstOrNull { it.origin == repo.origin } ?: repo
         siteAccounts.detachRepository(currentRepo.origin,currentRepo.sites,login,expectedAccess)
+        DirectoryNativeCredentials.clearProvider(store, currentRepo.origin, login)
         accountChanged(login)
     }
 
@@ -125,6 +129,7 @@ class Catalog(context: Context, private val store: Vault) {
             if (!initialized) {
                 entries.value = store.array("repos").objects().map(Repository::restore)
                 host.prune(sites())
+                LocalRepositoryStorage.prune(entries.value.map { it.origin })
                 initialized = true
             }
         }
@@ -242,6 +247,7 @@ class Catalog(context: Context, private val store: Vault) {
         val snapshot = index()
         return snapshot.sites.asSequence().filter {
             snapshot.byHash[it.hash] === it && snapshot.linked.outgoing(it.hash) != null &&
+                !LocalRepositoryStorage.isManagedFile(it.repositoryBase) &&
                 authorized(it) && it.hostTool() == SiteTool.None && store.flag("share." + it.hash, true)
         }.take(4096).toList()
     }
@@ -412,6 +418,30 @@ class Catalog(context: Context, private val store: Vault) {
     suspend fun import(origin: String, raw: String? = null, name: String = "") =
         read(listOf(origin.trim()),raw,name)
 
+    suspend fun importLocalZip(uri: android.net.Uri, displayName: String = ""): ImportResult = withContext(Dispatchers.IO) {
+        load()
+        val staged = appContext.contentResolver.openInputStream(uri)?.use { stream ->
+            LocalRepositoryStorage.stageZip(appContext, stream, displayName)
+        } ?: throw UserProblem("无法读取本地仓库压缩包")
+        try {
+            read(listOf(staged.configUri), null, staged.label)
+        } catch (e: Throwable) {
+            LocalRepositoryStorage.deletePackage(staged.packDir)
+            throw e
+        }
+    }
+
+    suspend fun importLocalTree(uri: android.net.Uri): ImportResult = withContext(Dispatchers.IO) {
+        load()
+        val staged = LocalRepositoryStorage.stageTree(appContext, uri)
+        try {
+            read(listOf(staged.configUri), null, staged.label)
+        } catch (e: Throwable) {
+            LocalRepositoryStorage.deletePackage(staged.packDir)
+            throw e
+        }
+    }
+
     internal suspend fun importAddresses(addresses: List<String>): ImportResult {
         val roots = addresses.distinct()
         if (roots.size !in 1..RepositoryInput.ADDRESS_LIMIT || roots.any { it.length > 4096 || !it.web() })
@@ -482,6 +512,7 @@ class Catalog(context: Context, private val store: Vault) {
         }
         old.filterNot { it.componentId in keep }.forEach(host::revoke)
         host.prune(sites())
+        LocalRepositoryStorage.prune(next.map { it.origin })
         invalidate()
     }
     /** A slow request cannot bring back removed content, or overwrite an edited mirror. */
@@ -539,6 +570,7 @@ class Catalog(context: Context, private val store: Vault) {
             current.sites.forEach {
                 store.put("share." + it.hash, null)
             }
+            DirectoryNativeCredentials.clearRepository(store, current.origin)
             replace(entries.value.filterNot { it.origin == repository.origin })
         }
     }
@@ -724,6 +756,7 @@ class Catalog(context: Context, private val store: Vault) {
         host.clearSessions()
         bili.clearCache(keepVerification)
         BiliClient.clearCache()
+        ParserHealth.clear()
         memo.invalidate()
     }
     @Synchronized private fun invalidate() {

@@ -482,7 +482,8 @@ class Broadcast(val stations: List<Channel>, val source: String, val guide: Map<
     }
 }
 data class StreamChoice(val name: String, val url: String, val bps: Long = 0, val height: Int = 0, val fps: Float = 0f,
-                       internal val index: cn.liuguang.cinema.player.VideoIndex? = null)
+                       internal val index: cn.liuguang.cinema.player.VideoIndex? = null,
+                       val backupUrls: List<String> = emptyList())
 
 data class Playback(
     val film: Film, val line: Int = 0, val index: Int = 0, val start: Long = 0, val live: Boolean = false,

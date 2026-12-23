@@ -33,6 +33,11 @@ internal object DirectoryOptions {
         !sensitive.containsMatchIn(value) && !privateText.containsMatchIn(value) &&
         !value.hasSiteMarker() && !opaque.matches(value)
 
+    @JvmStatic fun accepts(namespace: String, key: String, value: Any?): Boolean {
+        if (!validName(namespace) || !validKey(namespace, key)) return false
+        return value == null || encode(value) != null
+    }
+
     private fun encode(value: Any?): JSONArray? {
         val row = JSONArray()
         return when (value) {

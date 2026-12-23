@@ -33,7 +33,18 @@ object RepositoryRefresh {
     }
 
     suspend fun fetch(previous: Repository): Repository {
-        require(previous.origin.web())
+        if (LocalRepositoryStorage.isManagedFile(previous.origin)) {
+            val bytes = LocalRepositoryStorage.readBytes(previous.origin, RepositoryInput.LIMIT)
+            val parsedDoc = RepositoryInput.document(RepositoryTransport.content(bytes), previous.origin)
+            val packDir = LocalRepositoryStorage.packageDir(previous.origin)
+            val cfgFile = runCatching { java.io.File(java.net.URI(previous.origin)) }.getOrNull()
+            val doc = if (packDir != null && cfgFile != null)
+                LocalRepositoryStorage.normalizeDocument(parsedDoc, cfgFile, packDir) else parsedDoc
+            val fresh = CatalogCodec.repository(previous.origin, previous.name, doc, false, previous.origin)
+            if (!fresh.hasContent) throw UserProblem("没有有效站点，已保留上次的仓库")
+            return fresh.copy(backup = "", automatic = false, usingBackup = false, nested = previous.nested)
+        }
+        if (!previous.origin.web()) throw UserProblem("本地单文件仓库不支持在线刷新，如需更新请重新导入")
         val targets = listOf(previous.origin,previous.backup).filter { it.isNotEmpty() }.distinct()
         for ((index, target) in targets.withIndex()) {
             currentCoroutineContext().ensureActive()

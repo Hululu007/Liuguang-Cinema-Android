@@ -58,8 +58,8 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
         val base = DefaultLoadControl.Builder()
             .setBufferDurationsMsForStreaming(min, max, start, resume)
             .setBufferDurationsMsForLocalPlayback(2500, 16000, 180, 380)
-            .setTargetBufferBytes(ceiling).setPrioritizeTimeOverSizeThresholds(false)
-            .setBackBuffer(back,false).build()
+            .setTargetBufferBytes(ceiling).setPrioritizeTimeOverSizeThresholds(!live && back > 0)
+            .setBackBuffer(back,back > 0).build()
         return if (live) base else StreamLoadControl(this,base)
     }
     internal fun selector(context: Context, options: PlaybackOptions,
@@ -79,17 +79,18 @@ data class BufferPlan(val min: Int, val max: Int, val start: Int, val resume: In
     companion object {
         fun plan(factor: Int, live: Boolean, weak: Boolean, lowRam: Boolean, heap: Int): BufferPlan {
             val multiple = factor.coerceIn(1,4)
-            val limit = (heap / (if (lowRam) 7 else 4)).coerceIn(8,96)
+            val limit = (heap / (if (lowRam) 7 else 3)).coerceIn(8,if (lowRam) 64 else 128)
             val bytes = minOf(limit, (if (live) 8 else 22) * multiple) * 1024 * 1024
             // With a 60 Mbps source even six seconds of compressed history can exhaust
-            // the old 44 MiB budget. Keep memory forward-only and replay from WarmCache.
+            // the old 44 MiB budget. On non-low-RAM VOD keep a bounded keyframe back buffer.
             val ceiling = if (live || lowRam) bytes else minOf(limit,44 * multiple) * 1024 * 1024
+            val back = if (live || lowRam) 0 else (15_000 * minOf(multiple,2)).coerceAtMost(30_000)
             val max = if (live) 9000 * multiple else (if (weak) 43000 else 29000) * multiple
             val min = minOf(max, (if (live) 3500 else if (weak) 21000 else 12000) * multiple)
             return BufferPlan(min,max,
                 if (live) { if (weak) 1700 else 720 } else if (weak) 2450 else 1000,
                 if (live) { if (weak) 3100 else 1650 } else if (weak) 6500 else 2950,
-                bytes,if (weak) .57f else .76f,0,ceiling,live)
+                bytes,if (weak) .57f else .76f,back,ceiling,live)
         }
         fun choose(context: Context, options: PlaybackOptions, live: Boolean): BufferPlan {
             // Link capabilities describe a radio, not the media origin. Every
@@ -122,15 +123,20 @@ object WarmCache {
     private lateinit var cache: SimpleCache
     private val process = UUID.randomUUID().toString()
     private val extensions = Regex("""(?i)\.(mp4|mkv|webm|mov|mp3|m4a|flac|ogg|aac|wav|m4v)$""")
+    private val safeHeaders = setOf("user-agent","referer","origin","accept-language","accept")
+    private val credentialQuery = Regex("""(?i)(?:^|[?&])(?:cookie|sessdata|bduss|access_token|refresh_token|lg_site|__puus|__pus|auth|authorization|secret|password)=""")
     fun eligible(item: Playback) = item.siteMedia == null && item.driveMedia == null && item.cloudSource.isEmpty() &&
         item.manifestMime() == null && !item.live && item.cast == null && item.cacheId.isBlank() && item.episode.url.web() &&
         !item.film.site.startsWith("server:") && !item.episode.url.contains('@') &&
-        item.headers.isEmpty() && !item.film.site.startsWith("ephemeral:") && !item.episode.url.contains('?') &&
-        !item.episode.url.contains('#') && extensions.containsMatchIn(item.episode.url)
+        !item.film.site.startsWith("ephemeral:") &&
+        !credentialQuery.containsMatchIn(item.episode.url) &&
+        item.headers.keys.all { it.lowercase() in safeHeaders } &&
+        item.headers.values.none { it.hasSiteMarker() } &&
+        extensions.containsMatchIn(item.episode.url.substringBefore('#').substringBefore('?'))
     @Synchronized private fun disk(context: Context): SimpleCache {
         if (!::cache.isInitialized) {
             val dir = File(context.cacheDir,"preload")
-            val size = minOf(192L * 1024 * 1024,context.cacheDir.usableSpace / 12)
+            val size = minOf(384L * 1024 * 1024,context.cacheDir.usableSpace / 10)
             cache = SimpleCache(dir,LeastRecentlyUsedCacheEvictor(size),StandaloneDatabaseProvider(context))
         }
         return cache
@@ -148,7 +154,8 @@ object WarmCache {
     internal fun source(context: Context, play: Playback, userAgent: String, probe: ManifestProbe?): CacheDataSource.Factory =
         CacheDataSource.Factory().setCache(disk(context))
             .setCacheKeyFactory { spec ->
-                listOf(process,play.film.site,play.publicOnly.toString(),spec.uri.toString(),userAgent)
+                val referer = play.headers.entries.firstOrNull { it.key.equals("referer",true) }?.value.orEmpty().lowercase()
+                listOf(process,play.film.site,play.publicOnly.toString(),spec.uri.toString(),userAgent,referer)
                     .joinToString("\u0000").sha256()
             }
             .setUpstreamDataSourceFactory(MediaNetwork.source(play,userAgent,probe=probe))

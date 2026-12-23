@@ -7,6 +7,8 @@ import cn.liuguang.cinema.data.LocalHttpRequest
 import cn.liuguang.cinema.data.Net
 import cn.liuguang.cinema.data.Playback
 import okhttp3.Call
+import okhttp3.ConnectionPool
+import okhttp3.Dispatcher
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -31,6 +33,45 @@ import java.util.concurrent.RejectedExecutionException
 import java.util.concurrent.Semaphore
 import java.util.concurrent.ThreadPoolExecutor
 import java.util.concurrent.TimeUnit
+
+/** Bounded in-memory LRU cache for verified cloud range chunks within one route. */
+internal class CloudBlockCache(private val maxBytes: Int = 8 * 1024 * 1024) {
+    private class Entry(val last: Long, val validator: String?, val data: ByteArray)
+    private val entries = LinkedHashMap<Long, Entry>(16, 0.75f, true)
+    private var totalBytes = 0
+    private var lastValidator: String? = null
+
+    @Synchronized fun get(first: Long, last: Long, validator: String?): ByteArray? {
+        if (validator != null && lastValidator != null && validator != lastValidator) {
+            clear()
+            return null
+        }
+        val entry = entries[first] ?: return null
+        if (entry.last != last || entry.validator != validator) return null
+        return entry.data
+    }
+
+    @Synchronized fun put(first: Long, last: Long, validator: String?, data: ByteArray) {
+        if (data.isEmpty() || data.size > maxBytes || data.size > 2 * 1024 * 1024) return
+        if (validator != null && lastValidator != null && validator != lastValidator) clear()
+        if (validator != null) lastValidator = validator
+        entries.remove(first)?.let { totalBytes -= it.data.size }
+        while (totalBytes + data.size > maxBytes && entries.isNotEmpty()) {
+            val iterator = entries.entries.iterator()
+            val oldest = iterator.next()
+            totalBytes -= oldest.value.data.size
+            iterator.remove()
+        }
+        entries[first] = Entry(last, validator, data)
+        totalBytes += data.size
+    }
+
+    @Synchronized fun clear() {
+        entries.clear()
+        totalBytes = 0
+        lastValidator = null
+    }
+}
 
 /** Session-local, single-range media endpoint. Unverified bytes never enter the output window. */
 internal class CloudRangeProxy {
@@ -60,8 +101,9 @@ internal class CloudRangeProxy {
         val chunkBytes: Int,
         val dav: Boolean
     ) {
+        val blockCache = CloudBlockCache()
         @Volatile var window = 0
-        @Volatile var davSize = minOf(chunkBytes,384 * 1024)
+        @Volatile var adaptiveSize = minOf(chunkBytes,384 * 1024)
         @Volatile var probe: Probe? = null
         @Volatile var sequential = false
         @Volatile var rangeUnsupported = false
@@ -137,6 +179,8 @@ internal class CloudRangeProxy {
     private val routes = linkedMapOf<String,Route>()
     private val active = mutableSetOf<Transfer>()
     private val http: OkHttpClient = OkHttpClient.Builder()
+        .dispatcher(Dispatcher().apply { maxRequests = 64; maxRequestsPerHost = 16 })
+        .connectionPool(ConnectionPool(24, 3, TimeUnit.MINUTES))
         .dns(Net.fastDns)
         .connectTimeout(12, TimeUnit.SECONDS)
         .readTimeout(28, TimeUnit.SECONDS)
@@ -232,6 +276,7 @@ internal class CloudRangeProxy {
             chunkBytesOverride?.coerceIn(16 * 1024,MAX_CHUNK) ?: config.limitBytes)
         if (routes.size >= 6) {
             val oldest = routes.remove(routes.keys.first())
+            oldest?.blockCache?.clear()
             active.filter { it.route === oldest }.forEach { it.cancel() }
         }
         routes[token] = Route(request,client,config.connections,chunkBytes,davRoot.isNotEmpty())
@@ -283,6 +328,7 @@ internal class CloudRangeProxy {
     }
 
     @Synchronized fun clearRoutes() {
+        routes.values.forEach { it.blockCache.clear() }
         routes.clear()
         active.forEach { it.cancel() }
     }
@@ -504,7 +550,8 @@ internal class CloudRangeProxy {
         }
     }
 
-    private class Job(val call: Call,val future: Future<Unit>,val buffer: ByteArray,val length: Int)
+    private class Job(val call: Call,val future: Future<Unit>,val buffer: ByteArray,val length: Int,
+                      val firstByte: Long,val lastByte: Long)
 
     /** Return null on completion, or the first byte for a single sequential retry. */
     private fun parallel(
@@ -518,6 +565,26 @@ internal class CloudRangeProxy {
         try {
             while (delivered <= target.last) {
                 transfer.checkActive()
+                while (window.isEmpty() && queued == delivered && queued <= target.last) {
+                    val lead = queued - target.first
+                    val wanted = when {
+                        route.dav && lead < 1152 * 1024 -> 192 * 1024
+                        route.dav -> route.adaptiveSize
+                        lead == 0L -> 192 * 1024
+                        lead < 640 * 1024 -> minOf(512 * 1024, maxOf(192 * 1024, route.adaptiveSize))
+                        else -> route.adaptiveSize
+                    }
+                    val part = target.chunk(queued,minOf(slab,wanted))
+                    val cached = route.blockCache.get(part.first, part.last, info.validator) ?: break
+                    transfer.checkActive()
+                    if (!reply.committed) reply.start(if (partial) 206 else 200,info.type,target.length,true,
+                        if (partial) target.contentRange else null)
+                    reply.out.write(cached)
+                    reply.out.flush()
+                    delivered += cached.size
+                    queued = delivered
+                }
+                if (delivered > target.last) return null
                 while (window.size < capacity && queued <= target.last) {
                     // A container reader often seeks again immediately after its
                     // first header or index. Validate a short complete range first
@@ -528,11 +595,10 @@ internal class CloudRangeProxy {
                         // frame needs several hundred KiB before the first picture and
                         // must not wait for the full steady-state (up to 2 MiB) block.
                         route.dav && lead < 1152 * 1024 -> 192 * 1024
-                        route.dav -> route.davSize
+                        route.dav -> route.adaptiveSize
                         lead == 0L -> 192 * 1024
-                        lead < 640 * 1024 -> 512 * 1024
-                        lead < 1536 * 1024 -> 1024 * 1024
-                        else -> slab
+                        lead < 640 * 1024 -> minOf(512 * 1024, maxOf(192 * 1024, route.adaptiveSize))
+                        else -> route.adaptiveSize
                     }
                     val part = target.chunk(queued,minOf(slab,wanted))
                     val call = transfer.call(route,part.header)
@@ -549,9 +615,9 @@ internal class CloudRangeProxy {
                                 info.verify(response,part.total)
                                 response.body!!.byteStream().readCloudChunk(buffer,length)
                             }
-                            if (route.dav && length >= 192 * 1024 && !transfer.cancelled) {
+                            if (length >= 192 * 1024 && !transfer.cancelled) {
                                 val elapsed = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
-                                route.davSize = DavTransport.nextSize(length,elapsed,route.chunkBytes)
+                                route.adaptiveSize = DavTransport.nextSize(length,elapsed,route.chunkBytes)
                             }
                         }
                     } catch (_: RejectedExecutionException) {
@@ -560,7 +626,7 @@ internal class CloudRangeProxy {
                         return delivered
                     }
                     transfer.track(task)
-                    window.addLast(Job(call,task,buffer,length))
+                    window.addLast(Job(call,task,buffer,length,part.first,part.last))
                     queued = part.last + 1
                 }
                 val first = window.first()
@@ -581,6 +647,9 @@ internal class CloudRangeProxy {
                 transfer.release(first.call)
                 transfer.release(first.future)
                 transfer.checkActive()
+                if (first.length <= 2 * 1024 * 1024 && (info.validator != null || !route.dav)) {
+                    route.blockCache.put(first.firstByte, first.lastByte, info.validator, first.buffer.copyOf(first.length))
+                }
                 if (!reply.committed) reply.start(if (partial) 206 else 200,info.type,target.length,true,
                     if (partial) target.contentRange else null)
                 reply.out.write(first.buffer,0,first.length)

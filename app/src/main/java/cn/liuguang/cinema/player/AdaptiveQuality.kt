@@ -154,16 +154,16 @@ internal class AdaptiveQuality {
             deficit && now-deficitAt >= (if (draining) 1800 else if (imminent) 3000 else 10000)
         if (now < lowerAfter) handled = stalls.size
         val down = if (reduce && now >= lowerAfter) {
-            // A costly URL switch that still exceeds the measured capacity
-            // causes a second outage. Pick the best sustainable known variant.
-            if (strained) SourceLadder.sustainable(steps,index,targetBps,audioBps)
+            // Prefer single-step drops to avoid over-compressing quality; jump to sustainable
+            // only when severely starved on bandwidth and buffer.
+            if (strained && ratio in 0.001..0.55 && reserve < 2.5) SourceLadder.sustainable(steps,index,targetBps,audioBps)
             else SourceLadder.lower(steps,index,targetBps,audioBps)
         } else null
         if (down != null) {
-            if (raisedAt >= 0 && now-raisedAt <= 150_000) penalty = minOf(3,penalty+1)
+            if (raisedAt >= 0 && now-raisedAt <= 150_000) penalty = minOf(2,penalty+1)
             restoring = protection
             lowerAfter = now + if (strained) 23_000 else 45_000
-            raiseAfter = now+(if (restoring) 35_000L else 90_000L)*(1+penalty)
+            raiseAfter = now+(if (restoring) 20_000L else 35_000L)*(1+penalty)
             handled = stalls.size
             interrupted()
             return down
@@ -173,15 +173,15 @@ internal class AdaptiveQuality {
             lowerAfter = now
         }
         val higher = up?.bps ?: 0L
-        val ready = higher <= 0 || throughput >= (higher.toDouble()+audioBps.coerceAtLeast(0))*speed*(1.35+penalty*.20)
+        val ready = higher <= 0 || throughput >= (higher.toDouble()+audioBps.coerceAtLeast(0))*speed*(1.18+penalty*.15)
         val good = !deficit && !waiting && up != null && throughput > 0 && reserve >= pressure.horizon*.75 &&
             stable >= .65 && ready && pressure.slope >= -.05
         stableAt = since(good,stableAt,now)
-        val observeMs = if (restoring && higher > 0) 25_000L else 60_000L
+        val observeMs = if (restoring && higher > 0) 14_000L else 24_000L
         if (good && now-stableAt >= observeMs*(1+penalty) && now >= raiseAfter) {
             raisedAt = now
             restoring = restoring && index > 1
-            raiseAfter = now + if (restoring) 35_000 else 90_000
+            raiseAfter = now + if (restoring) 20_000 else 35_000
             interrupted()
             return up
         }

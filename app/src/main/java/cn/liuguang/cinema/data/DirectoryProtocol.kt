@@ -68,7 +68,7 @@ internal enum class DirectoryProtocol(val provider: Provider? = null) {
                 "config","configcenter","setting","settings","panconfig","aaconfig","fishconfig" -> Settings
                 "fishdrive" -> Library
                 "wallpaper","wpbzm" -> Wallpaper
-                "wogg","newwogg","ainewwogg","mogg","fishcloud" -> CloudPlayback
+                "wogg","newwogg","ainewwogg","mogg","fishcloud","pomo","seedhub","ypanso","bpanso","kkss","uuss","s_zps","fishps","aliso","yunpan" -> CloudPlayback
                 else -> Standard
             }
         }

@@ -24,7 +24,7 @@ internal class QualityMargin(private val weak: Boolean, private val live: Boolea
     private var lastRate = 0L
 
     fun rebuffer(now: Long) {
-        cooldown = now + if (weak) 28_000 else 16_000
+        cooldown = now + if (weak) 18_000 else 10_000
     }
 
     @JvmOverloads fun factor(now: Long, rate: Long, reserveMs: Long, ttfbUs: Long = 0): Float {
@@ -48,11 +48,24 @@ internal class QualityMargin(private val weak: Boolean, private val live: Boolea
         val latency = if (ttfbUs in 1..30_000_000L) ttfbUs / 1000.0 else 0.0
         val reserve = reserveMs.coerceAtLeast(0) / (if (live) 400.0 else 1000.0)
         val safe = pressure.safety(now,reserve,stability,latency,now < cooldown && reserve < 3)
-        // AdaptiveTrackSelection has already applied the plan's bandwidth fraction,
-        // checkpoint allocation, live edge and playback speed. Replace the fraction once.
+        // AdaptiveTrackSelection has already applied the plan's bandwidth fraction.
+        // Avoid double-penalizing steady buffers while staying conservative after a rebuffer.
         val baseline = if (weak) .57 else .76
-        val factor = safe * stability * ramp / baseline
-        return (if (now < cooldown) minOf(.70,factor) else factor).coerceAtLeast(.35).toFloat()
+        val raw = safe * stability * ramp / baseline
+        val adjusted = when {
+            now < cooldown -> minOf(.72, raw)
+            live -> raw.coerceIn(.45, 1.02)
+            reserve >= 14.0 -> {
+                val boost = 1.02 + ((reserve - 14.0) / 16.0).coerceIn(0.0, 0.10)
+                maxOf(raw, boost * stability * ramp).coerceAtMost(1.12)
+            }
+            reserve >= 6.0 -> {
+                val t = ((reserve - 6.0) / 8.0).coerceIn(0.0, 1.0)
+                maxOf(raw, (0.90 + 0.15 * t) * stability * ramp).coerceAtMost(1.06)
+            }
+            else -> raw.coerceAtMost(1.0)
+        }
+        return adjusted.coerceIn(.42, 1.12).toFloat()
     }
 }
 
@@ -60,9 +73,9 @@ internal class QualityMargin(private val weak: Boolean, private val live: Boolea
  * device budget. An unknown bitrate uses the original baseline until a track is known. */
 internal fun BufferPlan.targetBytes(bitsPerSecond: Int, speed: Float, depleted: Boolean): Int {
     if (live || bitsPerSecond <= 0 || ceiling <= bytes) return bytes
-    val seconds = if (depleted || weak) 15 else 10
+    val seconds = if (depleted || weak) 20 else 14
     val payload = (bitsPerSecond.toLong() * seconds * speed.coerceIn(1f,3f) / 8).toLong()
-    return (payload + 2L * MIB).coerceIn(bytes.toLong(),ceiling.toLong()).toInt()
+    return (payload + 3L * MIB).coerceIn(bytes.toLong(),ceiling.toLong()).toInt()
 }
 
 /** Some directories expose an unbounded ICY radio as a regular music track.
@@ -144,9 +157,9 @@ internal class StreamLoadControl(private val plan: BufferPlan, private val base:
         // Leave room for segment granularity. Never wait for a byte drop if little playable
         // media remains, especially after a seek or on a large interleaved MP4 sample.
         held = when {
-            parameters.bufferedDurationUs < 1_000_000 * parameters.playbackSpeed -> false
+            parameters.bufferedDurationUs < 2_500_000L * parameters.playbackSpeed -> false
             bufferedBytes >= target -> true
-            bufferedBytes <= target * .82 -> false
+            bufferedBytes <= target * .78 -> false
             else -> held
         }
         return !held

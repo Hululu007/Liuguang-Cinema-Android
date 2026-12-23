@@ -1,6 +1,7 @@
 package cn.liuguang.cinema.ui
 
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.*
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.*
@@ -36,17 +37,10 @@ import kotlinx.coroutines.withContext
     var expanded by rememberSaveable { mutableStateOf("") }
     var keyword by rememberSaveable { mutableStateOf("") }
     val local = rememberLauncherForActivityResult(ReadDocument()) { uri ->
-        if (uri != null) model.work {
-            val raw = withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.use { RepositoryTransport.content(it.bounded(RepositoryInput.LIMIT)) }
-                    ?: throw UserProblem("无法读取配置文件")
-            }
-            val links = RepositoryInput.addresses(raw)
-            if (links.isNotEmpty()) {
-                input = if (links.size > RepositoryInput.ADDRESS_LIMIT) raw else links.joinToString("\n")
-                model.alert("已填入文件中的链接，请核对后点导入")
-            } else model.importSource("file:" + raw.sha256(), raw, "本地仓库")
-        }
+        if (uri != null) model.importLocalFile(uri) { pasted -> input = pasted }
+    }
+    val localFolder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) model.importLocalFolder(uri)
     }
     confirmBatch?.let { links ->
         Form("确认这 ${links.size} 个仓库地址", { confirmBatch = null }) {
@@ -101,21 +95,24 @@ import kotlinx.coroutines.withContext
                     val access = !addresses.any(LocalNetwork::address) || localAccess("从家庭服务器读取仓库需要本地网络权限。")
                     if (overflow) Text("一次最多导入 ${RepositoryInput.ADDRESS_LIMIT} 个地址，请分批导入",color=palette.error)
                     else if (multiple) Text("已识别 ${addresses.size} 个地址，重复链接已合并",color=palette.secondary,style=typography.bodySmall)
-                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Buttons {
                         Action(if (multiple) "批量导入" else "导入", Icons.Outlined.Add, true,
-                            access && !overflow && !model.busy && input.isNotBlank(), Modifier.weight(1f)) {
+                            access && !overflow && !model.busy && input.isNotBlank()) {
                             val text = input.trim().trim('\uFEFF','\u200B').trim()
                             when {
                                 multiple -> confirmBatch = addresses
                                 addresses.size == 1 -> model.importSource(addresses.single())
+                                text.startsWith("clan://", true) || text.startsWith("file://", true) ->
+                                    model.alert("本地包请点击「本地文件」选择 ZIP 包，或点击「本地文件夹」选择目录")
                                 text.web() -> model.alert("仓库地址过长，请检查后再试")
                                 else -> model.importSource("file:" + text.sha256(), text, "粘贴的仓库")
                             }
                         }
-                        Action("本地文件", Icons.Outlined.FolderOpen, modifier = Modifier.weight(1f), enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert(if(tv) "系统没有文件选择器，可使用旁边的扫码推送或输入仓库地址" else "找不到文件选择器，可输入仓库地址") } }
-                        if (tv) Action("扫码推送", Icons.Outlined.QrCode2, modifier = Modifier.weight(1f), enabled = !model.busy) { model.promptTvPush = true }
+                        Action("本地文件", Icons.Outlined.FolderOpen, enabled = !model.busy) { runCatching { local.launch(arrayOf("*/*")) }.onFailure { model.alert(if(tv) "系统没有文件选择器，可使用旁边的扫码推送或输入仓库地址" else "找不到文件选择器，可输入仓库地址") } }
+                        Action("本地文件夹", Icons.Outlined.CreateNewFolder, enabled = !model.busy) { runCatching { localFolder.launch(null) }.onFailure { model.alert("系统没有目录选择器，可将本地包压缩为 ZIP 后通过「本地文件」导入") } }
+                        if (tv) Action("扫码推送", Icons.Outlined.QrCode2, enabled = !model.busy) { model.promptTvPush = true }
                     }
-                    Text("每行一条仓库链接。电脑同步的组件和曾撤销授权的组件需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
+                    Text("支持仓库链接、配置文本、本地 ZIP 压缩包（含 clan:// 与相对路径）和本地文件夹。每行一条链接；电脑同步的组件和曾撤销授权的组件需单独核对。", color = palette.onSurfaceVariant, style = typography.bodySmall)
                     if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                     if (model.busy) TextButton({ model.cancelImport() },Modifier.focusRing(controlRadius)) { Text("取消") }
                 }

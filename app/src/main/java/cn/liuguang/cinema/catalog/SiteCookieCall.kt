@@ -178,9 +178,11 @@ internal class SiteCookieCall(private val accounts: SiteAccounts, private val st
                               private val bindings: List<SiteAccounts.Binding>, private val interactive: Boolean,
                               private val player: Boolean, private val episode: String,
                               private val media: SiteMediaCapture? = null,
-                              private val searchPage: Int = 0) {
+                              private val searchPage: Int = 0,
+                              private val onRepoClear: ((LoginSite) -> Unit)? = null) {
     @Volatile private var challenged: SiteAccounts.Binding? = null
     @Volatile private var denied: Pair<SiteAccounts.Binding,BiliPermissionProblem>? = null
+    private val clearedProviders = linkedSetOf<LoginSite>()
 
     fun checkChallenge(reply: String? = null) {
         fun active(binding: SiteAccounts.Binding) = accounts.live(binding) in setOf(SiteAccess.LINKED,SiteAccess.SHARED)
@@ -198,10 +200,14 @@ internal class SiteCookieCall(private val accounts: SiteAccounts, private val st
         val current = if (state == SiteAccess.SHARED) accounts.credential(grant) else ""
         // Never let a partial cookie, an echoed credential, or a component's
         // own Ali token replace the user's verified session.
-        if (write && field == null && interactive && request == null && value.length <= 4096 && !value.hasSiteMarker() &&
+        if (write && field == null && interactive && value.length <= 4096 && !value.hasSiteMarker() &&
             state in setOf(SiteAccess.LINKED,SiteAccess.SHARED,SiteAccess.RECEIVE)) {
-            if (value.isEmpty() && state != SiteAccess.RECEIVE) request = grant to ""
-            else SiteAccounts.candidate(provider,value,current)?.let { request = grant to it }
+            if (value.isEmpty() && state in setOf(SiteAccess.LINKED,SiteAccess.SHARED) && onRepoClear != null) {
+                clearedProviders += provider
+            } else if (request == null) {
+                if (value.isEmpty() && state != SiteAccess.RECEIVE) request = grant to ""
+                else SiteAccounts.candidate(provider,value,current)?.let { request = grant to it }
+            }
         }
         return when (state) {
             SiteAccess.SHARED -> if (field == null) current else current.split(';').map(String::trim)
@@ -211,9 +217,17 @@ internal class SiteCookieCall(private val accounts: SiteAccounts, private val st
         }
     }
 
-    @Synchronized fun finish() {
-        request?.let { (b,value) -> accounts.propose(b,value,android.os.SystemClock.elapsedRealtime()) }
-        request = null
+    fun finish() {
+        val pendingReq: Pair<SiteAccounts.Binding,String>?
+        val clears: List<LoginSite>
+        synchronized(this) {
+            pendingReq = request
+            request = null
+            clears = clearedProviders.toList()
+            clearedProviders.clear()
+        }
+        pendingReq?.let { (b,value) -> accounts.propose(b,value,android.os.SystemClock.elapsedRealtime()) }
+        clears.forEach { onRepoClear?.invoke(it) }
     }
 
     suspend fun exchange(method: String, address: String, marker: String, body: ByteArray?): WebResult {

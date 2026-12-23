@@ -59,7 +59,8 @@ internal object EpisodeAddress {
         val choiceHeaders: Map<String, Map<String, String>> = emptyMap(),
         val emptyAddress: Boolean = false,
         val refusal: String? = null,
-        val unsupportedDirect: String? = null
+        val unsupportedDirect: String? = null,
+        val fallbackPageUrl: String = ""
     ) {
         fun checkPermission() {
             refusal?.let { throw UserProblem(it) }
@@ -215,6 +216,22 @@ internal object EpisodeAddress {
         (opt(it) as? String)?.takeIf(String::isNotBlank)
     }.orEmpty()
 
+    private val deniedWords = listOf(
+        "登录","登陆","扫码","授权","会员","付费","购买","订阅","权限","无权",
+        "受限","限制","禁止","封禁","验证","过期","失效","官方","客户端",
+        "地区","版权","风控","频繁","限流",
+        "permission","auth","login","vip","forbidden","denied","captcha","verify",
+        "unauthorized","expired","region","blocked","rate limit","too many"
+    )
+    private fun permitsEmptyText(value: String): Boolean {
+        val text = value.trim().lowercase()
+        if (text.isEmpty()) return true
+        if (text.length > 240) return false
+        // "资源失效" / "线路失效" / "地址失效" / "播放地址失效" are benign dead-line notices, unlike credential expiry.
+        val sanitized = text.replace("播放地址失效","").replace("资源失效","")
+            .replace("线路失效","").replace("地址失效","")
+        return deniedWords.none(sanitized::contains)
+    }
     private fun permitsEmptyResponse(layer: JSONObject): Boolean =
         (!layer.has("list") || layer.optJSONArray("list")?.length()==0) &&
             listOf("code","status").all { key ->
@@ -223,10 +240,7 @@ internal object EpisodeAddress {
             (!layer.has("success") || layer.text("success").lowercase() in setOf("true","1")) &&
             listOf("login","auth","permission","needLogin","needAuth").none(layer::has) &&
             listOf("msg","message","error","reason").all { key ->
-                layer.text(key).lowercase() in setOf(
-                    "","解析失败","播放地址为空","未找到播放地址","暂无播放地址","暂无地址",
-                    "获取播放地址失败","无法解析","线路失效","成功","ok","success"
-                )
+                permitsEmptyText(layer.text(key))
             }
 
     internal fun extract(site: Site, request: Playback, from: String, text: String): Extracted {
@@ -287,12 +301,13 @@ internal object EpisodeAddress {
         var parserTarget = ""
         var rowParse = false
         var rowJx = false
+        var fallbackPage = ""
         val choiceHeaders = linkedMapOf<String, Map<String, String>>()
         val headers = layers.asReversed().firstNotNullOfOrNull {
             (it.opt("header") ?: it.opt("headers"))?.takeUnless { h -> h == JSONObject.NULL }
         }.let(::headerMap)
         fun normalize(raw: String, parser: Boolean = false): String? {
-            val trimmed = raw.trim()
+            val trimmed = raw.trim().let { if (it.startsWith("//")) "https:$it" else it }
             if (trimmed.length !in 1..16384 || trimmed.any(Char::isISOControl) || trimmed.hasSiteMarker()) return null
             if (prefix.isEmpty() && (trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true) || isDirectStreamProtocol(trimmed))) {
                 return if (trimmed.startsWith("proxy://?", true)) "proxy://" + trimmed.substring(9) else trimmed
@@ -301,7 +316,14 @@ internal object EpisodeAddress {
             val target = if (prefix.isEmpty() && !parse && !jx && !parser && site.isSpider && !site.fromPeer &&
                 restricted) directPlaylist(trimmed) ?: return null else prefix + trimmed
             val url = if (target.startsWith("/") || target.startsWith("./") || target.startsWith("../")) absolute(from,target) else target
-            if (!url.web() || url.length > 16384 || url.hasSiteMarker() || isLoginPage(url) || !parse && !jx && !parser && isNonMediaPage(url)) return null
+            if (!url.web() || url.length > 16384 || url.hasSiteMarker() || isLoginPage(url)) return null
+            if (!parse && !jx && !parser && isNonMediaPage(url)) {
+                if (fallbackPage.isEmpty() && (!restricted || Net.isPublicEndpoint(url)) &&
+                    Regex("""\.(?:html?|php)(?:$|[?#])""", RegexOption.IGNORE_CASE).containsMatchIn(url.toHttpUrl().encodedPath)) {
+                    fallbackPage = url
+                }
+                return null
+            }
             if (restricted && !Net.isPublicEndpoint(url)) return null
             return url
         }
@@ -370,7 +392,22 @@ internal object EpisodeAddress {
             is String -> {
                 val row = originField.first
                 val title = row.text("quality").ifBlank { row.text("label") }
-                add(title,media,metadata=row)
+                val trimmed = media.trim()
+                val direct = trimmed.web() || trimmed.startsWith("//") || isDirectStreamProtocol(trimmed) ||
+                    trimmed.startsWith("proxy://", true) || trimmed.startsWith("push://", true)
+                val multi = !direct && (('$' in trimmed) ||
+                    ('#' in trimmed && Regex("""(?:https?://|proxy://|//)""", RegexOption.IGNORE_CASE).findAll(trimmed).count() >= 2))
+                if (multi) {
+                    trimmed.split('#').take(32).forEach { part ->
+                        val entry = part.trim()
+                        if (entry.isEmpty()) return@forEach
+                        val sep = entry.indexOf('$')
+                        if (sep > 0 && sep < entry.lastIndex) add(entry.substring(0, sep), entry.substring(sep + 1), metadata = row)
+                        else add(title, entry, metadata = row)
+                    }
+                } else {
+                    add(title, media, metadata = row)
+                }
             }
             is JSONObject -> when {
                 media.optJSONArray("values") != null -> {
@@ -435,9 +472,21 @@ internal object EpisodeAddress {
             } &&
             layers.all(::permitsEmptyResponse)
         val unsupported = if (refusal == null && !emptyAddress && !parse && !jx && parseUrl.isEmpty() &&
-            choices.isEmpty() && layers.size == 1) NativePlaylist.directValue(site,doc) else null
+            choices.isEmpty()) {
+            layers.asReversed().firstNotNullOfOrNull { NativePlaylist.directValue(site, it) }
+                ?: (media as? JSONArray)?.let { arr ->
+                    (0 until minOf(8, arr.length())).firstNotNullOfOrNull { i ->
+                        when (val item = arr.opt(i)) {
+                            is String -> item.trim().takeIf { NativePlaylist.candidate(it) }
+                            is JSONObject -> item.rowAddress().trim().takeIf { NativePlaylist.candidate(it) }
+                            else -> null
+                        }
+                    }
+                }
+        } else null
         return Extracted(choices,headers,parse || choices.isEmpty() && rowParse,
-            jx || choices.isEmpty() && rowJx,parseUrl,danmaku,subtitle,choiceHeaders,emptyAddress,refusal,unsupported)
+            jx || choices.isEmpty() && rowJx,parseUrl,danmaku,subtitle,choiceHeaders,emptyAddress,refusal,unsupported,
+            if (choices.isEmpty() && !parse && !jx) fallbackPage else "")
     }
 
     fun result(site: Site, request: Playback, from: String, text: String): Playback {
@@ -546,14 +595,52 @@ internal fun parserTarget(template: String,media: String): String? {
         .build().toString()
 }
 
+internal object ParserHealth {
+    private data class Stat(val failures: Int = 0, val cooldownUntilMs: Long = 0L, val avgLatencyMs: Long = 0L)
+    private val stats = HashMap<String, Stat>()
+    @Synchronized fun clear() = stats.clear()
+    @Synchronized fun order(parses: List<ParseItem>, now: Long = System.currentTimeMillis()): List<ParseItem> {
+        if (parses.size <= 1) return parses
+        return parses.sortedWith(compareBy<ParseItem> {
+            val s = stats[it.url.sha256()]
+            if (s != null && s.cooldownUntilMs > now) 1 else 0
+        }.thenBy {
+            stats[it.url.sha256()]?.failures ?: 0
+        }.thenBy {
+            val lat = stats[it.url.sha256()]?.avgLatencyMs ?: 0L
+            if (lat > 0L) lat else 3000L
+        })
+    }
+    @Synchronized fun success(url: String, latencyMs: Long) {
+        val key = url.sha256()
+        val prev = stats[key]
+        val avg = if (prev == null || prev.avgLatencyMs <= 0L) latencyMs else (prev.avgLatencyMs * 2 + latencyMs) / 3
+        if (stats.size >= 128 && key !in stats) stats.clear()
+        stats[key] = Stat(0, 0L, avg.coerceAtLeast(1L))
+    }
+    @Synchronized fun failure(url: String, now: Long = System.currentTimeMillis()) {
+        val key = url.sha256()
+        val prev = stats[key] ?: Stat()
+        val failures = prev.failures + 1
+        val cooldown = if (failures >= 2) now + minOf(300_000L, 45_000L * failures) else 0L
+        if (stats.size >= 128 && key !in stats) stats.clear()
+        stats[key] = prev.copy(failures = failures, cooldownUntilMs = cooldown)
+    }
+}
+
 private suspend fun Catalog.resolveParses(request: Playback, site: Site, mediaUrl: String,
                                           headers: Map<String, String>, publicOnly: Boolean, timeoutSeconds: Long,
                                           onQualities: (Map<String, Map<String, String>>) -> Unit): Playback? {
     if (!Net.isPublicEndpoint(mediaUrl) || isLoginPage(mediaUrl) || CloudShare.parse(mediaUrl) != null) return null
     val repository = repositoryFor(site) ?: return null
-    for (parse in repository.parses.asSequence().filter { it.type in 1..3 }.take(8)) {
-        val target = parserTarget(parse.url,mediaUrl) ?: continue
-        if (publicOnly && !Net.isPublicEndpoint(target)) continue
+    val rawCandidates = repository.parses.filter { it.type in 1..3 }
+    if (rawCandidates.isEmpty()) return null
+    val ordered = (if (publicOnly) rawCandidates else ParserHealth.order(rawCandidates)).take(10)
+    val perCallTimeout = timeoutSeconds.coerceIn(4, 8)
+    suspend fun tryParse(parse: ParseItem): Playback? {
+        val target = parserTarget(parse.url, mediaUrl) ?: return null
+        if (publicOnly && !Net.isPublicEndpoint(target)) return null
+        val started = System.nanoTime()
         val extraHeaders = parseExtraHeaders(parse.ext)
         val scoped = playbackScopedHeaders(mediaUrl, target, headers)
         val requestHeaders = combineHeaders(scoped, extraHeaders)
@@ -572,7 +659,7 @@ private suspend fun Catalog.resolveParses(request: Playback, site: Site, mediaUr
                 }
             } else requestHeaders
             val response = try {
-                Net.exchange(target, method, attemptHeaders, body, 512 * 1024, publicOnly, timeoutSeconds.coerceIn(2, 20), allowAnyPort = true)
+                Net.exchange(target, method, attemptHeaders, body, 512 * 1024, publicOnly, perCallTimeout, allowAnyPort = true)
             } catch (e: CancellationException) { throw e }
             catch (_: Exception) { continue }
             currentCoroutineContext().ensureActive()
@@ -586,6 +673,7 @@ private suspend fun Catalog.resolveParses(request: Playback, site: Site, mediaUr
             if (url == null || isLoginPage(url) || (!url.web() && !url.startsWith("proxy://", true))) continue
             val mapped = mapProxy(url, site)
             if (publicOnly && !Net.isPublicEndpoint(mapped) && !ownsPlaybackProxy(mapped,site.hash)) continue
+            if (!publicOnly) ParserHealth.success(parse.url, (System.nanoTime() - started) / 1_000_000L)
             val finalHeaders = combineHeaders(playbackScopedHeaders(mediaUrl, url, headers),
                 playbackScopedHeaders(response.url, url, parsed?.choiceHeaders?.get(url) ?: parsed?.headers.orEmpty()))
             val choices = parsed?.choices.orEmpty().filter { choice ->
@@ -599,6 +687,32 @@ private suspend fun Catalog.resolveParses(request: Playback, site: Site, mediaUr
                 danmaku = parsed?.danmaku?.ifEmpty { request.danmaku } ?: request.danmaku,
                 subtitle = parsed?.subtitle?.ifEmpty { request.subtitle } ?: request.subtitle)
         }
+        if (!publicOnly) ParserHealth.failure(parse.url)
+        return null
+    }
+    for (wave in ordered.chunked(3)) {
+        val winner = coroutineScope {
+            val jobs = wave.mapIndexed { idx, parse ->
+                async {
+                    if (idx > 0) delay(idx * 180L)
+                    tryParse(parse)
+                }
+            }
+            val remaining = jobs.toMutableList()
+            var found: Playback? = null
+            while (remaining.isNotEmpty() && found == null) {
+                val finished = kotlinx.coroutines.selects.select<Pair<Deferred<Playback?>, Playback?>> {
+                    remaining.forEach { d -> d.onAwait { d to it } }
+                }
+                remaining.remove(finished.first)
+                if (finished.second != null) {
+                    found = finished.second
+                    remaining.forEach { it.cancel() }
+                }
+            }
+            found
+        }
+        if (winner != null) return winner
     }
     return null
 }
@@ -754,7 +868,14 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
             }
             if (resolved != null && resolved.stream.web()) return resolved
         }
-        val found = sniffAndFallback(target,headers,parsed.parse && !parsed.jx) ?: return null
+        val found = sniffAndFallback(target,headers,parsed.parse && !parsed.jx)
+            ?: if (parsed.parse && !parsed.jx && Net.isPublicEndpoint(target) &&
+                repository?.parses?.any { it.type in 1..3 } == true) {
+                withTimeoutOrNull(10_000) {
+                    resolveParses(request,site,target,headers,publicOnly,timeout,onQualities)
+                }?.takeIf { it.stream.web() }
+            } else null
+        if (found == null) return null
         return found.copy(danmaku=parsed.danmaku.ifBlank { found.danmaku },
             subtitle=parsed.subtitle.ifBlank { found.subtitle })
     }
@@ -800,6 +921,14 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                 }
                 EpisodeAddress.directAfterBlank(e.gap,id) && permitted(id) ->
                     playbackWith(request,site,id,playbackHeaders(site,id,id,emptyMap()),emptyList(),"","",publicOnly)
+                e.gap == DirectoryGap.EMPTY_PLAYER && !site.fromPeer && id.web() &&
+                    id.count { it == '@' } < 2 && !isLoginPage(id) && permitted(id) && CloudShare.parse(id) == null -> {
+                    try {
+                        sniffAndFallback(id, playbackHeaders(site, id, id, emptyMap()), explicit = true)
+                    } catch (_: MediaPageFailure) {
+                        null
+                    } ?: throw e
+                }
                 else -> throw e
             }
             currentCoroutineContext()[DirectoryPlayerProbe]?.recovered?.invoke(e.gap)
@@ -866,6 +995,11 @@ private suspend fun Catalog.preparePlaybackCurrent(request: Playback,
                         }
                         return playbackWith(request, site, first, baseHeaders, parsed.choices,
                             parsed.danmaku, parsed.subtitle, publicOnly, qualities, onQualities)
+                    }
+                } else if (parsed.fallbackPageUrl.isNotBlank() && parsed.refusal == null) {
+                    sniffAndFallback(parsed.fallbackPageUrl, baseHeaders, explicit = true)?.let { found ->
+                        return found.copy(danmaku = parsed.danmaku.ifBlank { found.danmaku },
+                            subtitle = parsed.subtitle.ifBlank { found.subtitle })
                     }
                 }
             }

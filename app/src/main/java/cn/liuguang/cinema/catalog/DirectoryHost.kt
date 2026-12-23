@@ -29,8 +29,10 @@ private class DirectoryPipeException(val fault: DirectoryFault, cause: Throwable
 internal class DirectoryReadProblem(val fault: DirectoryFault, detail: String? = null) :
     UserProblem(if (detail == null) fault.text else "${fault.text}（$detail）")
 
-class DirectoryHost(private val context: Context, private val store: Vault,
-                    private val optionsChanged: (Site) -> Unit = {}) {
+class DirectoryHost internal constructor(private val context: Context, private val store: Vault,
+                    private val optionsChanged: (Site) -> Unit = {},
+                    private val repoSitesFor: (Site) -> List<Site> = { listOf(it) },
+                    private val repoAccountCleared: (LoginSite) -> Unit = {}) {
     private val folder = File(context.noBackupFilesDir, "directories").apply { mkdirs() }
     internal val accounts = SiteAccounts(store)
     private val sessions = DirectorySessions(context)
@@ -56,16 +58,20 @@ class DirectoryHost(private val context: Context, private val store: Vault,
             if (!site.requiresDirectory) throw UserProblem("此站点无需目录组件")
             val spec = if (site.script) null else DirectoryPackage.parse(site.jar)
             val data = if (spec == null) ScriptBundle.prepare(site,bytes) else bytes ?: run {
-                val allowPlain = !site.fromPeer
-                val url = spec.fetchAddress(allowPlain)
-                val headers = mapOf("User-Agent" to "okhttp/4.12.0")
-                try {
-                    Net.read(url,headers,MAX_JAR,publicOnly=site.fromPeer,timeoutSeconds=60,allowAnyPort=true).bytes
-                } catch (e: CancellationException) { throw e }
-                catch (e: Exception) {
-                    if (!allowPlain && spec.address.startsWith("http://",true))
-                        throw UserProblem("此来源未能通过 HTTPS 读取，请选择已核对的本地 JAR")
-                    throw e
+                if (!site.fromPeer && LocalRepositoryStorage.isManagedForSite(site, spec.address)) {
+                    LocalRepositoryStorage.readBytes(spec.address, MAX_JAR)
+                } else {
+                    val allowPlain = !site.fromPeer
+                    val url = spec.fetchAddress(allowPlain)
+                    val headers = mapOf("User-Agent" to "okhttp/4.12.0")
+                    try {
+                        Net.read(url,headers,MAX_JAR,publicOnly=site.fromPeer,timeoutSeconds=60,allowAnyPort=true).bytes
+                    } catch (e: CancellationException) { throw e }
+                    catch (e: Exception) {
+                        if (!allowPlain && spec.address.startsWith("http://",true))
+                            throw UserProblem("此来源未能通过 HTTPS 读取，请选择已核对的本地 JAR")
+                        throw e
+                    }
                 }
             }
             ensureActive()
@@ -304,6 +310,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         while (true) {
             var attemptToken: String? = null
             var committedInCall = false
+            var clearedInCall = false
             try {
                 val result = sessions.use(key,stamp,privateMode,native = native,interactive = windowed,
                     api = site.api,optionGroup = optionGroup) { remote,token ->
@@ -318,11 +325,20 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                     if (input.toByteArray().size > 192 * 1024) throw UserProblem("站点初始化参数过大")
                     currentCoroutineContext().ensureActive()
                     withTimeoutOrNull(if (windowed) 185_000L else 21_000L) {
+                        val onRepoClear: (LoginSite) -> Unit = { provider ->
+                            clearedInCall = true
+                            synchronized(store) {
+                                accounts.detachRepository(site.source, repoSitesFor(site), provider, store.siteAccountRevision.value)
+                                DirectoryNativeCredentials.clearProvider(store, site.source, provider)
+                            }
+                            repoAccountCleared(provider)
+                        }
                         val mapped = if (bindings.isEmpty()) null else SiteCookieCall(accounts,store,bindings,
                             windowed,query.optString("op") == "player",query.optString("value"),
                             currentCoroutineContext()[SiteMediaCapture],
-                            if (operation == "search") query.optInt("page") else 0)
-                        exchange(remote,token,file,input,window,site.name,mapped, if (windowed)
+                            if (operation == "search") query.optInt("page") else 0,
+                            onRepoClear = onRepoClear)
+                        exchange(remote,token,file,input,window,site.name,site.source,mapped, if (windowed)
                             cn.liuguang.cinema.ui.SpiderActionParser.detectLoginSite(query.optString("flag")) else null,payload,
                             if (native && payload != null) currentCoroutineContext()[ProxyStream] else null,settings,
                             once) {
@@ -334,7 +350,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                         }
                     } ?: throw UserProblem("目录响应超时，请重试或更换站点")
                 }
-                checkAccount()
+                if (!clearedInCall) checkAccount()
                 val op = query.optString("op")
                 if (windowed && result == DirectoryDetailResult.CLOSED && op in setOf("detail","action","player")) {
                     if (committedInCall && op == "player") throw DirectoryLoginCommitted()
@@ -450,7 +466,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
     internal class DirectoryDismissed : CancellationException("已关闭站点窗口")
     internal class DirectoryLoginCommitted : CancellationException("站点授权已保存")
 
-    private suspend fun exchange(remote: IDirectory, session: String, file: File, query: String, window: String, caption: String, mapped: SiteCookieCall?, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?, settings: DirectorySettings?, action: Boolean,
+    private suspend fun exchange(remote: IDirectory, session: String, file: File, query: String, window: String, caption: String, siteSource: String, mapped: SiteCookieCall?, provider: LoginSite?,payload: ((ByteArray) -> Unit)?, relay: ProxyStream?, settings: DirectorySettings?, action: Boolean,
                                  committed: () -> Unit): String {
         val job = SupervisorJob(currentCoroutineContext()[Job])
         val scope = CoroutineScope(Dispatchers.IO + job)
@@ -458,6 +474,7 @@ class DirectoryHost(private val context: Context, private val store: Vault,
         val offered = java.util.concurrent.atomic.AtomicBoolean()
         val dismissed = java.util.concurrent.atomic.AtomicBoolean()
         val pendingSettings = java.util.concurrent.atomic.AtomicReference<String?>()
+        val pendingNativeCreds = java.util.concurrent.atomic.AtomicReference<String?>()
         val bootstrap = DirectoryBootstrapWatch()
         val requestId = window.ifEmpty { java.util.UUID.randomUUID().toString() }
         val deadline = java.util.concurrent.atomic.AtomicLong(android.os.SystemClock.elapsedRealtime() +
@@ -485,6 +502,13 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 override fun stageSettings(changes: String): Boolean =
                     settings?.writable == true && job.isActive && !dismissed.get() &&
                         changes.length <= DirectoryOptions.LIMIT && pendingSettings.compareAndSet(null,changes)
+                override fun readNativeCredentials(): String {
+                    if (!job.isActive || settings == null || dismissed.get()) return "{}"
+                    return DirectoryNativeCredentials.read(store, siteSource)
+                }
+                override fun stageNativeCredentials(changes: String): Boolean =
+                    settings?.writable == true && job.isActive && !dismissed.get() &&
+                        changes.length <= DirectoryNativeCredentials.MAX_TOTAL && pendingNativeCreds.compareAndSet(null,changes)
                 override fun cookie(key: String, write: Boolean, value: String): String {
                     if (!job.isActive || mapped == null || key.length > 48 || value.length > 4096 ||
                         reads.incrementAndGet() > 256) return ""
@@ -600,8 +624,15 @@ class DirectoryHost(private val context: Context, private val store: Vault,
                 completed = true
                 if (dismissed.get()) throw DirectoryDismissed()
                 currentCoroutineContext().ensureActive()
-                if (!raw.startsWith("!directory/") || raw == DirectoryDetailResult.CLOSED || offered.get())
+                if (!raw.startsWith("!directory/") || raw == DirectoryDetailResult.CLOSED || offered.get()) {
                     pendingSettings.get()?.let { changes -> if (settings?.save(changes) == true) committed() }
+                    pendingNativeCreds.get()?.let { changes ->
+                        if (settings != null && DirectoryNativeCredentials.save(store, siteSource, changes)) {
+                            store.flush(DirectoryNativeCredentials.vaultKey(siteSource))
+                            committed()
+                        }
+                    }
+                }
                 mapped?.finish()
                 return raw
             } finally { runCatching { pipe[0].close() } }

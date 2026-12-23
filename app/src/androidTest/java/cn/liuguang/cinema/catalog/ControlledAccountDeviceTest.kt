@@ -138,6 +138,8 @@ class ControlledAccountDeviceTest {
         override fun cookie(key: String, write: Boolean, value: String) =
             if (write) "" else call.access(key,false,"")
         override fun readSettings() = "{}"
+        override fun readNativeCredentials() = "{}"
+        override fun stageNativeCredentials(changes: String) = false
         override fun initializing(active: Boolean) = Unit
         override fun stageSettings(changes: String) = false
         override fun showWindow(ticket: String) = false

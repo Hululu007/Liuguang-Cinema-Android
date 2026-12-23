@@ -144,7 +144,10 @@ internal class DirectoryGroup(val owner: Repository, val sites: List<Site>) {
     private val script = first.scriptSource
     val addresses = (script?.addresses ?: listOf(first.jar)).map { it.substringBefore(';').trim() }
     val address = addresses.first()
-    val online = addresses.all { Net.isPublicEndpoint(it) || script != null && Net.sameRepositoryFile(first,it) }
+    val online = addresses.all {
+        Net.isPublicEndpoint(it) || script != null && Net.sameRepositoryFile(first,it) ||
+            LocalRepositoryStorage.isManagedForSite(first,it)
+    }
     val typeName = script?.typeName ?: "Android JAR"
     val fileType = if (script == null) "JAR" else if (script.python) "PY" else "JS"
     val manualOnly = script != null && addresses.any { it.startsWith("http://",true) }

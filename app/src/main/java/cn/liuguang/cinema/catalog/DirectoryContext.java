@@ -29,13 +29,22 @@ final class DirectoryContext extends Application {
     private final Map<String, Preferences> stores = new HashMap<>();
     private final boolean isolated;
     private final ThreadLocal<DirectoryOptions.Edits> edits = new ThreadLocal<>();
+    private final ThreadLocal<DirectoryNativeCredentials.Edits> nativeCreds = new ThreadLocal<>();
     void editSettings(DirectoryOptions.Edits changes) {
         if (changes == null || isolated) edits.remove();
         else edits.set(changes);
     }
+    void editNativeCredentials(DirectoryNativeCredentials.Edits changes) {
+        if (changes == null || isolated) nativeCreds.remove();
+        else nativeCreds.set(changes);
+    }
     private DirectoryOptions.Edits currentEdits() {
         DirectoryOptions.Edits changes = edits.get();
         return changes != null ? changes : DirectoryWindow.currentEdits(this);
+    }
+    private DirectoryNativeCredentials.Edits currentNativeCreds() {
+        DirectoryNativeCredentials.Edits changes = nativeCreds.get();
+        return changes != null ? changes : DirectoryWindow.currentNativeCreds(this);
     }
     synchronized void restoreSettings(String raw) {
         if (isolated || raw == null || raw.isEmpty()) return;
@@ -46,6 +55,95 @@ final class DirectoryContext extends Application {
             prefs.data.putAll(values);
             stores.put(namespace,prefs);
         });
+    }
+    private File existingScratchRoot() {
+        if (isolated) return null;
+        if (scratchRoot != null) return scratchRoot;
+        if (archiveKey == null) return null;
+        File base = null;
+        try { base = super.getCodeCacheDir(); } catch (Throwable ignored) {}
+        if (base == null) {
+            try { base = super.getCacheDir(); } catch (Throwable ignored) {}
+        }
+        if (base == null) return null;
+        File candidate = new File(new File(base, "spider-work"), archiveKey);
+        return candidate.isDirectory() && !Files.isSymbolicLink(candidate.toPath()) ? candidate : null;
+    }
+    synchronized void restoreNativeCredentials(String raw) {
+        if (isolated || raw == null || raw.isEmpty()) return;
+        try {
+            org.json.JSONObject root = new org.json.JSONObject(raw);
+            org.json.JSONObject prefsObj = root.optJSONObject("prefs");
+            if (prefsObj != null) {
+                java.util.Iterator<String> nsIt = prefsObj.keys();
+                while (nsIt.hasNext()) {
+                    String ns = nsIt.next();
+                    org.json.JSONObject fields = prefsObj.optJSONObject(ns);
+                    if (fields == null) continue;
+                    Preferences prefs = stores.computeIfAbsent(ns, Preferences::new);
+                    java.util.Iterator<String> kIt = fields.keys();
+                    while (kIt.hasNext()) {
+                        String key = kIt.next();
+                        Object value = fields.opt(key);
+                        if (value instanceof String) prefs.data.put(key, value);
+                    }
+                }
+            }
+            org.json.JSONObject filesObj = root.optJSONObject("files");
+            File existingRoot = existingScratchRoot();
+            if (existingRoot != null) {
+                for (String relDir : SNAPSHOT_DIRS) {
+                    File dir = new File(existingRoot, relDir);
+                    if (!dir.isDirectory() || Files.isSymbolicLink(dir.toPath())) continue;
+                    File[] children = dir.listFiles();
+                    if (children == null) continue;
+                    for (File file : children) {
+                        if (!file.isFile() || Files.isSymbolicLink(file.toPath()) || syncedCredentialFiles.contains(file)) continue;
+                        String rel = relDir + "/" + file.getName();
+                        if (DirectoryNativeCredentials.providerForFile(rel) != null &&
+                            DirectoryNativeCredentials.isEligibleFile(rel, null) &&
+                            (filesObj == null || !(filesObj.opt(rel) instanceof String))) {
+                            try {
+                                file.setWritable(true, true);
+                                file.delete();
+                            } catch (Throwable ignored) {}
+                        }
+                    }
+                }
+            }
+            if (filesObj != null) {
+                java.util.Iterator<String> fIt = filesObj.keys();
+                while (fIt.hasNext()) {
+                    String rel = fIt.next();
+                    Object content = filesObj.opt(rel);
+                    if (!(content instanceof String)) continue;
+                    byte[] bytes = ((String) content).getBytes(java.nio.charset.StandardCharsets.UTF_8);
+                    if (!DirectoryNativeCredentials.isEligibleFile(rel, bytes)) continue;
+                    File target = resolveRelativeScratch(rel);
+                    if (target == null || Files.isSymbolicLink(target.toPath())) continue;
+                    try {
+                        try (java.io.FileOutputStream out = new java.io.FileOutputStream(target)) {
+                            out.write(bytes);
+                        }
+                        chmodOwnerOnly(target, false);
+                    } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable ignored) {}
+    }
+    private File resolveRelativeScratch(String rel) {
+        if (isolated || rel == null) return null;
+        String[] parts = rel.split("/");
+        if (parts.length == 2) {
+            File dir = scratchDir(parts[0]);
+            return dir == null ? null : new File(dir, parts[1]);
+        } else if (parts.length == 3) {
+            File base = scratchDir(parts[0]);
+            if (base == null) return null;
+            File sub = privateDirectory(base, parts[1]);
+            return new File(sub, parts[2]);
+        }
+        return null;
     }
     private final ThreadLocal<IReadPublic> cookieBridge = new ThreadLocal<>();
     void setCookieBridge(IReadPublic network) {
@@ -221,13 +319,27 @@ final class DirectoryContext extends Application {
     }
 
     private final Set<File> syncedCredentialFiles = new HashSet<>();
+    private final Map<File, String> syncedFileProviders = new HashMap<>();
     private static final String[][] SHARED_FILE_MAP = {
-        { "quark_cookie", "quark_cookie.txt", "quark.txt" },
-        { "uc_cookie", "uc_cookie.txt", "uc.txt" },
-        { "baidu_cookie", "baidu_cookie.txt", "baidu.txt" },
-        { "bili_cookie", "bili_cookie.txt", "bilibili_cookie.txt" },
-        { "ali_access_token", "ali_access_token.txt", "ali_token.txt" }
+        { "quark_cookie", "quark_cookie.txt", "quark.txt", "quark_ck.txt", "quark_cookie", "cookie_quark.txt", "pan_quark.txt" },
+        { "uc_cookie", "uc_cookie.txt", "uc.txt", "uc_ck.txt", "uc_cookie", "cookie_uc.txt", "pan_uc.txt", "uc_token.txt" },
+        { "baidu_cookie", "baidu_cookie.txt", "baidu.txt", "baidu_ck.txt", "bd_cookie.txt", "baidu_cookie", "cookie_baidu.txt" },
+        { "baidu_bduss", "bduss.txt", "baidu_bduss.txt" },
+        { "bili_cookie", "bili_cookie.txt", "bilibili_cookie.txt", "bili.txt", "bilibili.txt", "bili_ck.txt", "bili_cookie" },
+        { "ali_access_token", "ali_access_token.txt", "ali_token.txt", "alipan_token.txt", "aliyun_token.txt", "ali.txt" }
     };
+
+    private File[] credentialDirs() {
+        File files = scratchDir("files");
+        File cache = scratchDir("cache");
+        File extFiles = scratchDir("ext_files");
+        if (files == null || cache == null || extFiles == null) return new File[0];
+        return new File[] {
+            files, privateDirectory(files, "TV"),
+            cache, privateDirectory(cache, "TV"),
+            extFiles, privateDirectory(extFiles, "TV")
+        };
+    }
 
     /** Project explicitly SHARED credentials into ephemeral per-session scratch files so
      * JAR-first spiders bundling their own com.github.catvod.utils.Path can read them.
@@ -238,11 +350,8 @@ final class DirectoryContext extends Application {
             clearSharedCredentialFiles();
             return;
         }
-        File files = scratchDir("files");
-        File cache = scratchDir("cache");
-        if (files == null || cache == null) return;
-        File tvDir = privateDirectory(files, "TV");
-        File[] dirs = new File[] { files, tvDir, cache };
+        File[] dirs = credentialDirs();
+        if (dirs.length == 0) return;
         for (String[] row : SHARED_FILE_MAP) {
             String value = mapped(row[0], false, null);
             boolean shareable = value != null && !value.isEmpty() && !value.contains("lg_site=");
@@ -258,6 +367,7 @@ final class DirectoryContext extends Application {
                             }
                             chmodOwnerOnly(target, false);
                             syncedCredentialFiles.add(target);
+                            syncedFileProviders.put(target, row[0]);
                         } catch (Throwable ignored) {}
                     } else {
                         if (target.exists() && !Files.isSymbolicLink(target.toPath())) {
@@ -265,9 +375,67 @@ final class DirectoryContext extends Application {
                             target.delete();
                         }
                         syncedCredentialFiles.remove(target);
+                        syncedFileProviders.remove(target);
                     }
                 }
             }
+        }
+    }
+
+    /** Detect providers whose synced credential file was deleted or emptied by the spider. */
+    synchronized void detectClearedSyncedProviders() {
+        if (isolated || syncedFileProviders.isEmpty() || currentCookieBridge() == null) return;
+        Set<String> cleared = new HashSet<>();
+        for (Map.Entry<File, String> entry : syncedFileProviders.entrySet()) {
+            File file = entry.getKey();
+            if (!file.exists() || file.length() == 0L) cleared.add(entry.getValue());
+        }
+        for (String key : cleared) {
+            mapped(key, true, "");
+        }
+    }
+
+    private static final String[] SNAPSHOT_DIRS = { "files", "files/TV", "cache", "cache/TV", "ext_files", "ext_files/TV" };
+
+    synchronized Map<String, long[]> snapshotTextFiles() {
+        Map<String, long[]> out = new HashMap<>();
+        if (isolated || scratchRoot == null) return out;
+        for (String relDir : SNAPSHOT_DIRS) {
+            File dir = new File(scratchRoot, relDir);
+            if (!dir.isDirectory() || Files.isSymbolicLink(dir.toPath())) continue;
+            File[] children = dir.listFiles();
+            if (children == null) continue;
+            for (File f : children) {
+                if (!f.isFile() || Files.isSymbolicLink(f.toPath()) || syncedCredentialFiles.contains(f)) continue;
+                String rel = relDir + "/" + f.getName();
+                if (!DirectoryNativeCredentials.isEligibleFile(rel, null)) continue;
+                if (f.length() <= DirectoryNativeCredentials.MAX_FILE_BYTES) {
+                    out.put(rel, new long[] { f.length(), f.lastModified() });
+                }
+            }
+        }
+        return out;
+    }
+
+    synchronized void diffNativeCredentialFiles(Map<String, long[]> before, DirectoryNativeCredentials.Edits target) {
+        if (isolated || target == null || scratchRoot == null) return;
+        Map<String, long[]> after = snapshotTextFiles();
+        for (String removed : before.keySet()) {
+            if (!after.containsKey(removed)) target.recordFile(removed, null);
+        }
+        for (Map.Entry<String, long[]> entry : after.entrySet()) {
+            String rel = entry.getKey();
+            long[] prev = before.get(rel);
+            long[] curr = entry.getValue();
+            if (prev != null && prev[0] == curr[0] && prev[1] == curr[1]) continue;
+            File file = resolveRelativeScratch(rel);
+            if (file == null || !file.isFile() || file.length() > DirectoryNativeCredentials.MAX_FILE_BYTES) continue;
+            try {
+                byte[] bytes = Files.readAllBytes(file.toPath());
+                if (DirectoryNativeCredentials.isEligibleFile(rel, bytes)) {
+                    target.recordFile(rel, new String(bytes, java.nio.charset.StandardCharsets.UTF_8));
+                }
+            } catch (Throwable ignored) {}
         }
     }
 
@@ -282,6 +450,7 @@ final class DirectoryContext extends Application {
             } catch (Throwable ignored) {}
         }
         syncedCredentialFiles.clear();
+        syncedFileProviders.clear();
     }
 
     synchronized void cleanupScratch() {
@@ -380,7 +549,8 @@ final class DirectoryContext extends Application {
             if (currentCookieBridge() != null) {
                 Set<String> keys = new HashSet<>(out.keySet());
                 Collections.addAll(keys, "quark_cookie", "uc_cookie", "baidu_cookie", "bili_cookie", "bilibili_cookie",
-                        "quark_ck", "uc_ck", "baidu_ck", "bili_ck",
+                        "quark_ck", "uc_ck", "baidu_ck", "bili_ck", "bd_cookie",
+                        "quark_pan_cookie", "uc_pan_cookie", "baidu_pan_cookie",
                         "ali_access_token", "cookie", "access_token", "SESSDATA", "BDUSS", "__puus", "__pus");
                 for (String key : keys) {
                     String value = mapped(key, false, null);
@@ -448,10 +618,24 @@ final class DirectoryContext extends Application {
                 Set<String> changed;
                 synchronized (Preferences.this) {
                     Map<String,Object> next = clear ? new HashMap<>() : new HashMap<>(data);
+                    if (clear && currentCookieBridge() != null) {
+                        Set<String> clearKeys = new HashSet<>(data.keySet());
+                        Collections.addAll(clearKeys, "quark_cookie", "uc_cookie", "baidu_cookie", "bili_cookie",
+                                "ali_access_token", "quark_ck", "uc_ck", "baidu_ck", "bili_ck", "bd_cookie",
+                                "bilibili_cookie", "cookie", "access_token");
+                        for (String key : clearKeys) {
+                            if (mapped(key, false, null) != null) mapped(key, true, "");
+                        }
+                    }
+                    DirectoryNativeCredentials.Edits nativeEdits = isolated ? null : currentNativeCreds();
+                    if (clear && nativeEdits != null) nativeEdits.recordPref(namespace, true, null, null);
                     pending.forEach((key,value) -> {
                         if (value == null || value instanceof String) {
                             String token = mapped(key,true,(String)value);
                             if (token != null) { next.remove(key); return; }
+                            if (nativeEdits != null && !DirectoryOptions.accepts(namespace, key, value)) {
+                                nativeEdits.recordPref(namespace, false, key, (String) value);
+                            }
                         }
                         if (value == null) next.remove(key); else next.put(key,value);
                     });

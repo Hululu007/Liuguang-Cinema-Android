@@ -71,9 +71,9 @@ final class AdaptiveVideo extends AdaptiveTrackSelection {
     private AdaptiveVideo(TrackGroup group, int[] tracks, int type, BandwidthMeter meter,
                           List<AdaptationCheckpoint> checkpoints, BufferPlan plan, Control control) {
         super(group, tracks, type, meter,
-                plan.getLive() ? 3200 : plan.getWeak() ? 11500 : 6200,
-                plan.getLive() ? 9500 : plan.getWeak() ? 17500 : 22000,
-                plan.getLive() ? 12000 : 22500, DEFAULT_MAX_WIDTH_TO_DISCARD,
+                plan.getLive() ? 3200 : plan.getWeak() ? 8500 : 4500,
+                plan.getLive() ? 9500 : plan.getWeak() ? 18000 : 25000,
+                plan.getLive() ? 12000 : 18000, DEFAULT_MAX_WIDTH_TO_DISCARD,
                 DEFAULT_MAX_HEIGHT_TO_DISCARD, plan.getFraction(),
                 DEFAULT_BUFFERED_FRACTION_TO_LIVE_EDGE_FOR_QUALITY_INCREASE, checkpoints, Clock.DEFAULT);
         this.meter = meter;

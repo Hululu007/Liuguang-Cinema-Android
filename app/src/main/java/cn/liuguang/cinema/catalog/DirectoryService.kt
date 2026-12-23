@@ -410,13 +410,13 @@ open class DirectoryService : Service() {
                 try {
                     work.enter()
                     val request = JSONObject(query)
+                    ensureHelperThreadShield()
                     require(sessionId == request.getString("session") && sessionId.matches(Regex("catalog[0-9a-f]{32}")))
                     val lane = if (isolated) "" else request.optString("api")
                     lease = runtimes.acquire(sessionId,lane) { DirectoryRuntime(applicationContext, isolated) }
                     runtime = lease.value
                     val mapped = !isolated && request.optBoolean("_cookieMap")
                     runtime.cookieBridge(if (mapped) network else null)
-                    runtime.syncSharedCredentials(mapped)
                     val native = if (isolated) null else nativeClient(request.optString("_directoryDns"))
                     val single = native != null && (request.optBoolean("_singleAttempt") || request.optString("op") == "action")
                     val route = if (native == null || mapped) transport(network,native)
@@ -426,16 +426,19 @@ open class DirectoryService : Service() {
                     work.attach(active)
                     com.github.catvod.utils.Notify.clear()
                     val edits = if (!isolated && request.optBoolean("_writeOptions")) DirectoryOptions.Edits() else null
-                    val spider = runtime.obtain(archive, request, network)
+                    val nativeCreds = if (!isolated && request.optBoolean("_writeOptions")) DirectoryNativeCredentials.Edits() else null
+                    val spider = runtime.obtain(archive, request, network, mapped)
                     acquired = spider
                     // Never persist implicit constructor defaults or background
                     // catalog activity as a user change.
                     runtime.editSettings(edits)
+                    runtime.editNativeCredentials(nativeCreds)
                     editing = edits != null
+                    val fileSnapshot = if (nativeCreds != null) runtime.snapshotTextFiles() else emptyMap()
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     if (!isolated && request.optString("_window") == requestId) {
                         if (request.optBoolean("_windowLazy")) DirectoryWindow.defer(requestId)
-                        window = runtime.openWindow(requestId,network,edits)
+                        window = runtime.openWindow(requestId,network,edits,nativeCreds)
                     }
                     if (request.optString("op") == "proxy") {
                         // The worker can be recreated between playback and a
@@ -460,14 +463,16 @@ open class DirectoryService : Service() {
                             val owner = com.github.catvod.Init.context()?.classLoader as? JarFirstClassLoader
                             when {
                                 "127.0.0.1:-1" in raw -> owner?.let { LocalProxyEndpoint.instanceCallback(spider, it::owns) }?.player(raw) ?: raw
-                                ("127.0.0.1:9978/proxy?do=" in raw || "localhost:9978/proxy?do=" in raw) &&
-                                    owner != null && LocalProxyEndpoint.hasProxyHandler(spider, owner::owns) ->
+                                ("127.0.0.1:9978/proxy?" in raw || "localhost:9978/proxy?" in raw) &&
+                                    owner != null && (LocalProxyEndpoint.hasProxyHandler(spider, owner::owns) || owner.hasProxyBridge()) ->
                                     LocalProxyEndpoint.split().player(raw)
                                 else -> mapped
                             }
                         } else mapped
                     } else raw
                     window?.awaitDialog()
+                    if (mapped && !isolated) runtime.detectClearedSyncedProviders()
+                    if (nativeCreds != null && !isolated) runtime.diffNativeCredentialFiles(fileSnapshot, nativeCreds)
                     val value = when (val operation = request.optString("op")) {
                         "detail" -> DirectoryDetailResult.encode(json,window?.presented == true)
                         "action" -> DirectoryDetailResult.action(json,window?.presented == true,
@@ -481,7 +486,10 @@ open class DirectoryService : Service() {
                     require(data.size <= 8 * 1024 * 1024)
                     if (Thread.currentThread().isInterrupted) throw InterruptedException()
                     val valid = !value.startsWith("!directory/") || value == DirectoryDetailResult.CLOSED || window?.presented == true
-                    if (valid) edits?.changes()?.let { check(network.stageSettings(it)) }
+                    if (valid) {
+                        edits?.changes()?.let { check(network.stageSettings(it)) }
+                        nativeCreds?.changes()?.let { network.stageNativeCredentials(it) }
+                    }
                     else if (editing) lease.discard()
                     ParcelFileDescriptor.AutoCloseOutputStream(result).use { it.write(data) }
                 } catch (error: Throwable) {
@@ -506,6 +514,7 @@ open class DirectoryService : Service() {
                     DirectoryWindow.leave()
                     runtime?.cookieBridge(null)
                     runtime?.editSettings(null)
+                    runtime?.editNativeCredentials(null)
                     runCatching { runtime?.release(acquired) }
                     com.github.catvod.utils.Notify.clear()
                     com.github.catvod.Init.init(null)
@@ -664,11 +673,11 @@ open class DirectoryService : Service() {
 
     private val directClient by lazy {
         OkHttpClient.Builder()
-            .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 24 })
-            .connectionPool(ConnectionPool(32, 3, TimeUnit.MINUTES))
-            .connectTimeout(9, TimeUnit.SECONDS)
-            .readTimeout(16, TimeUnit.SECONDS)
-            .callTimeout(23, TimeUnit.SECONDS)
+            .dispatcher(Dispatcher().apply { maxRequests = 128; maxRequestsPerHost = 32 })
+            .connectionPool(ConnectionPool(48, 3, TimeUnit.MINUTES))
+            .connectTimeout(8, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .callTimeout(22, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
             .addNetworkInterceptor { chain ->

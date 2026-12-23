@@ -94,13 +94,13 @@ class AdaptiveQualityTest {
         assertNull(q.choose(10_000,same,waiting=true))
         assertNull(q.choose(19_000,same,waiting=true))
         assertNull(q.choose(21_000,same,19000,sample=fast))
-        assertNull(q.choose(81_000,same,20000,sample=fast))
-        assertEquals(best,q.choose(99_000,same,20000,sample=fast))
-        assertNull(q.choose(100_000,waiting=true))
-        assertEquals(same,q.choose(108_000,waiting=true))
-        assertNull(q.choose(109_000,same,19000,sample=fast))
-        assertNull(q.choose(230_000,same,19000,sample=fast))
-        assertEquals(best,q.choose(288_000,same,19000,sample=fast))
+        assertNull(q.choose(44_999,same,20000,sample=fast))
+        assertEquals(best,q.choose(45_000,same,20000,sample=fast))
+        assertNull(q.choose(46_000,waiting=true))
+        assertEquals(same,q.choose(54_000,waiting=true))
+        assertNull(q.choose(63_000,same,19000,sample=fast))
+        assertNull(q.choose(123_000,same,19000,sample=fast))
+        assertEquals(best,q.choose(124_000,same,19000,sample=fast))
     }
 
     @Test fun runningOutNeedsConsecutiveFreshSignals() {
@@ -139,11 +139,12 @@ class AdaptiveQualityTest {
 
     @Test fun recoveredBandwidthMustCoverSpeedAndAudio() {
         val q = AdaptiveQuality()
-        assertNull(q.choose(0,same,33000,sample=fast,speed=2f))
-        assertNull(q.choose(65000,same,33000,sample=fast,speed=2f))
-        assertTrue(q.targetBps in 8_000_000..9_200_000)
+        val borderline = fast.copy(bps=18e6)
+        assertNull(q.choose(0,same,33000,sample=borderline,speed=2f))
+        assertNull(q.choose(65000,same,33000,sample=borderline,speed=2f))
+        assertTrue(q.targetBps in 7_500_000..9_200_000)
         val recovered = fast.copy(bps=24e6)
         assertNull(q.choose(70_000,same,33000,sample=recovered,speed=2f))
-        assertEquals(best,q.choose(130_000,same,33000,sample=recovered,speed=2f))
+        assertEquals(best,q.choose(94_000,same,33000,sample=recovered,speed=2f))
     }
 }

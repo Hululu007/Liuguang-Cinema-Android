@@ -241,6 +241,8 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
         managingSite = null
     }
 
+    private val settingsCardTitle = Regex("查看|状态|配置|设置|管理|清除|清理|删除|解绑|退出|重置|清空")
+    private val settingsCardPayload = Regex("查看|状态|清除|清理|删除|解绑|退出|重置|清空")
     private fun detectCloudLogin(site: Site, title: String, payload: String, lineName: String = "", rawUrl: String = ""): LoginSite? {
         val parsed = runCatching { cn.liuguang.cinema.ui.SpiderActionParser.parse(payload,title) }.getOrNull()
         parsed?.suggestedLogin?.let { return it }
@@ -262,7 +264,12 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                          bypassUnifiedAuth: Boolean = false) {
         if (!bypassUnifiedAuth && !site.fromPeer && SiteAccounts.eligible(site) && !store.flag("private")) {
             val detected = detectCloudLogin(site,title,payload)
-            if (detected != null && !catalog.siteAccounts.isUsingOriginalImpl(site.source,detected)) {
+            val alreadyAuthorized = detected != null &&
+                catalog.siteAccounts.status(site,detected) in setOf(SiteAccess.SHARED,SiteAccess.LINKED) &&
+                catalog.siteAccounts.label(detected).isNotEmpty()
+            val settingsOrClear = settingsCardTitle.containsMatchIn(title) || settingsCardPayload.containsMatchIn(payload)
+            if (detected != null && !alreadyAuthorized && !settingsOrClear &&
+                !catalog.siteAccounts.isUsingOriginalImpl(site.source,detected)) {
                 val isLoginCard = initialResponse ||
                     listOf("登录","扫码","授权","账号","token","cookie","网盘","云盘","bili","b站").any {
                         title.contains(it,true) || payload.contains(it,true)
@@ -749,34 +756,81 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
     fun importSource(origin: String, text: String? = null, name: String = "") =
         importSelection { catalog.import(origin,text,name) }
 
+    fun importLocalFile(uri: android.net.Uri, onAddressList: (String) -> Unit = {}) {
+        importing?.cancel()
+        importing = work {
+            busy = true
+            try {
+                val resolver = getApplication<Application>().contentResolver
+                val displayName = runCatching {
+                    resolver.query(uri, arrayOf(android.provider.OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                        if (c.moveToFirst()) c.getString(0) else null
+                    }
+                }.getOrNull().orEmpty()
+                val isZip = withContext(Dispatchers.IO) {
+                    if (displayName.endsWith(".zip", true)) return@withContext true
+                    resolver.openInputStream(uri)?.use { stream ->
+                        val magic = ByteArray(4)
+                        val read = stream.read(magic)
+                        read == 4 && magic[0] == 0x50.toByte() && magic[1] == 0x4b.toByte() &&
+                            magic[2] == 0x03.toByte() && magic[3] == 0x04.toByte()
+                    } == true
+                }
+                if (isZip) {
+                    val added = catalog.importLocalZip(uri, displayName)
+                    finishImportSelection(added)
+                    return@work
+                }
+                val raw = withContext(Dispatchers.IO) {
+                    resolver.openInputStream(uri)?.use { RepositoryTransport.content(it.bounded(RepositoryInput.LIMIT)) }
+                        ?: throw UserProblem("无法读取配置文件")
+                }
+                val links = RepositoryInput.addresses(raw)
+                if (links.isNotEmpty()) {
+                    onAddressList(if (links.size > RepositoryInput.ADDRESS_LIMIT) raw else links.joinToString("\n"))
+                    alert("已填入文件中的链接，请核对后点导入")
+                } else {
+                    val added = catalog.import("file:" + raw.sha256(), raw, displayName.substringBeforeLast('.').ifBlank { "本地仓库" })
+                    finishImportSelection(added)
+                }
+            } finally { if (currentCoroutineContext().isActive) busy = false }
+        }
+    }
+
+    fun importLocalFolder(uri: android.net.Uri) =
+        importSelection { catalog.importLocalTree(uri) }
+
     fun importAddresses(addresses: List<String>) = importSelection { catalog.importAddresses(addresses) }
+
+    private suspend fun finishImportSelection(added: ImportResult) {
+        currentCoroutineContext().ensureActive()
+        val site = added.preferred(selected).let { preferred ->
+            if (preferred != null && !catalog.authorized(preferred))
+                added.entries.asSequence().flatMap { it.sites.asSequence() }.firstOrNull(catalog::authorized) ?: preferred
+            else preferred
+        }
+        afterCatalogChange(site)
+        catalog.prewarmLocal(added.entries)
+        prepareDirectories(added.entries,imported=true)
+        val sites = added.entries.sumOf { it.sites.size }
+        val live = added.entries.sumOf { it.lives.size }
+        message = buildString {
+            append("已导入 ${added.entries.size} 个仓库")
+            if (sites > 0) append(" · $sites 个站点")
+            if (live > 0) append(" · $live 个直播源")
+            if (added.unread.isNotEmpty()) append("\n第 ${added.unread.joinToString("、")} 个地址未读到内容")
+            val children = added.failed-added.unread.size
+            if (children > 0) append("\n另有 $children 个子仓库未能读取")
+            if (site == null && live > 0) append("\n请在直播页选择频道")
+        }
+    }
 
     private fun importSelection(read: suspend () -> ImportResult) {
         importing?.cancel()
         importing = work {
             busy = true
             try {
-                val added = read()
-                currentCoroutineContext().ensureActive()
-                val site = added.preferred(selected).let { preferred ->
-                    if (preferred != null && !catalog.authorized(preferred))
-                        added.entries.asSequence().flatMap { it.sites.asSequence() }.firstOrNull(catalog::authorized) ?: preferred
-                    else preferred
-                }
-                afterCatalogChange(site)
-                catalog.prewarmLocal(added.entries)
-                prepareDirectories(added.entries,imported=true)
-                val sites = added.entries.sumOf { it.sites.size }
-                val live = added.entries.sumOf { it.lives.size }
-                message = buildString {
-                    append("已导入 ${added.entries.size} 个仓库")
-                    if (sites > 0) append(" · $sites 个站点")
-                    if (live > 0) append(" · $live 个直播源")
-                    if (added.unread.isNotEmpty()) append("\n第 ${added.unread.joinToString("、")} 个地址未读到内容")
-                    val children = added.failed-added.unread.size
-                    if (children > 0) append("\n另有 $children 个子仓库未能读取")
-                    if (site == null && live > 0) append("\n请在直播页选择频道")
-                }
+                finishImportSelection(read())
             } finally { if (currentCoroutineContext().isActive) busy = false }
         }
     }
@@ -1879,8 +1933,14 @@ class CinemaModel(app: Application) : AndroidViewModel(app) {
                         },
                         onFallbackOriginal = {
                             if (screen == currentScreen && detail === currentDetail && accept() &&
-                                catalog.find(e.site.hash) === e.site && catalog.authorized(e.site))
-                                spiderAction = rawPending
+                                catalog.find(e.site.hash) === e.site && catalog.authorized(e.site)) {
+                                val parsed = if (!e.dispatchAction) runCatching {
+                                    cn.liuguang.cinema.ui.SpiderActionParser.parse(e.payload, "${value.film.name} · ${value.currentLine.name}")
+                                }.getOrNull() else null
+                                val hasInteractive = e.dispatchAction || (parsed != null && (parsed.hasQr || parsed.fields.isNotEmpty() || parsed.options.isNotEmpty() || parsed.submitAction.isNotBlank()))
+                                if (hasInteractive) spiderAction = rawPending
+                                else resolvePlayback(accept, onReady, useSite = true, bypassUnifiedAuth = true, retryAfterLogin = false) { value }
+                            }
                         }
                     )
                     resolving = null

@@ -7,7 +7,7 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withTimeoutOrNull
 
-private const val MAX_AUTO_LINES = 3
+private const val MAX_AUTO_LINES = 5
 
 /** Only a local response with explicit playback intent may signal a missing
  * direct stream. HTTP, authorization and decoder errors remain distinct. */
@@ -62,18 +62,27 @@ internal fun Playback.nextRecovery(site: Site?, attempted: Set<Int>, position: L
  * probes share a small time budget and cannot publish partial quality headers. */
 internal suspend fun resolveSameEpisode(
     initial: Playback, site: Site?, automatic: Boolean,
-    checkSession: () -> Unit, timeoutMs: Long = 4800,
+    checkSession: () -> Unit, timeoutMs: Long = 14_000,
     resolve: suspend (Playback) -> Playback
 ): Playback {
-    val failure = try { return resolve(initial) } catch (e: MissingDirectStream) { e }
+    val failure = try { return resolve(initial) }
+    catch (e: MissingDirectStream) { e }
+    catch (e: cn.liuguang.cinema.catalog.DirectoryGapProblem) {
+        if (site != null && e.gap == cn.liuguang.cinema.catalog.DirectoryGap.EMPTY_PLAYER &&
+            !site.needsWindow("player", initial.currentLine.name)) e else throw e
+    }
     if (!automatic || site == null) throw failure
     val alternate = withTimeoutOrNull(timeoutMs) {
         val failed = (initial.unavailableLines + initial.line).toMutableSet()
         for (next in initial.sameEpisodeRoutes(site).take((MAX_AUTO_LINES - failed.size).coerceAtLeast(0))) {
             currentCoroutineContext().ensureActive()
             checkSession()
-            val resolved = try { resolve(next) }
+            val resolved = try { withTimeoutOrNull(6500L) { resolve(next) } ?: run { failed += next.line; continue } }
                 catch (_: MissingDirectStream) { failed += next.line; continue }
+                catch (e: cn.liuguang.cinema.catalog.DirectoryGapProblem) {
+                    if (e.gap == cn.liuguang.cinema.catalog.DirectoryGap.EMPTY_PLAYER) { failed += next.line; continue }
+                    else break
+                }
                 catch (_: SitePlaybackInteractionException) { break }
                 catch (_: BiliPermissionProblem) { break }
             currentCoroutineContext().ensureActive()

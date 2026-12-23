@@ -294,8 +294,14 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
     fun cookieBridge(network: IReadPublic?) = app.setCookieBridge(network)
     fun syncSharedCredentials(enabled: Boolean) = app.syncSharedCredentialFiles(enabled)
     fun editSettings(edits: DirectoryOptions.Edits?) = app.editSettings(edits)
-    fun openWindow(ticket: String, bridge: IReadPublic, edits: DirectoryOptions.Edits?) =
-        if (isolated) null else DirectoryWindow.open(ticket,app,bridge,app.hasCookieBridge(),edits)
+    fun editNativeCredentials(edits: DirectoryNativeCredentials.Edits?) = app.editNativeCredentials(edits)
+    fun snapshotTextFiles(): Map<String, LongArray> = app.snapshotTextFiles()
+    fun diffNativeCredentialFiles(before: Map<String, LongArray>, edits: DirectoryNativeCredentials.Edits) =
+        app.diffNativeCredentialFiles(before, edits)
+    fun detectClearedSyncedProviders() = app.detectClearedSyncedProviders()
+    fun openWindow(ticket: String, bridge: IReadPublic, edits: DirectoryOptions.Edits?,
+                   nativeCreds: DirectoryNativeCredentials.Edits? = null) =
+        if (isolated) null else DirectoryWindow.open(ticket,app,bridge,app.hasCookieBridge(),edits,nativeCreds)
     private var session: String? = null
     private var archiveDigest: String? = null
     private var storageScope: String? = null
@@ -318,7 +324,8 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
 
     // The JAR bootstrap belongs to the session. Individual spider constructors
     // and init() may perform network I/O and are protected by the API's lease.
-    @Synchronized private fun loader(archive: ParcelFileDescriptor, request: org.json.JSONObject, network: IReadPublic): ClassLoader {
+    @Synchronized private fun loader(archive: ParcelFileDescriptor, request: org.json.JSONObject,
+                                     network: IReadPublic, mapped: Boolean): ClassLoader {
         val token = request.getString("session")
         val digest = request.getString("jar")
         val storage = if (isolated) "" else request.optString("_storage")
@@ -331,6 +338,8 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         if (storage.isNotEmpty()) {
             app.setArchiveKey(storage)
             app.restoreSettings(network.readSettings())
+            app.restoreNativeCredentials(network.readNativeCredentials())
+            app.syncSharedCredentialFiles(mapped)
         }
         return try {
             classes(archive).also { created ->
@@ -354,13 +363,15 @@ internal class DirectoryRuntime(private val baseContext: Context, private val is
         }
     }
 
-    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject, network: IReadPublic): Spider {
+    fun obtain(archive: ParcelFileDescriptor, request: org.json.JSONObject, network: IReadPublic,
+               mapped: Boolean = false): Spider {
         com.github.catvod.Init.init(app)
         phase = "archive"
         val api = request.getString("api")
         val name = DirectoryInitPolicy.className(api)
         val id = api + ":" + request.getString("site")
-        val loader = loader(archive,request,network)
+        val loader = loader(archive,request,network,mapped)
+        app.syncSharedCredentialFiles(mapped)
         if (Thread.currentThread().isInterrupted) throw InterruptedException()
         Thread.currentThread().contextClassLoader = loader
         phase = "query"

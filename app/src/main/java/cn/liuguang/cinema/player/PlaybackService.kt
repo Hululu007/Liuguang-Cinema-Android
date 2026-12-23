@@ -29,6 +29,7 @@ import androidx.media3.session.MediaNotification
 import com.google.common.collect.ImmutableList
 import cn.liuguang.cinema.MainActivity
 import cn.liuguang.cinema.R
+import cn.liuguang.cinema.catalog.needsWindow
 import cn.liuguang.cinema.data.*
 import cn.liuguang.cinema.platform.FocusIslandNotifier
 import cn.liuguang.cinema.platform.NotificationChannels
@@ -39,24 +40,31 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 /** Applies the local cloud acceleration settings to playback buffering and connections. */
 internal object CloudPlayback {
+    private val cloudHosts = listOf(
+        ".quark.cn", ".uc.cn", ".baidupcs.com", ".aliyundrive.net", ".alipan.com",
+        ".115cdn.net", ".123pan.com", ".xunlei.com", ".ctfile.com", ".189.cn", ".139.com"
+    )
     fun isCloud(store: Vault, item: Playback): Boolean {
+        if (item.driveMedia != null || item.siteMedia != null) return true
         val source = item.cloudSource.ifEmpty { item.film.site }
-        if (!source.startsWith("server:")) return false
-        val account = Account.read(store).firstOrNull { it.source == source } ?: return false
-        return account.type !in setOf(Provider.DAV, Provider.JELLY, Provider.EMBY)
+        if (source.startsWith("server:")) {
+            val account = Account.read(store).firstOrNull { it.source == source } ?: return false
+            if (account.type !in setOf(Provider.DAV, Provider.JELLY, Provider.EMBY)) return true
+        }
+        val host = runCatching { URI(item.episode.url).host?.lowercase().orEmpty() }.getOrDefault("")
+        return cloudHosts.any { host == it.removePrefix(".") || host.endsWith(it) }
     }
     fun adjustPlan(base: BufferPlan, config: CloudSettings.Accel, cloud: Boolean): BufferPlan {
         if (!cloud || !config.enabled) return base
         val extra = minOf(CloudRangeProxy.MAX_WINDOW.toLong(),
             config.connections.toLong() * config.limitBytes)
-        val bytes = (base.bytes.toLong() + extra).coerceAtMost(96L * 1024 * 1024).toInt()
-        val ceiling = (base.ceiling.toLong() + extra).coerceAtMost(128L * 1024 * 1024).toInt().coerceAtLeast(bytes)
+        val bytes = (base.bytes.toLong() + extra).coerceAtMost(112L * 1024 * 1024).toInt()
+        val ceiling = (base.ceiling.toLong() + extra).coerceAtMost(144L * 1024 * 1024).toInt().coerceAtLeast(bytes)
         // Unlike a progressive socket, a parallel route releases only whole
-        // verified slices. Keep enough decoded time across the first gap in
-        // arrivals after a seek, especially on a slow first connection.
+        // verified slices. Start fast while preserving enough decoded reserve.
         if (base.live || config.threads < 2) return base.copy(bytes=bytes,ceiling=ceiling)
-        val startup = maxOf(base.start,if (base.weak) 3500 else 2700).coerceAtMost(base.min)
-        val resume = maxOf(base.resume,4500).coerceAtMost(base.min)
+        val startup = maxOf(base.start,if (base.weak) 2600 else 1500).coerceAtMost(base.min)
+        val resume = maxOf(base.resume,if (base.weak) 4500 else 3200).coerceAtMost(base.min)
         return base.copy(bytes=bytes,ceiling=ceiling,start=startup,resume=resume)
     }
     /** Bounds simultaneous upstream media connections for cloud links. */
@@ -129,6 +137,9 @@ class PlaybackService : MediaSessionService() {
         (nativeVideo || (variants.size > 1 && variant != null) || current?.liveTiers?.isNotEmpty() == true)
 
     private var streamSwitch: Job? = null
+    private val failedBackupUrls = linkedSetOf<String>()
+    private var preResolvedNext: Triple<String, Long, Playback>? = null
+    private fun nextKey(next: Playback) = "${next.film.identity}|${next.line}|${next.index}"
     private fun cancelStreamSwitch() {
         streamSwitch?.cancel()
         streamSwitch = null
@@ -918,9 +929,9 @@ class PlaybackService : MediaSessionService() {
     private fun schedulePrefetch(now: Long) {
         if (prefetched || prefetchFailed || !options.preload || options.routes == "manual") return
         val media = current ?: return
-        if (media.live || media.audio || media.biliAccess != null || media.siteMedia != null || media.driveMedia != null ||
-            media.cloudSource.isNotEmpty() || media.film.site == "bili" || media.cast != null ||
-            media.cacheId.isNotBlank() || media.headers.isNotEmpty()) return
+        if (media.live || media.audio || media.cast != null || media.cacheId.isNotBlank() ||
+            boosting || viewing.loopEnd > 0 || viewing.remaining == 1 ||
+            !store.flag("next",true) || store.flag("private")) return
         val nextIndex = episodeOrder?.neighbor(media.index,1) ?: return
         val reserve = player.totalBufferedDuration
         val speed = player.playbackParameters.speed
@@ -929,15 +940,61 @@ class PlaybackService : MediaSessionService() {
             if (prefetch?.isActive == true) stopPrefetch()
             return
         }
+        val isManaged = media.biliAccess != null || media.siteMedia != null || media.driveMedia != null ||
+            media.cloudSource.isNotEmpty() || media.film.site == "bili" || media.film.site.length == 64 ||
+            media.headers.isNotEmpty()
+        val next = media.selectEpisode(media.line, nextIndex)
+        if (isManaged) {
+            val remaining = if (player.duration > 0) player.duration - player.currentPosition else Long.MAX_VALUE
+            if (player.duration <= 0 || player.currentPosition < player.duration * .70 || remaining > 45_000L ||
+                prefetch?.isCompleted == false || now - lastDisruption < 4500L) return
+            val expectedKey = nextKey(next)
+            if (preResolvedNext?.first == expectedKey) { prefetched = true; return }
+            val catalog = CinemaData.catalog
+            val site = catalog.find(next.film.site)
+            if (site != null && (site.needsWindow("player", next.currentLine.name) ||
+                    catalog.linkedCloud(store, site, next) != null)) return
+            val revision = catalog.playbackRevision
+            val key = selection
+            prefetch = scope.launch {
+                val resolved = try {
+                    var headers: Map<String, Map<String, String>> = emptyMap()
+                    val prepared = when {
+                        media.film.site == "bili" -> BiliClient.resolve(store, next)
+                        else -> catalog.preparePlayback(next, recoverEmpty = options.routes == "auto") { headers = it }
+                    }
+                    if (CloudShare.parse(prepared.episode.url) != null ||
+                        MagnetStream.isMagnet(prepared.episode.url)) null
+                    else prepared.copy(streamHeaders = headers)
+                } catch (ex: CancellationException) { throw ex }
+                catch (_: Exception) { null }
+                ensureActive()
+                if (resolved != null && WarmCache.eligible(resolved) && WarmCache.unmetered(this@PlaybackService)) {
+                    runCatching {
+                        val bytes = PrefixBudget.bytes(player.duration, player.currentPosition, reserve,
+                            speed, bitrate, estimate, if (link.active) 1 else options.multiplier, now - lastDisruption)
+                        if (bytes > 0) WarmCache.preload(this@PlaybackService, resolved, options, bytes, reserveChecked = true)
+                    }
+                }
+                ensureActive()
+                if (key == selection && current === media && !closing) {
+                    if (resolved != null && catalog.playbackRevision == revision) {
+                        preResolvedNext = Triple(expectedKey, revision, resolved)
+                        prefetched = true
+                    } else {
+                        prefetchFailed = true
+                    }
+                }
+            }
+            return
+        }
         val bytes = PrefixBudget.bytes(player.duration,player.currentPosition,reserve,
             speed,bitrate,estimate,if (link.active) 1 else options.multiplier,now-lastDisruption)
-        if (bytes <= 0 || boosting || viewing.loopEnd > 0 || viewing.remaining == 1 || !store.flag("next",true) ||
-            store.flag("private") || !WarmCache.unmetered(this)) {
+        if (bytes <= 0 || !WarmCache.unmetered(this)) {
             if (prefetch?.isActive == true) stopPrefetch()
             return
         }
         if (prefetch?.isCompleted == false) return
-        val next = media.selectEpisode(media.line, nextIndex)
         if (!WarmCache.eligible(next) || next.episode.url == media.episode.url) return
         val key = selection
         prefetch = scope.launch {
@@ -1328,7 +1385,36 @@ class PlaybackService : MediaSessionService() {
         val status = generateSequence<Throwable>(error) { it.cause }.take(12).filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>()
             .firstOrNull()?.responseCode
         if (generateSequence<Throwable>(error) { it.cause }.take(12).any { it is javax.net.ssl.SSLException || it is SecurityException } ||
-            status in setOf(401,403,407,451) || reason == 6 || error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION) return false
+            reason == 6 || error.errorCode == PlaybackException.ERROR_CODE_IO_NO_PERMISSION) return false
+        if ((reason == 2 || status != null) && options.routes == "auto" && item.episode.url.web()) {
+            val currentChoice = item.streams.firstOrNull { it.url == item.stream }
+                ?: item.streams.firstOrNull { it.url == item.episode.url }
+            val backup = currentChoice?.backupUrls.orEmpty().firstOrNull { url ->
+                url != item.stream && url !in failedBackupUrls && url.web() &&
+                    (!item.publicOnly || Net.isPublicEndpoint(url)) &&
+                    (item.biliAccess == null || BiliClient.permittedMedia(url))
+            }
+            if (backup != null) {
+                failedBackupUrls += item.stream
+                failedBackupUrls += backup
+                val updatedStreams = item.streams.map { choice ->
+                    if (choice === currentChoice) choice.copy(url = backup, backupUrls = choice.backupUrls.filter { it != backup } + item.stream)
+                    else choice
+                }
+                val switched = item.copy(stream = backup, start = position, streams = updatedStreams)
+                explanation = "主地址异常，正在切换备用 CDN"
+                buffering = true
+                recovery = scope.launch {
+                    delay(200)
+                    if (sessionId == selection && current == item && !closing) {
+                        recovery = null
+                        open(switched, true, options.engine, true, playNow = player.playWhenReady)
+                    }
+                }
+                return true
+            }
+        }
+        if (status in setOf(401,403,407,451)) return false
         when {
             reason in 3..4 && !hlsBypass && hlsTimeline?.cuts?.isNotEmpty()==true -> {
                 hlsBypass=true
@@ -1444,6 +1530,8 @@ class PlaybackService : MediaSessionService() {
         if (!recovering) {
             explanation = ""
             attempted.clear()
+            failedBackupUrls.clear()
+            preResolvedNext = null
             recoverySite = if ((item.live && item.liveTiers.isEmpty()) || item.audio || item.cacheId.isNotEmpty() || item.cast != null) null
                 else CinemaData.catalog.find(item.film.site)
             recoveryRevision = CinemaData.catalog.playbackRevision
@@ -1693,6 +1781,16 @@ class PlaybackService : MediaSessionService() {
         }
         val target = episodeOrder?.neighbor(item.index,delta) ?: return false
         val next = item.selectEpisode(item.line, target)
+        if (delta == 1) {
+            val cached = preResolvedNext
+            if (cached != null) {
+                preResolvedNext = null
+                if (cached.first == nextKey(next) && cached.second == CinemaData.catalog.playbackRevision && accessCurrent(cached.third)) {
+                    open(cached.third)
+                    return true
+                }
+            }
+        }
         if (item.film.site == "bili" || item.film.site.length == 64) {
             if (nextLookup?.isActive == true) return true
             clearEpisodePrompt()
@@ -1910,6 +2008,7 @@ class PlaybackService : MediaSessionService() {
         cloudProxy?.stop()
         cloudProxy = null
         captions.stop()
+        preResolvedNext = null
         closing = true
         FocusIslandNotifier.cancelPlaybackIsland(this)
         videoOutput?.cancel()

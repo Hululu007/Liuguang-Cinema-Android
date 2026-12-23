@@ -45,9 +45,21 @@ internal object SubscriptionBranches {
                     val choices = listOf(address) + item.mirrors
                     for ((index,target) in choices.withIndex()) {
                         try {
-                            val reply = if (inline == null) fetch(target,publicOnly,importTimeout) else null
+                            val localFile = !linked && LocalRepositoryStorage.isManagedFile(target)
+                            val reply = if (inline == null && !localFile) fetch(target,publicOnly,importTimeout) else null
                             val base = reply?.url ?: target
-                            val doc = RepositoryInput.document(inline ?: RepositoryTransport.content(requireNotNull(reply)),base)
+                            val rawText = when {
+                                inline != null -> inline
+                                localFile -> RepositoryTransport.content(LocalRepositoryStorage.readBytes(target, RepositoryInput.LIMIT))
+                                else -> RepositoryTransport.content(requireNotNull(reply))
+                            }
+                            val parsedDoc = RepositoryInput.document(rawText, base)
+                            val doc = if (localFile) {
+                                val packDir = LocalRepositoryStorage.packageDir(target)
+                                val cfgFile = runCatching { java.io.File(java.net.URI(target)) }.getOrNull()
+                                if (packDir != null && cfgFile != null) LocalRepositoryStorage.normalizeDocument(parsedDoc, cfgFile, packDir)
+                                else parsedDoc
+                            } else parsedDoc
                             val label = old?.name ?: title.ifBlank { doc.text("name") }
                             val parsed = CatalogCodec.repository(address,label,doc,linked,base)
                             val children = RepositoryInput.children(base,doc)

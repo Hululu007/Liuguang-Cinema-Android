@@ -277,7 +277,7 @@ alt.m3u8
             for (m in -1..6) for (live in listOf(true,false)) for (weak in listOf(true,false)) {
                 val b = BufferPlan.plan(m,live,weak,memory<=128,memory)
                 assertTrue(b.start in 1..b.min && b.resume in b.start..b.min && b.min<=b.max)
-                assertTrue(b.bytes in 8*1024*1024..96*1024*1024)
+                assertTrue(b.bytes in 8*1024*1024..128*1024*1024)
                 if (live || memory<=128) assertEquals(0,b.back)
             }
         val normal = BufferPlan.plan(2,false,false,false,256)
@@ -289,12 +289,15 @@ alt.m3u8
     @Test fun cacheNeverWarmsTemporaryMedia() {
         val plain = Playback(singleFilm("test","https://example.org/film.mp4",key))
         assertTrue(WarmCache.eligible(plain))
+        assertTrue(WarmCache.eligible(plain.copy(film=singleFilm("t","https://example.org/film.mp4?v=1",key))))
+        assertTrue(WarmCache.eligible(plain.copy(headers=mapOf("Referer" to "https://example.org/"))))
         val playlist = requireNotNull(PreparedManifest.detect(plain.episode.url,"#EXTM3U\n".toByteArray()))
         assertFalse(WarmCache.eligible(plain.copy(manifest=playlist)))
         assertFalse(WarmCache.eligible(plain.copy(headers=mapOf("Cookie" to "sample"))))
         assertFalse(WarmCache.eligible(plain.copy(live=true)))
         assertFalse(WarmCache.eligible(plain.copy(cacheId="offline")))
-        assertFalse(WarmCache.eligible(plain.copy(film=singleFilm("t","https://example.org/film.mp4?key=one",key))))
+        assertFalse(WarmCache.eligible(plain.copy(film=singleFilm("t","https://example.org/film.mp4?access_token=one",key))))
+        assertFalse(WarmCache.eligible(plain.copy(film=singleFilm("t","https://example.org/film.mp4?cookie=a",key))))
     }
     @Test fun syncScopeIsAnAllowlist() {
         val item = SyncRow(HISTORY,"film_9",100,site=key,title="新片",position=3100,duration=5000)

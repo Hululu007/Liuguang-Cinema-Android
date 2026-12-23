@@ -123,6 +123,9 @@ object Net {
         .retryOnConnectionFailure(false).build()
 
     internal suspend fun repositoryFile(site: Site, address: String, limit: Int, seconds: Long = 10): WebResult {
+        if (!site.fromPeer && LocalRepositoryStorage.isManagedForSite(site, address)) {
+            return WebResult(LocalRepositoryStorage.readBytes(address, limit), Headers.Builder().build(), address, 200)
+        }
         val headers = mapOf("User-Agent" to "okhttp/4.12.0")
         if (isPublicEndpoint(address)) return read(address,headers,limit,publicOnly=true,timeoutSeconds=seconds,allowAnyPort=true)
         if (!sameRepositoryFile(site,address)) throw UserProblem("请使用仓库同源文件或公开网站地址")

@@ -319,8 +319,23 @@ object BiliClient {
         val bandwidth: Long,
         val height: Int,
         val fps: Float,
-        val index: cn.liuguang.cinema.player.VideoIndex?
+        val index: cn.liuguang.cinema.player.VideoIndex?,
+        val backupUrls: List<String> = emptyList()
     )
+
+    @Volatile internal var preferHevcOverride: Boolean? = null
+    private val deviceHasHwHevc: Boolean by lazy {
+        runCatching {
+            android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any { info ->
+                if (info.isEncoder) return@any false
+                val hw = if (android.os.Build.VERSION.SDK_INT >= 29) info.isHardwareAccelerated
+                    else !info.name.startsWith("OMX.google.", true) && !info.name.startsWith("c2.android.", true)
+                hw && info.supportedTypes.any { it.equals("video/hevc", true) } &&
+                    !info.name.lowercase().let { n -> n.contains("google") || n.contains("ffmpeg") || n.startsWith("c2.android.") }
+            }
+        }.getOrDefault(false)
+    }
+    private fun preferHevc(): Boolean = preferHevcOverride ?: deviceHasHwHevc
 
     private fun normalizeMediaUrl(raw: String): String? {
         val value = raw.trim()
@@ -356,9 +371,12 @@ object BiliClient {
         val codecs = row.text("codecs").lowercase()
         val codecId = row.optInt("codecid", 0)
         val mime = row.text("mime_type").ifBlank { row.text("mimeType") }.lowercase()
+        val hevcFirst = preferHevc()
         return when {
-            codecs.startsWith("avc1") || codecId == 7 || mime.contains("avc") -> 0
-            codecs.startsWith("hev1") || codecs.startsWith("hvc1") || codecId == 12 || mime.contains("hevc") -> 1
+            codecs.startsWith("hev1") || codecs.startsWith("hvc1") || codecId == 12 || mime.contains("hevc") ->
+                if (hevcFirst) 0 else 1
+            codecs.startsWith("avc1") || codecId == 7 || mime.contains("avc") ->
+                if (hevcFirst) 1 else 0
             codecs.startsWith("av01") || codecId == 13 -> 2
             else -> 3
         }
@@ -374,7 +392,9 @@ object BiliClient {
         for (row in dash.objects("video")) {
             val id = row.optInt("id", row.optInt("quality", 0))
             if (id <= 0) continue
-            val url = trackUrls(row).firstOrNull() ?: continue
+            val urls = trackUrls(row)
+            val url = urls.firstOrNull() ?: continue
+            val backups = urls.drop(1).take(3)
             val bandwidth = row.optLong("bandwidth", 0L)
             val label = videoQualityLabels[id]
                 ?: row.text("new_description").ifBlank { row.text("display_desc") }.ifBlank { row.text("superscript") }
@@ -384,7 +404,8 @@ object BiliClient {
                 (frameRate.substringAfter('/',"1").toFloatOrNull() ?: 1f)
             val candidate = VideoCandidate(id,label,url,codecRank(row),bandwidth.coerceIn(0,1_000_000_000L),
                 row.optInt("height").takeIf { it in 120..16384 } ?: 0,fps.takeIf { it in 1f..480f } ?: 0f,
-                if (id == 125 || id == 126) null else cn.liuguang.cinema.player.VideoIndex.from(row,durationMs))
+                if (id == 125 || id == 126) null else cn.liuguang.cinema.player.VideoIndex.from(row,durationMs),
+                backups)
             grouped.getOrPut(id) { ArrayList() } += candidate
         }
         val preference = compareBy<VideoCandidate> { it.codecRank }.thenByDescending { it.bandwidth }
@@ -439,13 +460,15 @@ object BiliClient {
             for (row in audioTracks(value)) {
                 val mime = row.text("mime_type").ifBlank { row.text("mimeType") }.lowercase()
                 if (mime.isNotEmpty() && !mime.startsWith("audio/")) continue
-                val url = trackUrls(row).firstOrNull() ?: continue
+                val urls = trackUrls(row)
+                val url = urls.firstOrNull() ?: continue
+                val backups = urls.drop(1).take(3)
                 val id = row.optInt("id", 0)
                 val label = audioLabel(row, source, id)
                 val bandwidth = row.optLong("bandwidth", 0L)
                 val previous = grouped[label]
                 if (previous == null || bandwidth > previous.first) {
-                    grouped[label] = bandwidth to StreamChoice(label,url,bandwidth.coerceIn(0,10_000_000L))
+                    grouped[label] = bandwidth to StreamChoice(label,url,bandwidth.coerceIn(0,10_000_000L),backupUrls=backups)
                 }
             }
         }
@@ -497,7 +520,7 @@ object BiliClient {
             val primary = chooseVideo(videos, qualityPreference)?.url
             if (!primary.isNullOrBlank()) {
                 return StreamSelection(
-                    video = videos.map { StreamChoice(it.label,it.url,it.bandwidth,it.height,it.fps,it.index) },
+                    video = videos.map { StreamChoice(it.label,it.url,it.bandwidth,it.height,it.fps,it.index,it.backupUrls) },
                     audio = audio,
                     primaryVideo = primary,
                     primaryAudio = chooseAudio(audio, audioPreference)
